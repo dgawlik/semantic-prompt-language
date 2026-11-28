@@ -34,6 +34,43 @@ Byte-identical Normative Trace (or REPLAY_DIVERGENCE trap)
 
 ---
 
+## Under the Hood: Code Generation, Typechecking & VM Restrictions
+
+### How Code Generation Creates & Typechecks Translated SPL
+
+Translating natural language into verified bytecode is a **5-stage pipeline** that separates probabilistic synthesis (Stages 1–4) from deterministic compilation (Stage 5):
+
+1. **Lark CFG Constrained Decoding (`grammar/spl_v5.lark`):**
+   `translateProseToSpl` sends your prose, an exact SPL v5 API/effect cheat-sheet, and a summary of allowed `catalog.json` entries to OpenAI's Responses API with a `custom` grammar tool (`syntax: "lark"`). OpenAI's `llguidance` Earley/DFA engine masks token logits at every generation step so the model **cannot** emit syntax errors, unclosed blocks, arbitrary JavaScript, or dynamic code execution.
+2. **Deterministic Lexing & Parsing (`src/lexer.ts`, `src/parser.ts`):**
+   The emitted code is lexed (UTF-8 without BOM, CRLF normalized, 64-bit signed integer literal bounds checked, finite float literals verified) and parsed into a typed AST. Entry points are normalized to `fn main()` (either explicit `fn main` or script-shorthand top-level statements lowered to `main`, never both).
+3. **Static Type Checking & Capability Verification (`src/checker.ts`):**
+   A Context-Free Grammar guarantees *syntax*, not *semantics*—so the static checker enforces every language and security invariant before any bytecode is emitted:
+   - **Strict types & numerics:** No implicit `int`/`float` coercion (must cast explicitly via `as float` / `as int`), bitwise ops and `%` restricted to `int`, recursive type aliases forbidden (`E_RECURSIVE_TYPE`), and general unions forbidden (only closed string literal unions `"a" | "b"` and `T?`).
+   - **Nullability & flow-sensitive narrowing:** Direct `.field` or `[i]` access on `T?` fails with `E_NULLABLE_ACCESS` unless narrowed via `if (x != null)` or early-exit `if (x == null) { return ...; }` (immutable bindings only), coalesced with `??`, or optional-chained with `?.`.
+   - **Control flow & purity:** `switch` over `bool` or string literal unions must be exhaustive (`E_NON_EXHAUSTIVE_SWITCH`); `let` bindings and `input`s are immutable unless declared `let mut`; non-void functions must return on every path (`E_MISSING_RETURN`); `state` initializers must be pure (no effects or input/state reads).
+   - **Catalog & schema compliance:** Every profile/root name passed to `model.ask`, `model.decide`, `fs.*`, and `shell.run` MUST be a compile-time string literal present in `catalog.json` (with required `fs` permissions verified statically). Tool/shell args and returns are type-checked against catalog schemas, and `model.ask<T>` verifies `T` maps to OpenAI strict JSON Schema (`E_SCHEMA_NOT_STRICT`).
+4. **Bounded Compile-Repair Loop (`src/host/openai_adapter.ts`):**
+   If Stage 2 or 3 fails with `SplCompileError`, the translator feeds the structured compiler diagnostics (`code`, `span`, `message`, `expected`, `found`—including allowed option keys) back to the model and retries up to `--max-attempts` (default `3`), still constrained by the Lark CFG.
+5. **Deterministic Canonical Bytecode Emission (`src/compiler.ts`):**
+   Once static checks pass, **determinism starts**: the AST and canonical Signature Catalog compile into byte-identical UTF-8 `SPLB 5` bytecode containing `CATALOG <sha256>`, a sorted `CAPS [...]` capability manifest, first-encounter `CONSTS`/`SCHEMAS` pools, and zero algebraic rewrites (`x + 1` is never rewritten to `1 + x`).
+
+### How the Stack VM Enforces Restrictions
+
+The VM (`src/vm.ts`) treats compiled bytecode and external effect responses as **mutually untrusted** and enforces 5 concentric restriction layers:
+
+| Layer | Enforcement Point | What Happens on Violation |
+|---|---|---|
+| **1. Load-Time Gate** | Before PC `0000` | Verifies `CATALOG <sha256>` matches the host catalog, every entry in `CAPS [...]` is authorized, and all `inputs` + `initial_state` pass runtime type validation. Rejects load on any mismatch. |
+| **2. Deterministic Logical Limits** | Every opcode & allocation | Charges deterministic integer counters for `max_steps` (+1 per 64 items/code-points on deep ops), `max_call_depth`, `max_operand_stack`, `max_memory_bytes` (GC-independent formula: `8B` primitives, `16B + utf8` strings, `24B + sum` containers), `max_state_bytes`, `max_effects_total`, and `max_effects_by_kind`. Traps immediately with **uncatchable** `LIMIT_EXCEEDED`. |
+| **3. Numeric & Memory Safety** | Arithmetic, bitwise, indexing | Checked signed 64-bit `BigInt` traps `NUM_OVERFLOW` / `DIV_BY_ZERO`; shifts outside `0..63` trap `SHIFT_OUT_OF_RANGE`; `NaN`/`±Infinity` trap `FLOAT_NON_FINITE` (`-0.0 → 0.0`); OOB list/string access traps `INDEX_OUT_OF_BOUNDS`. All containers use pure value semantics (copy-on-mutation, zero aliasing). |
+| **4. Sandboxed Effects & Boundary Validation** | `EFF_*` instructions | Host adapters enforce virtual FS roots + `realpath` symlink/traversal blocking, argv-only `execFile` (`shell: false`), SSRF private-IP + domain/redirect/byte limits on `web.fetch`, and tool timeouts. Every returned payload is runtime-validated against its declared SPL schema *before* pushing onto the VM stack. Failures raise a **catchable** `Error` (`MODEL_SCHEMA_ERROR`, `POLICY_DENIED`, `TOOL_ERROR`, etc.). |
+| **5. Transactional State & Strict Replay** | Run commit & replay | `state` writes stage in memory and commit atomically **only** on clean return from `main`; any trap rolls back (`final_state: null`). During replay, any byte difference in `(seq, kind, target, canonical_args)` hard-traps with **uncatchable** `REPLAY_DIVERGENCE`. |
+
+> **Catchable `Error` vs. Uncatchable VM Trap:** `try { ... } catch (err) { ... }` can catch recoverable external/effect failures (`MODEL_SCHEMA_ERROR`, `MODEL_OUTPUT_TRUNCATED`, `POLICY_DENIED`, `FS_NOT_FOUND`, `TOOL_ERROR`, `JSON_PARSE_ERROR`, `CAST_ERROR`) so workflows can retry or fall back gracefully. VM security and resource traps (`LIMIT_EXCEEDED`, `NUM_OVERFLOW`, `DIV_BY_ZERO`, `FLOAT_NON_FINITE`, `SHIFT_OUT_OF_RANGE`, `INDEX_OUT_OF_BOUNDS`, `REPLAY_DIVERGENCE`) **can never be caught**—generated code can never bypass budgets or replay integrity.
+
+---
+
 ## Setup
 
 Requires **Node.js 22+**.

@@ -16,6 +16,7 @@ import { InteractiveTranslator } from "@/components/InteractiveTranslator";
 const SECTIONS = [
   { id: "overview", label: "Overview & Determinism", icon: BookOpen },
   { id: "translator", label: "Interactive Translator", icon: Sparkles },
+  { id: "codegen-vm", label: "Codegen, Typing & VM Guards", icon: ShieldCheck },
   { id: "language", label: "Language & Types", icon: FileCode2 },
   { id: "model-leaves", label: "Model Leaves", icon: Scale },
   { id: "capabilities", label: "Catalog & Sandboxing", icon: ShieldCheck },
@@ -347,7 +348,142 @@ export default function DocsPage() {
             <InteractiveTranslator />
           </section>
 
-          {/* 3. Language & Type System */}
+          {/* 3. Under the Hood: Code Generation, Typechecking & VM Restrictions */}
+          <section id="codegen-vm" className="scroll-mt-24 space-y-6">
+            <h2 className="text-2xl font-bold tracking-tight text-white">
+              How Code Generation, Typechecking &amp; VM Restrictions Work
+            </h2>
+
+            <div className="space-y-4">
+              <h3 className="text-base font-semibold text-cyan-200">
+                1. Prose → Verified Bytecode (5-Stage Pipeline)
+              </h3>
+              <p className="text-sm leading-relaxed text-zinc-400">
+                Constrained decoding guarantees valid syntax, while the static compiler guarantees type safety and
+                capability compliance before bytecode is ever emitted:
+              </p>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-5">
+                {[
+                  {
+                    n: "01",
+                    title: "Lark CFG Decode",
+                    body: "OpenAI llguidance masks logits using spl_v5.lark so syntax errors and arbitrary JS are impossible.",
+                  },
+                  {
+                    n: "02",
+                    title: "Lex & Parse",
+                    body: "Validates UTF-8 (no BOM), int64 bounds, finite f64 literals, and normalizes entry to fn main.",
+                  },
+                  {
+                    n: "03",
+                    title: "Static Checker",
+                    body: "Enforces strict int/float, nullability narrowing, exhaustive switch, mutability, pure state inits, and catalog schemas.",
+                  },
+                  {
+                    n: "04",
+                    title: "Repair Loop",
+                    body: "Feeds structured diagnostics (code, span, expected, allowed keys) back to the model up to max_attempts.",
+                  },
+                  {
+                    n: "05",
+                    title: "SPLB 5 Emit",
+                    body: "Determinism starts here: emits byte-identical bytecode with CATALOG sha256 and sorted CAPS manifest.",
+                  },
+                ].map((s) => (
+                  <div key={s.n} className="rounded-xl border border-white/10 bg-zinc-900/50 p-3.5">
+                    <div className="font-mono text-[11px] font-bold text-cyan-300">{s.n}</div>
+                    <div className="mt-1 text-xs font-semibold text-white">{s.title}</div>
+                    <p className="mt-1.5 text-[11px] leading-relaxed text-zinc-400">{s.body}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-4">
+              <h3 className="text-base font-semibold text-violet-200">
+                2. Five-Layer VM Restriction Architecture
+              </h3>
+              <p className="text-sm leading-relaxed text-zinc-400">
+                At runtime, the stack VM treats both compiled bytecode and external model/tool responses as untrusted
+                and enforces five concentric security and determinism layers:
+              </p>
+
+              <div className="overflow-x-auto rounded-xl border border-white/10">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-white/10 bg-white/[0.03] font-mono text-zinc-300">
+                    <tr>
+                      <th className="px-4 py-3">Layer</th>
+                      <th className="px-4 py-3">What the VM Enforces</th>
+                      <th className="px-4 py-3">Failure Behavior</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/[0.06] text-zinc-400">
+                    <tr>
+                      <td className="whitespace-nowrap px-4 py-2.5 font-medium text-zinc-200">1. Load-Time Gate</td>
+                      <td className="px-4 py-2.5">
+                        Verifies <code className="text-cyan-300">CATALOG</code> SHA-256, host authorization for every{" "}
+                        <code className="text-cyan-300">CAPS</code> entry, and runtime types of all inputs &amp; initial state.
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-red-300">Rejects before PC 0000</td>
+                    </tr>
+                    <tr>
+                      <td className="whitespace-nowrap px-4 py-2.5 font-medium text-zinc-200">2. Logical Limits</td>
+                      <td className="px-4 py-2.5">
+                        Deterministic integer counters for <code className="text-zinc-200">max_steps</code>,{" "}
+                        <code className="text-zinc-200">max_call_depth</code>,{" "}
+                        <code className="text-zinc-200">max_operand_stack</code>,{" "}
+                        <code className="text-zinc-200">max_memory_bytes</code>,{" "}
+                        <code className="text-zinc-200">max_state_bytes</code>, and effect caps.
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-red-300">Uncatchable LIMIT_EXCEEDED</td>
+                    </tr>
+                    <tr>
+                      <td className="whitespace-nowrap px-4 py-2.5 font-medium text-zinc-200">3. Math &amp; Value Safety</td>
+                      <td className="px-4 py-2.5">
+                        Checked 64-bit <code className="text-zinc-200">BigInt</code>, shift bounds{" "}
+                        <code className="text-zinc-200">0..63</code>, finite <code className="text-zinc-200">f64</code>,
+                        code-point bounds, and pure copy-on-mutation value semantics.
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-red-300">Uncatchable VM Trap</td>
+                    </tr>
+                    <tr>
+                      <td className="whitespace-nowrap px-4 py-2.5 font-medium text-zinc-200">4. Sandboxed Effects</td>
+                      <td className="px-4 py-2.5">
+                        Virtual-root <code className="text-zinc-200">fs.*</code> (traversal/symlink blocked), argv-only{" "}
+                        <code className="text-zinc-200">shell.run</code>, SSRF-blocked{" "}
+                        <code className="text-zinc-200">web.fetch</code>, and strict runtime schema validation on every
+                        returned payload.
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-amber-300">Catchable Error (try/catch)</td>
+                    </tr>
+                    <tr>
+                      <td className="whitespace-nowrap px-4 py-2.5 font-medium text-zinc-200">5. State &amp; Replay</td>
+                      <td className="px-4 py-2.5">
+                        Staged <code className="text-zinc-200">state</code> commits atomically only on clean return and
+                        rolls back on trap; replay matches{" "}
+                        <code className="text-zinc-200">(seq, kind, target, canonical_args)</code> byte-for-byte.
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-red-300">Uncatchable REPLAY_DIVERGENCE</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="rounded-xl border border-amber-400/20 bg-amber-500/[0.06] p-4 text-xs leading-relaxed text-zinc-300">
+                <span className="font-semibold text-amber-200">Catchable Errors vs. Uncatchable Traps:</span>{" "}
+                Workflows can catch recoverable external faults (<code className="text-zinc-200">MODEL_SCHEMA_ERROR</code>,{" "}
+                <code className="text-zinc-200">MODEL_OUTPUT_TRUNCATED</code>,{" "}
+                <code className="text-zinc-200">POLICY_DENIED</code>,{" "}
+                <code className="text-zinc-200">FS_NOT_FOUND</code>,{" "}
+                <code className="text-zinc-200">TOOL_ERROR</code>) via <code className="text-zinc-200">try / catch</code>{" "}
+                to retry or fall back cleanly—but can <strong>never</strong> catch VM resource limits, arithmetic faults,
+                or replay divergence traps.
+              </div>
+            </div>
+          </section>
+
+          {/* 4. Language & Type System */}
           <section id="language" className="scroll-mt-24 space-y-5">
             <h2 className="text-2xl font-bold tracking-tight text-white">Language &amp; Static Type System</h2>
             <p className="text-sm leading-relaxed text-zinc-400">
