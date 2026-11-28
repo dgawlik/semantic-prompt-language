@@ -2,7 +2,9 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { ArrowRight, Sparkles, Terminal } from "lucide-react";
+import { ArrowRight, Github, Sparkles, Terminal } from "lucide-react";
+
+const GITHUB_URL = "https://github.com/dgawlik/semantic-prompt-language";
 
 export function Navbar() {
   const pathname = usePathname();
@@ -52,6 +54,16 @@ export function Navbar() {
         </nav>
 
         <div className="flex items-center gap-2.5">
+          <a
+            href={GITHUB_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="GitHub Repository"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/20 hover:bg-white/[0.06] hover:text-white"
+          >
+            <Github className="h-3.5 w-3.5 text-zinc-300" />
+            <span className="hidden sm:inline">GitHub</span>
+          </a>
           <Link
             href="/docs#cli"
             className="hidden items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-white/20 hover:bg-white/[0.06] hover:text-white sm:inline-flex"

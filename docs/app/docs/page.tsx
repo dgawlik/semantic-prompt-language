@@ -2,7 +2,9 @@ import {
   BookOpen,
   Cpu,
   Database,
+  ExternalLink,
   FileCode2,
+  Github,
   Scale,
   ShieldCheck,
   Sparkles,
@@ -225,6 +227,33 @@ export default function DocsPage() {
                 <code className="text-cyan-300">SPLB 5</code> bytecode generation and holds strictly through execution
                 and replay.
               </p>
+            </div>
+
+            <div className="space-y-1.5 border-t border-white/[0.08] pt-4 text-xs">
+              <a
+                href="https://github.com/dgawlik/semantic-prompt-language"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center justify-between rounded-lg px-3 py-2 text-zinc-400 transition hover:bg-white/[0.05] hover:text-white"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Github className="h-3.5 w-3.5" />
+                  GitHub Repository
+                </span>
+                <ExternalLink className="h-3 w-3 text-zinc-500" />
+              </a>
+              <a
+                href="https://github.com/dgawlik/semantic-prompt-language/blob/main/SPEC.md"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center justify-between rounded-lg px-3 py-2 text-zinc-400 transition hover:bg-white/[0.05] hover:text-white"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <BookOpen className="h-3.5 w-3.5" />
+                  Full SPEC.md
+                </span>
+                <ExternalLink className="h-3 w-3 text-zinc-500" />
+              </a>
             </div>
           </div>
         </aside>

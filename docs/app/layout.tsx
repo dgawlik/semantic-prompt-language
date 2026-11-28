@@ -54,6 +54,14 @@ export default function RootLayout({
               <a href="/docs#cli" className="transition hover:text-white">
                 CLI
               </a>
+              <a
+                href="https://github.com/dgawlik/semantic-prompt-language"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="transition hover:text-white"
+              >
+                GitHub
+              </a>
             </div>
           </div>
         </footer>

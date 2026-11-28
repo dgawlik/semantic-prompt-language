@@ -6,6 +6,7 @@ import {
   Database,
   FileCode2,
   GitBranch,
+  Github,
   Lock,
   Repeat,
   Scale,
@@ -142,6 +143,15 @@ export default function HomePage() {
                 <BookOpen className="h-4 w-4 text-cyan-300" />
                 Read v5 Documentation
               </Link>
+              <a
+                href="https://github.com/dgawlik/semantic-prompt-language"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-zinc-900/60 px-5 py-3 text-sm font-medium text-zinc-300 transition hover:border-white/25 hover:text-white"
+              >
+                <Github className="h-4 w-4" />
+                GitHub
+              </a>
             </div>
           </div>
 
