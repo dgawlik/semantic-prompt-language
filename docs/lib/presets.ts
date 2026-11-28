@@ -11,98 +11,41 @@ export interface WorkflowPreset {
 }
 
 export const DEFAULT_CATALOG = {
-  spec_version: "5" as const,
   models: {
-    default: {
-      provider: "openai",
-      model: "gpt-4.1",
-      max_output_tokens: 1024,
-      strict_schema: true,
-    },
+    default: "gpt-4.1",
   },
   decisions: {
-    classifier_default: {
-      adapter: "openai_logprobs",
-      model: "gpt-4.1-mini",
-      top_logprobs: 20,
-    },
+    classifier_default: "gpt-4.1-mini",
   },
-  shell_profiles: {
-    git_status: {
-      executable: "git",
-      base_argv: ["status", "--porcelain"],
-      cwd_root: "workspace",
-      params_schema: {
-        type: "object",
-        properties: { path: { type: "string" } },
-        required: [],
-        additionalProperties: false,
-      },
-      argv_template: ["--", "${path}"],
-      env_allowlist: ["LANG", "LC_ALL"],
-      timeout_ms: 5000,
-      max_stdout_bytes: 16384,
-      max_stderr_bytes: 4096,
-    },
-  },
-  fs_roots: {
-    workspace: { permissions: ["read", "list", "stat"], max_file_bytes: 1048576 },
-    output: { permissions: ["read", "write", "append", "exists", "list", "stat"], max_file_bytes: 1048576 },
+  fs: {
+    workspace: "read",
+    output: "readwrite",
   },
   web: {
-    search: { enabled: true, max_results_cap: 5 },
-    fetch: {
-      enabled: true,
-      allowed_methods: ["GET", "HEAD"],
-      allowed_domains: ["example.com", "*.docs.org"],
-      denied_domains: [],
-      block_private_ips: true,
-      max_redirects: 3,
-      max_response_bytes: 65536,
+    search: true,
+    fetch: ["example.com", "*.docs.org"],
+  },
+  shell: {
+    git_status: {
+      cmd: ["git", "status", "--porcelain", "--", "${path}"],
+      cwd: "workspace",
+      args: { "path?": "string" },
     },
   },
-  js_tools: {
+  tools: {
     score_risk: {
-      params_schema: {
-        type: "object",
-        properties: {
-          amount_cents: { type: "integer" },
-          account_age_days: { type: "integer" },
-        },
-        required: ["amount_cents", "account_age_days"],
-        additionalProperties: false,
-      },
-      result_schema: {
-        type: "object",
-        properties: {
-          score: { type: "number" },
-          flagged: { type: "boolean" },
-        },
-        required: ["score", "flagged"],
-        additionalProperties: false,
-      },
-      timeout_ms: 2000,
+      args: { amount_cents: "int", account_age_days: "int" },
+      returns: { score: "float", flagged: "bool" },
     },
   },
-  mcp_tools: {
+  mcp: {
     crm: {
       get_customer: {
-        params_schema: {
-          type: "object",
-          properties: { customer_id: { type: "string" } },
-          required: ["customer_id"],
-          additionalProperties: false,
+        args: { customer_id: "string" },
+        returns: {
+          tier: '"free" | "pro" | "enterprise"',
+          account_age_days: "int",
         },
-        result_schema: {
-          type: "object",
-          properties: {
-            tier: { type: "string", enum: ["free", "pro", "enterprise"] },
-            account_age_days: { type: "integer" },
-          },
-          required: ["tier", "account_age_days"],
-          additionalProperties: false,
-        },
-        timeout_ms: 5000,
       },
     },
   },

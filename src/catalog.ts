@@ -13,6 +13,7 @@ import {
   makeNullable,
   makeRecord,
   makeStrUnion,
+  splTypeToJsonSchema,
 } from "./types.js";
 
 export type FsPermission = "read" | "write" | "append" | "exists" | "list" | "stat";
@@ -90,6 +91,15 @@ export interface SignatureCatalog {
   mcp_tools: Record<string, Record<string, ToolSignature>>;
 }
 
+const READ_PERMS: FsPermission[] = ["read", "exists", "list", "stat"];
+const READWRITE_PERMS: FsPermission[] = ["read", "write", "append", "exists", "list", "stat"];
+
+const DEFAULT_MAX_FILE_BYTES = 1_048_576; // 1 MB
+const DEFAULT_MAX_RESPONSE_BYTES = 524_288; // 512 KB
+const DEFAULT_TOOL_TIMEOUT_MS = 10_000;
+const DEFAULT_SHELL_TIMEOUT_MS = 10_000;
+const DEFAULT_SHELL_OUTPUT_BYTES = 65_536;
+
 export function createEmptyCatalog(): SignatureCatalog {
   return {
     spec_version: "5",
@@ -114,43 +124,404 @@ export function createEmptyCatalog(): SignatureCatalog {
   };
 }
 
+/**
+ * Parse a compact human-readable type shorthand (used in simplified catalog.json `args`/`returns`)
+ * into a canonical JSON Schema.
+ *
+ * Examples:
+ *   "int" -> { type: "integer" }
+ *   "string?" -> { anyOf: [{ type: "string" }, { type: "null" }] }
+ *   "list<string>" -> { type: "array", items: { type: "string" } }
+ *   "\"free\" | \"pro\"" -> { type: "string", enum: ["free", "pro"] }
+ *   { "amount_cents": "int", "note?": "string" } -> closed object JSON Schema
+ */
+export function shorthandToJsonSchema(spec: unknown): JsonSchema {
+  if (spec === undefined || spec === null) {
+    return { type: "object", properties: {}, required: [], additionalProperties: false };
+  }
+  if (typeof spec === "string") {
+    const t = parseSimpleTypeString(spec.trim());
+    const res = splTypeToJsonSchema(t, { strict: false });
+    if (!res.ok) throw new Error(`Invalid catalog shorthand type '${spec}': ${res.reason}`);
+    return res.schema;
+  }
+  if (typeof spec === "object" && !Array.isArray(spec)) {
+    const obj = spec as Record<string, unknown>;
+    // Already a standard JSON Schema if it has a JSON Schema `type` or `anyOf` or `enum` with schema shape
+    if (
+      (typeof obj.type === "string" &&
+        ["object", "array", "string", "integer", "number", "boolean", "null"].includes(obj.type) &&
+        ("properties" in obj || "items" in obj || "additionalProperties" in obj || Object.keys(obj).length === 1)) ||
+      Array.isArray(obj.anyOf) ||
+      Array.isArray(obj.enum)
+    ) {
+      return obj as JsonSchema;
+    }
+
+    const properties: Record<string, JsonSchema> = {};
+    const required: string[] = [];
+    for (const rawKey of sortKeysCodePoint(Object.keys(obj))) {
+      const optional = rawKey.endsWith("?");
+      const key = optional ? rawKey.slice(0, -1) : rawKey;
+      const valSpec = obj[rawKey];
+      properties[key] = shorthandToJsonSchema(valSpec);
+      if (!optional) {
+        required.push(key);
+      }
+    }
+    return {
+      additionalProperties: false,
+      properties,
+      required,
+      type: "object",
+    };
+  }
+  throw new Error(`Invalid catalog type shorthand: ${JSON.stringify(spec)}`);
+}
+
+function parseSimpleTypeString(raw: string): SplType {
+  const s = raw.trim();
+  if (s.endsWith("?")) {
+    return makeNullable(parseSimpleTypeString(s.slice(0, -1)));
+  }
+  if (s.includes("|")) {
+    const parts = s.split("|").map((p) => p.trim());
+    let hasNull = false;
+    const lits: string[] = [];
+    const others: string[] = [];
+    for (const p of parts) {
+      if (p === "null") hasNull = true;
+      else if (p.startsWith('"') && p.endsWith('"')) lits.push(JSON.parse(p) as string);
+      else if (p.startsWith("'") && p.endsWith("'")) lits.push(p.slice(1, -1));
+      else others.push(p);
+    }
+    if (others.length === 0 && lits.length >= 2) {
+      const u = makeStrUnion(lits);
+      return hasNull ? makeNullable(u) : u;
+    }
+    if (lits.length === 0 && hasNull && others.length === 1) {
+      return makeNullable(parseSimpleTypeString(others[0]));
+    }
+    throw new Error(`Unsupported union in catalog shorthand: '${raw}'`);
+  }
+  if (s.startsWith("list<") && s.endsWith(">")) {
+    return makeList(parseSimpleTypeString(s.slice(5, -1)));
+  }
+  if (s.startsWith("map<") && s.endsWith(">")) {
+    const inner = s.slice(4, -1);
+    const comma = inner.indexOf(",");
+    if (comma === -1) throw new Error(`Invalid map shorthand '${raw}'; expected map<string, T>`);
+    return makeMap(parseSimpleTypeString(inner.slice(comma + 1)));
+  }
+  switch (s) {
+    case "null":
+      return T_NULL;
+    case "bool":
+    case "boolean":
+      return T_BOOL;
+    case "int":
+    case "integer":
+      return T_INT;
+    case "float":
+    case "number":
+      return T_FLOAT;
+    case "string":
+      return T_STRING;
+    case "json":
+      return T_JSON;
+    default:
+      throw new Error(`Unknown type '${s}' in catalog shorthand`);
+  }
+}
+
+function normalizeModelProfile(name: string, raw: unknown): ModelProfile {
+  if (typeof raw === "string") {
+    return {
+      provider: "openai",
+      model: raw,
+      max_output_tokens: 2048,
+      strict_schema: true,
+    };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`models.${name}: expected model ID string or object`);
+  }
+  const o = raw as Record<string, unknown>;
+  if (typeof o.model !== "string" || !o.model) {
+    throw new Error(`models.${name}: missing 'model' string`);
+  }
+  const out: ModelProfile = {
+    provider: typeof o.provider === "string" ? o.provider : "openai",
+    model: o.model,
+    max_output_tokens: typeof o.max_output_tokens === "number" ? o.max_output_tokens : 2048,
+    strict_schema: typeof o.strict_schema === "boolean" ? o.strict_schema : true,
+  };
+  if (typeof o.temperature === "number") out.temperature = o.temperature;
+  if (typeof o.store === "boolean") out.store = o.store;
+  if (typeof o.timeout_ms === "number") out.timeout_ms = o.timeout_ms;
+  return out;
+}
+
+function normalizeDecisionProfile(name: string, raw: unknown): DecisionProfile {
+  if (typeof raw === "string") {
+    return {
+      adapter: "openai_logprobs",
+      model: raw,
+      top_logprobs: 20,
+    };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`decisions.${name}: expected model ID string or object`);
+  }
+  const o = raw as Record<string, unknown>;
+  if (typeof o.model !== "string" || !o.model) {
+    throw new Error(`decisions.${name}: missing 'model' string`);
+  }
+  const out: DecisionProfile = {
+    adapter: typeof o.adapter === "string" ? o.adapter : "openai_logprobs",
+    model: o.model,
+    top_logprobs: typeof o.top_logprobs === "number" ? o.top_logprobs : 20,
+  };
+  if (typeof o.temperature === "number") out.temperature = o.temperature;
+  if (typeof o.store === "boolean") out.store = o.store;
+  if (typeof o.timeout_ms === "number") out.timeout_ms = o.timeout_ms;
+  return out;
+}
+
+function normalizeFsRoot(name: string, raw: unknown): FsRootConfig {
+  if (raw === "read" || raw === "ro") {
+    return { permissions: [...READ_PERMS], max_file_bytes: DEFAULT_MAX_FILE_BYTES };
+  }
+  if (raw === "readwrite" || raw === "rw" || raw === "write") {
+    return { permissions: [...READWRITE_PERMS], max_file_bytes: DEFAULT_MAX_FILE_BYTES };
+  }
+  if (Array.isArray(raw)) {
+    return { permissions: raw as FsPermission[], max_file_bytes: DEFAULT_MAX_FILE_BYTES };
+  }
+  if (!raw || typeof raw !== "object") {
+    throw new Error(`fs.${name}: expected "read", "readwrite", permission array, or config object`);
+  }
+  const o = raw as Record<string, unknown>;
+  let permissions: FsPermission[];
+  if (o.permissions === "read" || o.permissions === "ro") permissions = [...READ_PERMS];
+  else if (o.permissions === "readwrite" || o.permissions === "rw") permissions = [...READWRITE_PERMS];
+  else if (Array.isArray(o.permissions)) permissions = o.permissions as FsPermission[];
+  else throw new Error(`fs_roots.${name}: permissions must be an array or "read"/"readwrite"`);
+
+  return {
+    permissions,
+    max_file_bytes: typeof o.max_file_bytes === "number" ? o.max_file_bytes : DEFAULT_MAX_FILE_BYTES,
+  };
+}
+
+function normalizeShellProfile(name: string, raw: unknown): ShellProfile {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`shell.${name}: must be an object`);
+  }
+  const o = raw as Record<string, unknown>;
+
+  let executable: string;
+  let base_argv: string[];
+  let argv_template: string[];
+
+  if (Array.isArray(o.cmd)) {
+    const cmd = o.cmd.map(String);
+    if (cmd.length === 0) throw new Error(`shell.${name}: cmd array cannot be empty`);
+    executable = cmd[0];
+    const rest = cmd.slice(1);
+    const firstSlot = rest.findIndex((tok) => tok.includes("${"));
+    if (firstSlot === -1) {
+      base_argv = rest;
+      argv_template = [];
+    } else {
+      base_argv = rest.slice(0, firstSlot);
+      argv_template = rest.slice(firstSlot);
+    }
+  } else {
+    if (!o.executable || typeof o.executable !== "string") {
+      throw new Error(`shell_profiles.${name}: missing executable or cmd`);
+    }
+    if (!Array.isArray(o.base_argv) || !Array.isArray(o.argv_template)) {
+      throw new Error(`shell_profiles.${name}: base_argv and argv_template must be arrays`);
+    }
+    executable = o.executable;
+    base_argv = o.base_argv as string[];
+    argv_template = o.argv_template as string[];
+  }
+
+  const params_schema =
+    o.params_schema !== undefined
+      ? (o.params_schema as JsonSchema)
+      : shorthandToJsonSchema(o.args);
+
+  return {
+    executable,
+    base_argv,
+    cwd_root: typeof o.cwd_root === "string" ? o.cwd_root : typeof o.cwd === "string" ? o.cwd : "workspace",
+    params_schema,
+    argv_template,
+    env_allowlist: Array.isArray(o.env_allowlist) ? (o.env_allowlist as string[]) : [],
+    timeout_ms: typeof o.timeout_ms === "number" ? o.timeout_ms : DEFAULT_SHELL_TIMEOUT_MS,
+    max_stdout_bytes: typeof o.max_stdout_bytes === "number" ? o.max_stdout_bytes : DEFAULT_SHELL_OUTPUT_BYTES,
+    max_stderr_bytes: typeof o.max_stderr_bytes === "number" ? o.max_stderr_bytes : DEFAULT_SHELL_OUTPUT_BYTES,
+  };
+}
+
+function normalizeWebPolicy(raw: unknown): SignatureCatalog["web"] {
+  const base = createEmptyCatalog().web;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return base;
+  const o = raw as Record<string, unknown>;
+
+  let search = base.search;
+  if (o.search === true) {
+    search = { enabled: true, max_results_cap: 5 };
+  } else if (typeof o.search === "number") {
+    search = { enabled: o.search > 0, max_results_cap: o.search };
+  } else if (o.search && typeof o.search === "object" && !Array.isArray(o.search)) {
+    const s = o.search as Record<string, unknown>;
+    search = {
+      enabled: typeof s.enabled === "boolean" ? s.enabled : true,
+      max_results_cap: typeof s.max_results_cap === "number" ? s.max_results_cap : 5,
+    };
+  }
+
+  let fetchPol = base.fetch;
+  if (o.fetch === true) {
+    fetchPol = {
+      enabled: true,
+      allowed_methods: ["GET", "HEAD"],
+      allowed_domains: [],
+      denied_domains: [],
+      block_private_ips: true,
+      max_redirects: 3,
+      max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+    };
+  } else if (Array.isArray(o.fetch)) {
+    fetchPol = {
+      enabled: true,
+      allowed_methods: ["GET", "HEAD"],
+      allowed_domains: o.fetch.map(String),
+      denied_domains: [],
+      block_private_ips: true,
+      max_redirects: 3,
+      max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+    };
+  } else if (o.fetch && typeof o.fetch === "object") {
+    const f = o.fetch as Record<string, unknown>;
+    fetchPol = {
+      enabled: typeof f.enabled === "boolean" ? f.enabled : true,
+      allowed_methods: Array.isArray(f.allowed_methods)
+        ? (f.allowed_methods as WebMethod[])
+        : Array.isArray(f.methods)
+          ? (f.methods as WebMethod[])
+          : ["GET", "HEAD"],
+      allowed_domains: Array.isArray(f.allowed_domains)
+        ? f.allowed_domains.map(String)
+        : Array.isArray(f.domains)
+          ? f.domains.map(String)
+          : [],
+      denied_domains: Array.isArray(f.denied_domains) ? f.denied_domains.map(String) : [],
+      block_private_ips: typeof f.block_private_ips === "boolean" ? f.block_private_ips : true,
+      max_redirects: typeof f.max_redirects === "number" ? f.max_redirects : 3,
+      max_response_bytes:
+        typeof f.max_response_bytes === "number" ? f.max_response_bytes : DEFAULT_MAX_RESPONSE_BYTES,
+    };
+  }
+
+  return { search, fetch: fetchPol };
+}
+
+function normalizeToolSignature(label: string, raw: unknown): ToolSignature {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`${label}: must be a tool signature object`);
+  }
+  const o = raw as Record<string, unknown>;
+  const params_schema =
+    o.params_schema !== undefined ? (o.params_schema as JsonSchema) : shorthandToJsonSchema(o.args);
+  const result_schema =
+    o.result_schema !== undefined ? (o.result_schema as JsonSchema) : shorthandToJsonSchema(o.returns);
+  const out: ToolSignature = {
+    params_schema,
+    result_schema,
+    timeout_ms: typeof o.timeout_ms === "number" ? o.timeout_ms : DEFAULT_TOOL_TIMEOUT_MS,
+  };
+  if (typeof o.description === "string") out.description = o.description;
+  return out;
+}
+
+/**
+ * Validates and normalizes either a human-friendly shorthand `catalog.json` or a full canonical
+ * SPL v5 Signature Catalog into the exact canonical `SignatureCatalog` representation.
+ */
 export function validateSignatureCatalog(raw: unknown): SignatureCatalog {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("Signature catalog must be a JSON object");
   }
   const obj = raw as Record<string, unknown>;
-  if (obj.spec_version !== "5") {
+  if (obj.spec_version !== undefined && obj.spec_version !== "5") {
     throw new Error(`Unsupported catalog spec_version: ${String(obj.spec_version)}`);
   }
-  const base = createEmptyCatalog();
-  const catalog: SignatureCatalog = {
-    spec_version: "5",
-    models: (obj.models as Record<string, ModelProfile>) ?? base.models,
-    decisions: (obj.decisions as Record<string, DecisionProfile>) ?? base.decisions,
-    shell_profiles: (obj.shell_profiles as Record<string, ShellProfile>) ?? base.shell_profiles,
-    fs_roots: (obj.fs_roots as Record<string, FsRootConfig>) ?? base.fs_roots,
-    web: {
-      search: (obj.web as { search?: WebSearchPolicy })?.search ?? base.web.search,
-      fetch: (obj.web as { fetch?: WebFetchPolicy })?.fetch ?? base.web.fetch,
-    },
-    js_tools: (obj.js_tools as Record<string, ToolSignature>) ?? base.js_tools,
-    mcp_tools: (obj.mcp_tools as Record<string, Record<string, ToolSignature>>) ?? base.mcp_tools,
-  };
 
-  for (const [name, p] of Object.entries(catalog.shell_profiles)) {
-    if (!p.executable || typeof p.executable !== "string") {
-      throw new Error(`shell_profiles.${name}: missing executable`);
-    }
-    if (!Array.isArray(p.base_argv) || !Array.isArray(p.argv_template)) {
-      throw new Error(`shell_profiles.${name}: base_argv and argv_template must be arrays`);
+  const models: Record<string, ModelProfile> = {};
+  if (obj.models && typeof obj.models === "object" && !Array.isArray(obj.models)) {
+    for (const [k, v] of Object.entries(obj.models as Record<string, unknown>)) {
+      models[k] = normalizeModelProfile(k, v);
     }
   }
-  for (const [rootName, cfg] of Object.entries(catalog.fs_roots)) {
-    if (!Array.isArray(cfg.permissions)) {
-      throw new Error(`fs_roots.${rootName}: permissions must be an array`);
+
+  const decisions: Record<string, DecisionProfile> = {};
+  if (obj.decisions && typeof obj.decisions === "object" && !Array.isArray(obj.decisions)) {
+    for (const [k, v] of Object.entries(obj.decisions as Record<string, unknown>)) {
+      decisions[k] = normalizeDecisionProfile(k, v);
     }
   }
-  return catalog;
+
+  const fs_roots: Record<string, FsRootConfig> = {};
+  const rawFs = (obj.fs_roots ?? obj.fs) as Record<string, unknown> | undefined;
+  if (rawFs && typeof rawFs === "object" && !Array.isArray(rawFs)) {
+    for (const [k, v] of Object.entries(rawFs)) {
+      fs_roots[k] = normalizeFsRoot(k, v);
+    }
+  }
+
+  const shell_profiles: Record<string, ShellProfile> = {};
+  const rawShell = (obj.shell_profiles ?? obj.shell) as Record<string, unknown> | undefined;
+  if (rawShell && typeof rawShell === "object" && !Array.isArray(rawShell)) {
+    for (const [k, v] of Object.entries(rawShell)) {
+      shell_profiles[k] = normalizeShellProfile(k, v);
+    }
+  }
+
+  const js_tools: Record<string, ToolSignature> = {};
+  const rawTools = (obj.js_tools ?? obj.tools) as Record<string, unknown> | undefined;
+  if (rawTools && typeof rawTools === "object" && !Array.isArray(rawTools)) {
+    for (const [k, v] of Object.entries(rawTools)) {
+      js_tools[k] = normalizeToolSignature(`tools.${k}`, v);
+    }
+  }
+
+  const mcp_tools: Record<string, Record<string, ToolSignature>> = {};
+  const rawMcp = (obj.mcp_tools ?? obj.mcp) as Record<string, unknown> | undefined;
+  if (rawMcp && typeof rawMcp === "object" && !Array.isArray(rawMcp)) {
+    for (const [srv, toolsObj] of Object.entries(rawMcp)) {
+      if (!toolsObj || typeof toolsObj !== "object" || Array.isArray(toolsObj)) continue;
+      mcp_tools[srv] = {};
+      for (const [tName, tDef] of Object.entries(toolsObj as Record<string, unknown>)) {
+        mcp_tools[srv][tName] = normalizeToolSignature(`mcp.${srv}.${tName}`, tDef);
+      }
+    }
+  }
+
+  return {
+    spec_version: "5",
+    models,
+    decisions,
+    shell_profiles,
+    fs_roots,
+    web: normalizeWebPolicy(obj.web),
+    js_tools,
+    mcp_tools,
+  };
 }
 
 export function computeCatalogSha256(catalog: SignatureCatalog): string {

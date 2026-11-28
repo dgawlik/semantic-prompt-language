@@ -80,33 +80,59 @@ FN main () -> string locals=1
 END`;
 
 const CATALOG_SNIPPET = `{
-  "spec_version": "5",
   "models": {
-    "default": {
-      "provider": "openai",
-      "model": "gpt-4.1",
-      "max_output_tokens": 1024,
-      "strict_schema": true
-    }
+    "default": "gpt-4.1"
   },
   "decisions": {
-    "classifier_default": {
-      "adapter": "openai_logprobs",
-      "model": "gpt-4.1-mini",
-      "top_logprobs": 20
+    "classifier_default": "gpt-4.1-mini"
+  },
+  "fs": {
+    "workspace": "read",
+    "output": "readwrite"
+  },
+  "web": {
+    "search": true,
+    "fetch": ["example.com", "*.docs.org"]
+  },
+  "shell": {
+    "git_status": {
+      "cmd": ["git", "status", "--porcelain", "--", "\${path}"],
+      "cwd": "workspace",
+      "args": { "path?": "string" }
     }
   },
-  "fs_roots": {
-    "output": { "permissions": ["read", "write", "list"], "max_file_bytes": 1048576 }
+  "tools": {
+    "score_risk": {
+      "args": { "amount_cents": "int", "account_age_days": "int" },
+      "returns": { "score": "float", "flagged": "bool" }
+    }
   },
-  "shell_profiles": {
-    "git_status": {
-      "executable": "git",
-      "base_argv": ["status", "--porcelain"],
-      "cwd_root": "workspace",
-      "argv_template": ["--", "\${path}"],
-      "env_allowlist": ["LANG"],
-      "timeout_ms": 5000
+  "mcp": {
+    "crm": {
+      "get_customer": {
+        "args": { "customer_id": "string" },
+        "returns": { "tier": "\\"free\\" | \\"pro\\" | \\"enterprise\\"", "account_age_days": "int" }
+      }
+    }
+  }
+}`;
+
+const JS_TOOLS_SNIPPET = `// my_tools.mjs — passed via: spl run app.splb -c catalog.json --js-tools ./my_tools.mjs
+export function score_risk({ amount_cents, account_age_days }) {
+  const score = Number(amount_cents) / Math.max(1, Number(account_age_days) * 100);
+  return { score: Math.min(1, score), flagged: score > 0.7 };
+}`;
+
+const MCP_SERVERS_SNIPPET = `{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "\${GITHUB_TOKEN}" }
+    },
+    "crm": {
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "Authorization": "Bearer \${CRM_MCP_TOKEN}" }
     }
   }
 }`;
@@ -382,7 +408,42 @@ export default function DocsPage() {
               <code className="text-cyan-300">CAPS [...]</code> manifest directly in the bytecode header so hosts can
               audit and authorize exact capabilities before loading.
             </p>
-            <CodeBlock code={CATALOG_SNIPPET} language="json" title="catalog.json (excerpt)" />
+            <CodeBlock code={CATALOG_SNIPPET} language="json" title="catalog.json (human-friendly shorthand)" />
+
+            <div className="grid grid-cols-1 gap-5 md:grid-cols-3">
+              <div className="rounded-xl border border-white/10 bg-zinc-900/50 p-4">
+                <div className="font-mono text-xs font-semibold text-amber-300">Shell Profiles (shell.run)</div>
+                <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+                  Named argv templates executed directly via <code className="text-zinc-200">execFile</code> (
+                  <code className="text-zinc-200">shell: false</code>). Zero shell interpolation—metacharacters in{" "}
+                  <code className="text-zinc-200">{"${param}"}</code> slots are literal arguments. Mount{" "}
+                  <code className="text-zinc-200">cwd</code> with <code className="text-zinc-200">--mount workspace=.</code>.
+                </p>
+              </div>
+              <div className="rounded-xl border border-white/10 bg-zinc-900/50 p-4">
+                <div className="font-mono text-xs font-semibold text-cyan-300">Custom JS Tools (tool.&lt;name&gt;)</div>
+                <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+                  Declare <code className="text-zinc-200">args</code> / <code className="text-zinc-200">returns</code> in{" "}
+                  <code className="text-zinc-200">catalog.json</code> and pass an ESM module with{" "}
+                  <code className="text-zinc-200">--js-tools ./my_tools.mjs</code>. Outputs are strictly schema-validated
+                  and logged for offline replay.
+                </p>
+              </div>
+              <div className="rounded-xl border border-white/10 bg-zinc-900/50 p-4">
+                <div className="font-mono text-xs font-semibold text-violet-300">Stdio &amp; HTTP MCPs</div>
+                <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+                  Keep tool signatures in <code className="text-zinc-200">catalog.json</code> and transport config
+                  (stdio <code className="text-zinc-200">command</code>/<code className="text-zinc-200">args</code> or
+                  HTTP <code className="text-zinc-200">url</code>/<code className="text-zinc-200">headers</code>) in{" "}
+                  <code className="text-zinc-200">--mcp-config mcp_servers.json</code>.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <CodeBlock code={JS_TOOLS_SNIPPET} language="text" title="my_tools.mjs — Custom JS Tools" />
+              <CodeBlock code={MCP_SERVERS_SNIPPET} language="json" title="mcp_servers.json — Stdio & HTTP MCP Servers" />
+            </div>
           </section>
 
           {/* 6. SPLB 5 Bytecode */}

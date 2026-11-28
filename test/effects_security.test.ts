@@ -1,10 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
+import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
   HostRuntime,
+  McpClientManager,
   OpenAiClientLike,
   SignatureCatalog,
   StreamingSplPrinter,
@@ -12,6 +14,7 @@ import {
   createEmptyCatalog,
   runVm,
   translateProseToSpl,
+  validateSignatureCatalog,
 } from "../src/index.js";
 
 function makeFullCatalog(): SignatureCatalog {
@@ -560,5 +563,97 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
     const afterLastClear = rawTty.slice(rawTty.lastIndexOf("\r\x1b[2K") + 5);
     const occurrences = afterLastClear.split("exceeding sixty columns").length - 1;
     assert.equal(occurrences, 1);
+  });
+
+  it("connects to real external stdio MCP and HTTP server MCP via McpClientManager", async () => {
+    // 1. Real external stdio MCP server process (JSON-RPC 2.0 over stdin/stdout)
+    const stdioServerScript = `
+      const rl = require('readline').createInterface({ input: process.stdin });
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} } } }) + '\\n');
+        } else if (msg.method === 'tools/call' && msg.params.name === 'add') {
+          const sum = Number(msg.params.arguments.a) + Number(msg.params.arguments.b);
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ sum }) }] } }) + '\\n');
+        }
+      });
+    `;
+
+    // 2. Real local Streamable HTTP MCP server
+    const httpServer = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const msg = JSON.parse(body);
+        res.setHeader("Content-Type", "application/json");
+        res.setHeader("Mcp-Session-Id", "sess_test_1");
+        if (msg.method === "initialize") {
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} } } }));
+        } else if (msg.method === "notifications/initialized") {
+          res.statusCode = 202;
+          res.end();
+        } else if (msg.method === "tools/call" && msg.params.name === "get_tier") {
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { structuredContent: { tier: "enterprise" } },
+            })
+          );
+        } else {
+          res.statusCode = 404;
+          res.end();
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+    const addr = httpServer.address() as { port: number };
+    const httpUrl = `http://127.0.0.1:${addr.port}/mcp`;
+
+    const catalog = validateSignatureCatalog({
+      mcp: {
+        calc: {
+          add: {
+            args: { a: "int", b: "int" },
+            returns: { sum: "int" },
+          },
+        },
+        crm: {
+          get_tier: {
+            args: { id: "string" },
+            returns: { tier: '"free" | "pro" | "enterprise"' },
+          },
+        },
+      },
+    });
+
+    const manager = McpClientManager.fromConfigFileObject({
+      mcpServers: {
+        calc: { command: process.execPath, args: ["-e", stdioServerScript] },
+        crm: { url: httpUrl },
+      },
+    });
+
+    try {
+      const src = `
+        fn main() -> { sum: int, tier: string } {
+          let c = mcp.calc.add({ a: 20, b: 22 });
+          let t = mcp.crm.get_tier({ id: "u_99" });
+          return { sum: c.sum, tier: t.tier };
+        }
+      `;
+      const compiled = compileSource(src, catalog);
+      const host = new HostRuntime({ catalog, mcpHandler: manager.asHandler() });
+      const trace = await runVm({ bytecode: compiled.text, catalog, dispatcher: host });
+
+      assert.equal(trace.result.status, "ok");
+      assert.deepStrictEqual(trace.result.value, { sum: 42n, tier: "enterprise" });
+    } finally {
+      await manager.close();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    }
   });
 });

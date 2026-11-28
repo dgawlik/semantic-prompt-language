@@ -6,6 +6,7 @@ import {
   compileSource,
   createEmptyCatalog,
   runVm,
+  validateSignatureCatalog,
 } from "../src/index.js";
 
 function makeCatalog(): SignatureCatalog {
@@ -163,5 +164,58 @@ describe("§11.5.2 Static Type Checker & Catalog Verification", () => {
       'state bad: string = model.ask<string>("strict_mod", "hi"); fn main() -> string { return bad; }',
       "E_IMPURE_INIT"
     );
+  });
+
+  it("normalizes human-friendly shorthand catalog.json into canonical SignatureCatalog", () => {
+    const shortCat = validateSignatureCatalog({
+      models: { default: "gpt-4.1" },
+      decisions: { cls: "gpt-4.1-mini" },
+      fs: { ws: "read", out: "readwrite" },
+      web: { search: true, fetch: ["example.com", "*.docs.org"] },
+      shell: {
+        git_status: {
+          cmd: ["git", "status", "--porcelain", "--", "${path}"],
+          cwd: "ws",
+          args: { "path?": "string" },
+        },
+      },
+      tools: {
+        score: {
+          args: { amount: "int" },
+          returns: { ok: "bool", score: "float" },
+        },
+      },
+      mcp: {
+        crm: {
+          get_tier: {
+            args: { id: "string" },
+            returns: { tier: '"free" | "pro"' },
+          },
+        },
+      },
+    });
+
+    const src = `
+      fn main() -> string {
+        let d = model.decide("cls", "ok?", ["yes", "no"]);
+        let r = tool.score({ amount: 100 });
+        let m = mcp.crm.get_tier({ id: "u1" });
+        let g = shell.run("git_status", {});
+        let f = fs.read("ws", "a.txt");
+        fs.write("out", "b.txt", f);
+        let w = web.fetch("https://example.com");
+        return d + m.tier + w.body + (r.ok && g.exit_code == 0 ? "" : "");
+      }
+    `.replace('(r.ok && g.exit_code == 0 ? "" : "")', '""');
+
+    const compiled = compileSource(src, shortCat);
+    assert.ok(compiled.program.capabilities.includes("model:default") === false);
+    assert.ok(compiled.program.capabilities.includes("decision:cls"));
+    assert.ok(compiled.program.capabilities.includes("tool:score"));
+    assert.ok(compiled.program.capabilities.includes("mcp:crm.get_tier"));
+    assert.ok(compiled.program.capabilities.includes("shell:git_status"));
+    assert.ok(compiled.program.capabilities.includes("fs:ws:read"));
+    assert.ok(compiled.program.capabilities.includes("fs:out:write"));
+    assert.ok(compiled.program.capabilities.includes("web:fetch"));
   });
 });

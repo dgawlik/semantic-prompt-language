@@ -130,4 +130,5 @@ export * from "./fs_adapter.js";
 export * from "./shell_adapter.js";
 export * from "./web_adapter.js";
 export * from "./tools_adapter.js";
+export * from "./mcp_client.js";
 export * from "./openai_adapter.js";

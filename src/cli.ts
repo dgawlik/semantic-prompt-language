@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import {
   HostRuntime,
   JsToolHandler,
+  McpClientManager,
   McpToolHandler,
   SplCompileError,
   SplType,
@@ -226,7 +227,8 @@ function printCommandHelp(cmd: string): void {
       "      --save-state <file>    Atomically write final state to a specific file on clean exit",
       "      --mount <root=dir>     Mount virtual FS / shell root (repeatable)",
       "      --js-tools <mod.mjs>   ESM module exporting host JS tool handlers",
-      "      --mcp-module <mod.mjs> ESM module exporting default MCP handler(server, tool, args)",
+      "      --mcp-config <file>    MCP servers JSON (stdio command/args & HTTP server url/headers)",
+      "      --mcp-module <mod.mjs> Custom ESM module exporting default MCP handler(server, tool, args)",
       "      --limits <file.json>   Override VM logical limits JSON",
       "      --wal <wal.jsonl>      Append-only effect write-ahead log (also resumes if non-empty)",
       "      --trace-out <file>     Save full canonical trace JSON to file",
@@ -475,40 +477,15 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
   }
 
   const starterCatalog = {
-    spec_version: "5",
     models: {
-      default: {
-        provider: "openai",
-        model: "gpt-4.1",
-        max_output_tokens: 1024,
-        strict_schema: true,
-      },
+      default: "gpt-4.1",
     },
     decisions: {
-      classifier_default: {
-        adapter: "openai_logprobs",
-        model: "gpt-4.1-mini",
-        top_logprobs: 20,
-      },
+      classifier_default: "gpt-4.1-mini",
     },
-    shell_profiles: {},
-    fs_roots: {
-      output: { permissions: ["read", "write", "list", "stat"], max_file_bytes: 1048576 },
+    fs: {
+      output: "readwrite",
     },
-    web: {
-      search: { enabled: false, max_results_cap: 0 },
-      fetch: {
-        enabled: false,
-        allowed_methods: ["GET"],
-        allowed_domains: [],
-        denied_domains: [],
-        block_private_ips: true,
-        max_redirects: 3,
-        max_response_bytes: 65536,
-      },
-    },
-    js_tools: {},
-    mcp_tools: {},
   };
 
   const starterProse = [
@@ -769,6 +746,7 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
     { name: "save-state", takesValue: true },
     { name: "mount", takesValue: true, multi: true },
     { name: "js-tools", takesValue: true },
+    { name: "mcp-config", takesValue: true },
     { name: "mcp-module", takesValue: true },
     { name: "limits", takesValue: true },
     { name: "wal", takesValue: true },
@@ -900,30 +878,41 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
 
   const fsRootMounts = parseMounts(parsed.multi.mount ?? []);
   const jsTools = await loadJsTools(parsed.values["js-tools"]);
-  const mcpHandler = await loadMcpHandler(parsed.values["mcp-module"]);
+  let mcpManager: McpClientManager | undefined;
+  let mcpHandler = await loadMcpHandler(parsed.values["mcp-module"]);
+  if (parsed.values["mcp-config"]) {
+    const rawMcp = JSON.parse(fs.readFileSync(parsed.values["mcp-config"], "utf8"));
+    mcpManager = McpClientManager.fromConfigFileObject(rawMcp);
+    mcpHandler = mcpManager.asHandler();
+  }
   const openaiClient = process.env.OPENAI_API_KEY ? createOfficialOpenAiClient() : undefined;
   const dispatcher = new HostRuntime({ catalog, openaiClient, fsRootMounts, jsTools, mcpHandler });
 
-  const trace = await runVm({
-    bytecode: prog,
-    catalog: catPath ? catalog : undefined,
-    inputs,
-    initialState,
-    limits,
-    dispatcher,
-    replayLog: existingWal && existingWal.length > 0 ? existingWal : undefined,
-    replayMode: existingWal && existingWal.length > 0 ? "recovery" : "live",
-    onEffectRecorded: walPath
-      ? (rec) => {
-          fs.appendFileSync(walPath, canonicalJsonStringify(rec) + "\n", "utf8");
-        }
-      : undefined,
-    onCommitState: saveStatePath
-      ? (finalState) => {
-          fs.writeFileSync(saveStatePath, canonicalJsonStringify(finalState) + "\n", "utf8");
-        }
-      : undefined,
-  });
+  let trace: NormativeTrace;
+  try {
+    trace = await runVm({
+      bytecode: prog,
+      catalog: catPath ? catalog : undefined,
+      inputs,
+      initialState,
+      limits,
+      dispatcher,
+      replayLog: existingWal && existingWal.length > 0 ? existingWal : undefined,
+      replayMode: existingWal && existingWal.length > 0 ? "recovery" : "live",
+      onEffectRecorded: walPath
+        ? (rec) => {
+            fs.appendFileSync(walPath, canonicalJsonStringify(rec) + "\n", "utf8");
+          }
+        : undefined,
+      onCommitState: saveStatePath
+        ? (finalState) => {
+            fs.writeFileSync(saveStatePath, canonicalJsonStringify(finalState) + "\n", "utf8");
+          }
+        : undefined,
+    });
+  } finally {
+    await mcpManager?.close();
+  }
 
   const traceOutPath = parsed.values["trace-out"];
   if (traceOutPath) {
@@ -953,6 +942,7 @@ async function cmdReplay(rawArgs: string[]): Promise<void> {
     { name: "state", short: "s", takesValue: true },
     { name: "mount", takesValue: true, multi: true },
     { name: "js-tools", takesValue: true },
+    { name: "mcp-config", takesValue: true },
     { name: "mcp-module", takesValue: true },
     { name: "trace-out", aliases: ["save-trace"], takesValue: true },
     { name: "json", takesValue: false },
@@ -995,6 +985,14 @@ async function cmdReplay(rawArgs: string[]): Promise<void> {
     initialState = canonicalJsonParse(fs.readFileSync(parsed.values.state, "utf8")) as Record<string, unknown>;
   }
 
+  let replayMcpManager: McpClientManager | undefined;
+  let replayMcpHandler = strict ? undefined : await loadMcpHandler(parsed.values["mcp-module"]);
+  if (!strict && parsed.values["mcp-config"]) {
+    const rawMcp = JSON.parse(fs.readFileSync(parsed.values["mcp-config"], "utf8"));
+    replayMcpManager = McpClientManager.fromConfigFileObject(rawMcp);
+    replayMcpHandler = replayMcpManager.asHandler();
+  }
+
   const dispatcher = strict
     ? undefined
     : new HostRuntime({
@@ -1002,19 +1000,24 @@ async function cmdReplay(rawArgs: string[]): Promise<void> {
         openaiClient: process.env.OPENAI_API_KEY ? createOfficialOpenAiClient() : undefined,
         fsRootMounts: parseMounts(parsed.multi.mount ?? []),
         jsTools: await loadJsTools(parsed.values["js-tools"]),
-        mcpHandler: await loadMcpHandler(parsed.values["mcp-module"]),
+        mcpHandler: replayMcpHandler,
       });
 
-  const trace = await runVm({
-    bytecode: bc,
-    catalog: catPath ? catalog : undefined,
-    inputs,
-    initialState,
-    limits,
-    dispatcher,
-    replayLog,
-    replayMode: strict ? "strict_replay" : "recovery",
-  });
+  let trace: NormativeTrace;
+  try {
+    trace = await runVm({
+      bytecode: bc,
+      catalog: catPath ? catalog : undefined,
+      inputs,
+      initialState,
+      limits,
+      dispatcher,
+      replayLog,
+      replayMode: strict ? "strict_replay" : "recovery",
+    });
+  } finally {
+    await replayMcpManager?.close();
+  }
 
   const traceOutPath = parsed.values["trace-out"];
   if (traceOutPath) {

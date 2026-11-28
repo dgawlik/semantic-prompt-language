@@ -2,17 +2,18 @@
 
 **SPL v5** is a CLI compiler and deterministic stack VM that turns **natural-language instructions** into verifiable, replayable bytecode where **the VM—not the LLM—owns control flow**.
 
-You write plain-English workflow instructions + a **Signature Catalog** (`catalog.json`). The `spl` CLI compiles your prose via **OpenAI Lark CFG constrained decoding** and a **bounded compile-repair loop** into statically typed, canonical UTF-8 stack bytecode (`SPLB 5`), pushing model calls strictly down to typed leaf effects (`model.decide` and `model.ask<T>`).
+You write plain-English workflow instructions + a compact `catalog.json` declaring what models, folders, web domains, commands, or tools the workflow may use. The `spl` CLI compiles your prose via **OpenAI Lark CFG constrained decoding** and a **bounded compile-repair loop** (streamed live with ANSI syntax coloring) into canonical UTF-8 stack bytecode (`SPLB 5`), pushing model calls down to typed leaf effects (`model.decide` and `model.ask<T>`).
 
 See [SPEC.md](./SPEC.md) for the full normative specification.
 
 ---
 
-## What It Is & How It Works
+## Architecture & Guarantees
 
 ```text
-Natural-language prose (.txt) + Signature Catalog (catalog.json)
-   │  spl translate: OpenAI Lark CFG decoding + static typecheck + compile-repair loop
+Natural-language prose (.txt) + catalog.json
+   │  spl translate: OpenAI Lark CFG constrained decoding + live syntax-colored stream
+   │                 + static type/capability checker + bounded compile-repair loop
    ▼
 Canonical UTF-8 Textual Stack Bytecode (.splb / SPLB 5)
    │  ═══════════════ DETERMINISM BOUNDARY ═══════════════
@@ -24,14 +25,12 @@ Result + Atomic Durable State Commit + Normative Trace (.json)
 Byte-identical Normative Trace (or REPLAY_DIVERGENCE trap)
 ```
 
-### Core Guarantees
-- **Write prose, get checked bytecode:** Constrained decoding enforces the static Lark CFG ([grammar/spl_v5.lark](./grammar/spl_v5.lark)), and the compiler statically verifies types, nullability, exhaustive `switch`, strict JSON Schemas, and catalog capabilities before emitting `.splb`.
-- **VM owns control flow; models are typed data leaves:**
+- **VM owns control flow:** Branching, exhaustive `switch`, `while`/`for` loops, recursion, `try`/`catch`, checked 64-bit `int`, finite `float`, and data transforms run deterministically inside the VM.
+- **Models are typed leaf data effects:**
   - `model.decide`: Closed-set judgment via OpenAI logprob-scored softmax classifier with optional `min_confidence` thresholds and full probability vectors in the trace.
-  - `model.ask<T>`: Text or strict JSON-Schema-constrained generation via OpenAI Responses API, runtime-validated against `T`.
-- **Byte-identical bytecode & strict replay:** Once compiled to `.splb`, identical `(bytecode, inputs, initial_state, limits, effect_log)` always produces the identical result, state commit, and normative trace.
-- **Transactional durable state:** `state` variables commit atomically to `--state` / `--save-state` only on clean completion and roll back on any trap.
-- **Sandboxed capabilities:** Virtual FS mounts (`--mount`), argv-only `shell.run` (`execFile`, never `sh -c`), SSRF/domain-checked `web.fetch`, and typed JS/MCP tools (`--js-tools`, `--mcp-module`).
+  - `model.ask<T>`: Plain text or strict JSON-Schema-constrained generation via OpenAI Responses API, runtime-validated against `T`.
+- **Byte-identical bytecode & strict offline replay:** Once compiled to `.splb`, identical `(bytecode, inputs, initial_state, limits, effect_log)` always reproduces the identical output, state commit, and normative trace.
+- **Transactional durable state:** `state` variables commit atomically only on clean exit and roll back on any trap.
 
 ---
 
@@ -45,7 +44,7 @@ npm run build
 npm test
 ```
 
-Optionally install `spl` globally from this repo so you can run `spl` directly (otherwise use `node dist/src/cli.js` or `npm run spl --`):
+Optionally link `spl` globally (otherwise use `node dist/src/cli.js` or `npm run spl --`):
 
 ```bash
 npm link
@@ -53,141 +52,397 @@ npm link
 
 Set your OpenAI API key for `translate` and live model calls:
 
-```bash
-# macOS / Linux
-export OPENAI_API_KEY="sk-..."
-
+```powershell
 # Windows PowerShell
 $env:OPENAI_API_KEY="sk-..."
+
+# macOS / Linux
+export OPENAI_API_KEY="sk-..."
 ```
 
 ---
 
-## CLI Workflow: Natural Language → Bytecode → Run → Replay
+## Comprehensive `catalog.json` Guide
 
-### 1. Compile Natural Language to Bytecode (`spl translate`)
+`catalog.json` tells the SPL compiler which models, folders, web domains, shell commands, and tools a program is allowed to use. Everything omitted is **disabled by default**, and safe runtime defaults are applied automatically so you never have to write boilerplate JSON Schema.
 
-```bash
-spl translate examples/01_ticket_triage.txt \
-  --catalog examples/catalog.json \
-  --model gpt-4.1 \
-  --max-attempts 3 \
-  --emit-source ticket.spl \
-  --out ticket.splb
+### 1. Minimal `catalog.json` (7 lines)
+
+If your workflow only uses LLM generation and decisions, this is all you need:
+
+```json
+{
+  "models": {
+    "default": "gpt-4.1"
+  },
+  "decisions": {
+    "classifier_default": "gpt-4.1-mini"
+  }
+}
 ```
 
-You can also pipe prose from stdin using `-`:
+### 2. Full Human-Friendly `catalog.json`
 
-```bash
-echo "Take an integer input n and return n * 2." | spl translate - --catalog examples/catalog.json --out double.splb
+Every section is optional. Include only what your workflow uses (see [`examples/catalog.json`](./examples/catalog.json)):
+
+```json
+{
+  "models": {
+    "default": "gpt-4.1",
+    "reasoning": { "model": "gpt-6-luna", "max_output_tokens": 4096 }
+  },
+  "decisions": {
+    "classifier_default": "gpt-4.1-mini"
+  },
+  "fs": {
+    "workspace": "read",
+    "output": "readwrite"
+  },
+  "web": {
+    "search": true,
+    "fetch": ["example.com", "*.docs.org"]
+  },
+  "shell": {
+    "git_status": {
+      "cmd": ["git", "status", "--porcelain", "--", "${path}"],
+      "cwd": "workspace",
+      "args": { "path?": "string" }
+    }
+  },
+  "tools": {
+    "score_risk": {
+      "args": { "amount_cents": "int", "account_age_days": "int" },
+      "returns": { "score": "float", "flagged": "bool" }
+    }
+  },
+  "mcp": {
+    "crm": {
+      "get_customer": {
+        "args": { "customer_id": "string" },
+        "returns": {
+          "tier": "\"free\" | \"pro\" | \"enterprise\"",
+          "account_age_days": "int"
+        }
+      }
+    }
+  }
+}
 ```
 
-### 2. Inspect Compiled Bytecode & Capabilities (`spl inspect`)
+### 3. Section-by-Section Reference & Defaults
 
-Audit the exact capabilities, inputs, durable state, and SHA-256 hash before running anything:
+| Section | Shorthand | What It Expands To (Automatic Defaults) |
+|---|---|---|
+| **`models`** | `"default": "gpt-4.1"` | OpenAI Responses API, `max_output_tokens: 2048`, `strict_schema: true`, `store: false`, `temperature` omitted (safe for `gpt-5`/`gpt-6`/reasoning models). Override with `{ "model": "...", "max_output_tokens": 4096, "temperature": 0 }`. |
+| **`decisions`** | `"classifier_default": "gpt-4.1-mini"` | `adapter: "openai_logprobs"`, `top_logprobs: 20`, `store: false`. Override with `{ "model": "...", "top_logprobs": 10 }`. |
+| **`fs`** | `"workspace": "read"` or `"output": "readwrite"` | `"read"` grants `read`, `exists`, `list`, `stat`; `"readwrite"` adds `write` and `append`. Max file size defaults to **1 MB**. Path traversal (`..`, absolute paths, symlink escapes) is always blocked. |
+| **`web.search`** | `"search": true` (or a number like `10`) | Enables `web.search` with `max_results_cap: 5` (or the specified number). |
+| **`web.fetch`** | `"fetch": ["example.com", "*.docs.org"]` (or `true`) | Enables `GET`/`HEAD` requests to the listed domains (`*` wildcard subdomains supported), **SSRF private/loopback IP blocking always on**, max 3 redirects, 512 KB response cap. For `POST` or custom caps, pass `{ "domains": [...], "methods": ["GET", "POST"] }`. |
+| **`shell`** | `{ "cmd": ["git", "status", "--", "${path}"], "cwd": "workspace", "args": { "path?": "string" } }` | Runs directly via `execFile` (`shell: false`, zero shell interpolation!). Defaults: empty env, 10s timeout, 64 KB stdout/stderr cap. Optional `${param}` segments are omitted when `null`. |
+| **`tools`** | `{ "args": { ... }, "returns": { ... } }` | Registers a typed host JS tool (`tool.<name>(args)`). Defaults to 10s timeout. Arguments and return values are statically checked at compile time and validated at runtime. |
+| **`mcp`** | `{ "<server>": { "<tool>": { "args": ..., "returns": ... } } }` | Registers a typed MCP server tool (`mcp.<server>.<tool>(args)`). Defaults to 10s timeout. |
 
-```bash
-spl inspect ticket.splb
+### 4. Type Shorthand for `args` and `returns`
+
+Instead of verbose JSON Schema, write compact SPL types directly:
+
+| Shorthand | Meaning |
+|---|---|
+| `"int"`, `"float"`, `"string"`, `"bool"`, `"json"` | Primitive / JSON types |
+| `"string?"` | Nullable type (`string \| null`) |
+| `"field?": "string"` | Optional object property (may be omitted in calls) |
+| `"list<string>"` | Homogeneous list |
+| `"map<string, int>"` | String-keyed map |
+| `"\"free\" \| \"pro\" \| \"enterprise\""` | Closed string literal union (enum) |
+| `{ "nested": "int" }` | Closed nested object (`additionalProperties: false`) |
+
+> **Full Canonical JSON Schema Compatibility:** Verbose canonical catalogs (`spec_version`, `fs_roots`, `shell_profiles`, `js_tools`, `mcp_tools`, `params_schema`, `result_schema`) remain 100% supported—shorthand normalizes deterministically into the exact same canonical representation before hashing `catalog_sha256`.
+
+---
+
+## Deep Dive: Shell Profiles, Custom JS Tools, and External MCP Servers
+
+### 1. Shell Profiles (`shell.run`)
+
+**What is a shell profile?**
+A shell profile is a **named, pre-approved command template** declared in `catalog.json` that executes a binary directly via `execFile` (`shell: false`) with an explicit `argv` array. SPL programs **never** run arbitrary shell strings (`/bin/sh -c` or `cmd.exe /c` are strictly forbidden), so metacharacters like `; rm -rf /`, `|`, `$(...)`, or backticks inside arguments are treated purely as literal strings—eliminating command injection by construction.
+
+**Step 1 — Declare the profile in `catalog.json`:**
+```json
+{
+  "fs": {
+    "workspace": "read"
+  },
+  "shell": {
+    "git_status": {
+      "cmd": ["git", "status", "--porcelain", "--", "${path}"],
+      "cwd": "workspace",
+      "args": { "path?": "string" }
+    },
+    "pytest_file": {
+      "cmd": ["pytest", "-q", "${test_file}"],
+      "cwd": "workspace",
+      "args": { "test_file": "string" },
+      "env_allowlist": ["PATH", "VIRTUAL_ENV"],
+      "timeout_ms": 30000
+    }
+  }
+}
+```
+- `cmd`: First element is the executable; remaining elements are argv tokens. Any `${name}` token is substituted from `args`. If an optional argument (marked with `?`, e.g., `"path?"`) is omitted or `null`, its token is cleanly skipped.
+- `cwd`: Name of a virtual root from `fs` mounted via `--mount workspace=.` at runtime.
+- `args`: Static parameter types checked at compile time and validated at runtime.
+- Return value: Always `{ exit_code: int, stdout: string, stderr: string, truncated: bool }`. Non-zero exit codes are returned as normal data (not exceptions) so your workflow can branch on `exit_code`.
+
+**Step 2 — Reference it in natural-language prose (or SPL):**
+```text
+Run the git_status shell profile with no path filter. If exit_code is 0 and stdout is empty, return "clean", otherwise ask the default model to summarize the modified files.
 ```
 
-### 3. Run Compiled Bytecode with Durable State & Trace (`spl run`)
+**Step 3 — Run with `--mount` so the profile's `cwd` resolves safely:**
+```bash
+spl translate check_repo.txt -c catalog.json -o check_repo.splb
+spl run check_repo.splb -c catalog.json --mount workspace=.
+```
+
+---
+
+### 2. Custom JS Code Tools (`tool.<name>`)
+
+Custom JS tools let you expose any deterministic or host-side JavaScript/TypeScript logic (pricing calculators, database clients, SDK calls, custom parsers) as a statically typed SPL effect.
+
+**Step 1 — Declare the tool's signature in `catalog.json`:**
+```json
+{
+  "tools": {
+    "score_risk": {
+      "args": { "amount_cents": "int", "account_age_days": "int" },
+      "returns": { "score": "float", "flagged": "bool" }
+    },
+    "lookup_sku": {
+      "args": { "sku": "string" },
+      "returns": { "in_stock": "bool", "price_cents": "int" },
+      "timeout_ms": 3000
+    }
+  }
+}
+```
+
+**Step 2 — Implement the handlers in an ESM `.mjs` file (e.g., `my_tools.mjs`):**
+Export one function (sync or `async`) per tool name. Note that SPL `int` arguments arrive as JavaScript `BigInt` (and you can return either `number` or `BigInt` for `int` fields—the runtime boundary validates and normalizes everything against `returns`):
+
+```js
+// my_tools.mjs
+export function score_risk({ amount_cents, account_age_days }) {
+  const score = Number(amount_cents) / Math.max(1, Number(account_age_days) * 100);
+  return {
+    score: Math.min(1, score),
+    flagged: score > 0.7,
+  };
+}
+
+export async function lookup_sku({ sku }) {
+  const res = await fetch(`https://inventory.internal/sku/${encodeURIComponent(sku)}`);
+  const data = await res.json();
+  return { in_stock: Boolean(data.qty > 0), price_cents: BigInt(data.price_cents) };
+}
+```
+
+**Step 3 — Pass `--js-tools` when running:**
+```bash
+spl run workflow.splb -c catalog.json --js-tools ./my_tools.mjs --inputs inputs.json
+```
+- Arguments are deep-cloned before calling your handler so tools cannot mutate VM state.
+- Return values are strictly validated against `returns`; invalid outputs raise a catchable `TOOL_SCHEMA_ERROR`, and thrown errors raise `TOOL_ERROR`.
+- Outcomes are recorded in the effect log, so `spl replay --strict` replays your workflow offline without re-running the JS tool.
+
+---
+
+### 3. External Stdio & HTTP Server MCPs (`mcp.<server>.<tool>`)
+
+SPL separates **tool type signatures** (in `catalog.json`, hashed into `catalog_sha256` for deterministic compilation) from **server transport & credentials** (in `mcp_servers.json`, passed at runtime via `--mcp-config` so swapping dev/prod endpoints or tokens never invalidates compiled `.splb` bytecode!).
+
+**Step 1 — Declare the MCP tool signatures in `catalog.json`:**
+```json
+{
+  "mcp": {
+    "github": {
+      "get_issue": {
+        "args": { "owner": "string", "repo": "string", "issue_number": "int" },
+        "returns": { "title": "string", "state": "string", "body": "string?" }
+      }
+    },
+    "crm": {
+      "get_customer": {
+        "args": { "customer_id": "string" },
+        "returns": {
+          "tier": "\"free\" | \"pro\" | \"enterprise\"",
+          "account_age_days": "int"
+        }
+      }
+    }
+  }
+}
+```
+
+**Step 2 — Configure external stdio and/or HTTP MCP servers in `mcp_servers.json`:**
+Uses the standard `"mcpServers"` format (compatible with Claude Desktop, Cursor, VS Code, and Antigravity) with `${ENV_VAR}` expansion in `env` and `headers`:
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"
+      }
+    },
+    "crm": {
+      "url": "https://mcp.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${CRM_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+- **Stdio MCP (`command` + `args`):** SPL lazily spawns the server over newline-delimited JSON-RPC 2.0 stdin/stdout (`shell: false`), runs the `initialize` / `notifications/initialized` handshake, calls `tools/call`, and cleanly terminates the child process on exit.
+- **HTTP Server MCP (`url` + `headers`):** Connects to Streamable HTTP / SSE MCP endpoints (`application/json` and `text/event-stream`), tracks `Mcp-Session-Id` automatically, and extracts `structuredContent` or JSON text content from `tools/call` responses.
+
+**Step 3 — Run with `--mcp-config`:**
+```bash
+spl translate triage.txt -c catalog.json -o triage.splb
+spl run triage.splb -c catalog.json --mcp-config examples/mcp_servers.json --inputs inputs.json
+```
+
+*(For local mocks or custom programmatic MCP bridges, you can also pass `--mcp-module ./my_mcp_bridge.mjs` exporting `export default async function(server, tool, args) { ... }`.)*
+
+---
+
+## CLI Workflow Guide
+
+### 1. Scaffold a New Workflow (`spl init`)
 
 ```bash
+spl init
+```
+
+Creates a minimal 10-line `catalog.json` and starter `workflow.txt` in the current directory. When `./catalog.json` exists, `-c` is optional—the CLI detects it automatically.
+
+### 2. Compile Natural Language to Bytecode (`spl translate`)
+
+```bash
+spl translate examples/02_invoice_extraction.txt \
+  -c examples/catalog.json \
+  -m gpt-6-luna \
+  --emit-source invoice.spl \
+  -o invoice.splb
+```
+
+- **Live colorized streaming:** Generated SPL code streams live to `stderr` with line numbers, pretty indentation, and ANSI syntax coloring (disable with `--no-stream` or `-q`).
+- **Bounded compile-repair loop:** If the static checker catches any type, nullability, or capability error, structured diagnostics are automatically fed back to the model up to `--max-attempts` (default `3`).
+- **Stdin support:** Pipe prose directly with `-`:
+  ```bash
+  echo "Take integer n and return n * 2." | spl translate - -o double.splb
+  ```
+
+### 3. Audit Compiled Bytecode (`spl inspect`)
+
+Inspect the exact `bytecode_sha256`, `catalog_sha256`, required capabilities (`CAPS`), declared inputs, durable state, and functions before running anything:
+
+```bash
+spl inspect invoice.splb
+spl inspect invoice.splb --disasm   # include full SPLB 5 disassembly
+spl inspect invoice.splb --json     # machine-readable JSON report
+```
+
+### 4. Execute Bytecode (`spl run`)
+
+Pass inputs from a JSON file (`-i` / `--inputs`), inline JSON (`--input-json`), or typed `--arg key=value` flags (auto-coerced to the bytecode's declared `INPUTS` types—no shell JSON quoting headaches):
+
+```bash
+# Using an inputs file + durable transactional state + WAL + trace output
 spl run ticket.splb \
-  --catalog examples/catalog.json \
-  --inputs examples/01_ticket_inputs.json \
-  --state ticket_state.json \
-  --commit-state \
-  --wal ticket.wal.jsonl \
-  --trace-out ticket_trace.json
+  -c examples/catalog.json \
+  -i examples/01_ticket_inputs.json \
+  -s state.json --commit-state \
+  --wal run.wal.jsonl \
+  --trace-out trace.json
+
+# Using typed --arg flags directly
+spl run invoice.splb \
+  -c examples/catalog.json \
+  --arg raw_document="Invoice from Acme Corp: $155 USD"
+
+# Mount virtual FS roots and load JS / MCP tool modules
+spl run routing.splb \
+  -c examples/catalog.json \
+  -i examples/04_refund_inputs.json \
+  --mount workspace=. \
+  --mount output=./out_sandbox \
+  --js-tools examples/js_tools.mjs \
+  --mcp-module examples/mcp_handler.mjs
+
+# Translate & run a .txt prose file in one shot
+spl run examples/01_ticket_triage.txt -c examples/catalog.json -i examples/01_ticket_inputs.json
 ```
 
-- `--state ticket_state.json --commit-state`: Loads persistent state (if the file exists) and atomically updates it **only** if the run succeeds cleanly (rolled back on trap).
-- `--wal ticket.wal.jsonl`: Appends every completed effect to a write-ahead log for mid-run crash recovery.
-- `--trace-out ticket_trace.json`: Saves the full canonical trace JSON.
-- `--input-json '{"ticket":{"id":42,"text":"Charged twice"}}'`: Pass inputs inline without a JSON file.
-- `--result-only`: Print only the result object instead of the full trace to stdout.
+Output is colorized and human-readable on a TTY, and switches automatically to pure canonical JSON when piped (or when `--json` / `--result-only` is passed).
 
-You can also pass a `.txt` prose file directly to `spl run` to translate and execute in one command:
+### 5. Strict Offline Replay & Crash Recovery (`spl replay`)
 
 ```bash
-spl run examples/01_ticket_triage.txt \
-  --catalog examples/catalog.json \
-  --inputs examples/01_ticket_inputs.json \
-  --result-only
-```
+# Verify byte-identical normative trace offline (0 API calls; traps on REPLAY_DIVERGENCE)
+spl replay ticket.splb --trace trace.json --strict
 
-### 4. Strict Offline Replay & Crash Recovery (`spl replay`)
-
-Verify a recorded trace offline with **zero API calls** (exits non-zero on `REPLAY_DIVERGENCE` or normative trace mismatch):
-
-```bash
-spl replay ticket.splb --trace ticket_trace.json --strict
-```
-
-Recover from a mid-run crash using the partial WAL (replays completed effects from the WAL, then seamlessly resumes live execution):
-
-```bash
+# Resume a crashed run from its append-only WAL
 spl replay ticket.splb \
-  --wal ticket.wal.jsonl \
-  --catalog examples/catalog.json \
-  --inputs examples/01_ticket_inputs.json \
-  --state ticket_state.json
+  --wal run.wal.jsonl \
+  -c examples/catalog.json \
+  -i examples/01_ticket_inputs.json \
+  -s state.json
 ```
 
 ---
 
-## Running the Examples via CLI (`examples/`)
+## Running the Examples (`examples/`)
 
-All examples in `examples/` are plain natural-language `.txt` specs paired with [`examples/catalog.json`](./examples/catalog.json):
+All examples in `examples/` are plain natural-language `.txt` workflows paired with [`examples/catalog.json`](./examples/catalog.json):
 
-### Example 1: Refund Ticket Triage (Decisions + Durable State + Reply)
-```bash
-spl translate examples/01_ticket_triage.txt --catalog examples/catalog.json --out ticket.splb
-spl inspect ticket.splb
-spl run ticket.splb --catalog examples/catalog.json --inputs examples/01_ticket_inputs.json --state state.json --commit-state --trace-out trace.json
-spl replay ticket.splb --trace trace.json --strict
-```
+| Example | Prose Spec | Sample Inputs | What It Demonstrates |
+|---|---|---|---|
+| **1. Ticket Triage** | `examples/01_ticket_triage.txt` | `examples/01_ticket_inputs.json` | `model.decide` with `min_confidence`, nullability narrowing, exhaustive `switch`, durable `state`, `model.ask<string>` |
+| **2. Invoice Extraction** | `examples/02_invoice_extraction.txt` | `examples/02_invoice_inputs.json` | Strict JSON-Schema `model.ask<Invoice>`, `try`/`catch` retry checking `err.retryable`, checked `int` summation |
+| **3. Research Brief** | `examples/03_research_brief.txt` | `examples/03_research_inputs.json` | `web.search`, domain-checked `web.fetch` with fallback, `model.ask<Brief>`, virtual-root `fs.write` |
+| **4. Risk Routing** | `examples/04_refund_risk_routing.txt` | `examples/04_refund_inputs.json` | `mcp.crm.get_customer`, `tool.score_risk`, argv-only `shell.run("git_status")`, `model.decide` |
 
-### Example 2: Structured Invoice Extraction (Strict JSON Schema + Bounded Retry)
-```bash
-spl translate examples/02_invoice_extraction.txt --catalog examples/catalog.json --out invoice.splb
-spl run invoice.splb --catalog examples/catalog.json --inputs examples/02_invoice_inputs.json --result-only
-```
+---
 
-### Example 3: Research Brief (Web Search/Fetch + Virtual FS Output)
-```bash
-spl translate examples/03_research_brief.txt --catalog examples/catalog.json --out research.splb
-spl run research.splb \
-  --catalog examples/catalog.json \
-  --inputs examples/03_research_inputs.json \
-  --mount output=./out_sandbox \
-  --result-only
-```
+## VS Code Extension & Docs Website
 
-### Example 4: Hybrid Refund Risk Routing (MCP + JS Tool + Shell Profile + Decision API)
-```bash
-spl translate examples/04_refund_risk_routing.txt --catalog examples/catalog.json --out routing.splb
-spl run routing.splb \
-  --catalog examples/catalog.json \
-  --inputs examples/04_refund_inputs.json \
-  --mount workspace=. \
-  --js-tools examples/js_tools.mjs \
-  --mcp-module examples/mcp_handler.mjs \
-  --result-only
-```
+- **VS Code Syntax Highlighting (`.spl` & `.splb`):**
+  ```bash
+  npm run install:vscode      # auto-detects VS Code, Cursor, Antigravity, Windsurf
+  npm run uninstall:vscode
+  ```
+- **Interactive Documentation & Translator Website (`docs/` — Next.js + Vercel):**
+  ```bash
+  npm --prefix docs run dev   # http://localhost:3000
+  ```
+  Deploy to Vercel by pointing the project's Root Directory to `docs` (optionally set `OPENAI_API_KEY` in Vercel Environment Variables for server-side Live CFG mode).
 
 ---
 
 ## Full CLI Reference
 
-Run `spl <command> --help` for full details on any command.
+Run `spl <command> --help` for detailed flags and examples.
 
-| Command | Purpose |
+| Command | Summary |
 |---|---|
-| `spl init [dir] [--force]` | Scaffold a starter `catalog.json` and `workflow.txt` |
-| `spl translate <prose.txt\|-> [-c cat.json] [-m model] [--temperature n] [--max-attempts 3] [-o out.splb] [--emit-source out.spl]` | Compile natural language into canonical `SPLB 5` bytecode via OpenAI Lark CFG + live compile-repair progress |
-| `spl inspect <file.splb> [--disasm] [--json]` | Audit bytecode SHA-256, catalog digest, capabilities, inputs, state, and functions |
-| `spl compile <file.spl\|-> [-c cat.json] [-o out.splb]` | Compile an existing `.spl` file into canonical `SPLB 5` bytecode |
-| `spl run <file.splb\|.spl\|.txt> [-c cat.json] [-i inputs.json] [--arg k=v]... [-s state.json] [--commit-state] [--mount root=dir]... [--js-tools mod.mjs] [--mcp-module mod.mjs] [--wal wal.jsonl] [--trace-out trace.json] [--json\|--result-only]` | Execute bytecode (or auto-compile `.spl`/`.txt`) with typed `--arg` inputs, sandboxed mounts/tools, transactional state, and WAL |
-| `spl replay <file.splb> -t <trace.json> [--strict] [--wal wal.jsonl]` | Strictly verify a trace offline (`--strict`) or resume from a partial WAL |
+| `spl init [dir] [--force]` | Scaffold starter `catalog.json` and `workflow.txt` |
+| `spl translate <prose.txt\|-> [-c cat.json] [-m model] [--temperature n] [--max-attempts 3] [-o out.splb] [--emit-source out.spl] [--no-stream]` | Compile natural language to `SPLB 5` bytecode via OpenAI Lark CFG + live syntax-colored streaming |
+| `spl inspect <file.splb> [--disasm] [--json]` | Audit bytecode SHA-256, catalog digest, capabilities, inputs, state, and disassembly |
+| `spl compile <file.spl\|-> [-c cat.json] [-o out.splb]` | Compile existing `.spl` source directly to `SPLB 5` bytecode |
+| `spl run <file.splb\|.spl\|.txt> [-c cat] [-i inputs.json] [--arg k=v]... [-s state.json] [--commit-state] [--mount root=dir]... [--js-tools mod.mjs] [--mcp-module mod.mjs] [--wal wal.jsonl] [--trace-out trace.json] [--json\|--result-only]` | Execute bytecode (or auto-translate `.txt`) on the deterministic VM |
+| `spl replay <file.splb> -t <trace.json> [--strict] [--wal wal.jsonl]` | Strictly verify a trace offline or resume from a WAL |
