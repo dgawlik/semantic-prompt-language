@@ -5,6 +5,7 @@ import {
   SplCompileError,
   compileSource,
   createEmptyCatalog,
+  formatSplSource,
   lex,
   loadSplV5LarkGrammar,
   parse,
@@ -126,5 +127,17 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
       () => compileSource("type A = int;", createEmptyCatalog()),
       (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_MISSING_ENTRY")
     );
+  });
+
+  it("formats compact single-line SPL into indented multi-line SPL with byte-identical compiled bytecode", () => {
+    const oneLine =
+      'type Pair = { a: int, b: int }; input p: Pair; fn add(x: int, y: int) -> int { return x + y; } fn main() -> int { let s = add(p.a, p.b); if (s > 10) { return s; } else { return 0; } }';
+    const formatted = formatSplSource(oneLine);
+    assert.ok(formatted.split("\n").length >= 10, `Expected multi-line output, got:\n${formatted}`);
+    assert.ok(formatted.includes("  return x + y;\n"));
+    const c1 = compileSource(oneLine, createEmptyCatalog());
+    const c2 = compileSource(formatted, createEmptyCatalog());
+    assert.equal(c1.text, c2.text);
+    assert.equal(c1.sha256, c2.sha256);
   });
 });

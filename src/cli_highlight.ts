@@ -329,3 +329,176 @@ export class StreamingSplPrinter {
     this.lineNum++;
   }
 }
+
+/**
+ * Format compact/single-line or unevenly indented SPL v5 source into clean,
+ * 2-space indented multi-line SPL without altering strings, templates, or AST semantics.
+ */
+export function formatSplSource(source: string): string {
+  const lines: string[] = [];
+  let currentLine = "";
+  let atLineStart = true;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let inDoubleQuote = false;
+  let inTemplate = false;
+  let inLineComment = false;
+  let escapeNext = false;
+  let pendingBreak = false;
+
+  const commitLine = () => {
+    const cleaned = currentLine.trimEnd();
+    // Collapse multiple consecutive blank lines to at most one
+    if (cleaned.length === 0 && (lines.length === 0 || lines[lines.length - 1] === "")) {
+      currentLine = "";
+      atLineStart = true;
+      return;
+    }
+    lines.push(cleaned);
+    currentLine = "";
+    atLineStart = true;
+  };
+
+  const writeChar = (ch: string) => {
+    if (atLineStart) {
+      const level = braceDepth + (parenDepth > 0 ? 1 : 0);
+      currentLine = "  ".repeat(level);
+      atLineStart = false;
+    }
+    currentLine += ch;
+  };
+
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === "\r") continue;
+
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+        commitLine();
+      } else {
+        writeChar(ch);
+      }
+      continue;
+    }
+
+    if (escapeNext) {
+      escapeNext = false;
+      writeChar(ch);
+      continue;
+    }
+
+    if (inDoubleQuote) {
+      if (ch === "\\") escapeNext = true;
+      else if (ch === '"') inDoubleQuote = false;
+      writeChar(ch);
+      continue;
+    }
+
+    if (inTemplate) {
+      if (ch === "\\") escapeNext = true;
+      else if (ch === "`") inTemplate = false;
+      if (ch === "\n") commitLine();
+      else writeChar(ch);
+      continue;
+    }
+
+    if (ch === "/" && source[i + 1] === "/") {
+      if (pendingBreak) {
+        commitLine();
+        pendingBreak = false;
+      }
+      inLineComment = true;
+      writeChar("/");
+      continue;
+    }
+
+    if (ch === "\n") {
+      pendingBreak = false;
+      commitLine();
+      continue;
+    }
+
+    if ((ch === " " || ch === "\t") && (atLineStart || pendingBreak)) {
+      continue;
+    }
+
+    if (pendingBreak) {
+      if (ch === ";" || ch === "," || ch === ")" || ch === "]") {
+        pendingBreak = false;
+      } else {
+        commitLine();
+        pendingBreak = false;
+      }
+    }
+
+    if (ch === '"') {
+      inDoubleQuote = true;
+      writeChar(ch);
+      continue;
+    }
+
+    if (ch === "`") {
+      inTemplate = true;
+      writeChar(ch);
+      continue;
+    }
+
+    if (ch === "(") {
+      writeChar(ch);
+      parenDepth++;
+      continue;
+    }
+
+    if (ch === ")") {
+      if (parenDepth > 0) parenDepth--;
+      writeChar(ch);
+      continue;
+    }
+
+    if (ch === "{") {
+      const trimmed = currentLine.trimEnd();
+      const isBlockBrace =
+        parenDepth === 0 &&
+        (trimmed.endsWith(")") ||
+          trimmed.endsWith("else") ||
+          trimmed.endsWith("try") ||
+          trimmed.endsWith(":") ||
+          /\b(fn|if|else|switch|while|for|try|catch)\b/.test(trimmed));
+      writeChar(ch);
+      braceDepth++;
+      if (isBlockBrace) {
+        pendingBreak = true;
+      }
+      continue;
+    }
+
+    if (ch === "}") {
+      if (braceDepth > 0) braceDepth--;
+      if (!atLineStart && parenDepth === 0 && !currentLine.includes("{")) {
+        commitLine();
+      }
+      writeChar(ch);
+      if (parenDepth === 0 && !currentLine.includes("{")) {
+        pendingBreak = true;
+      }
+      continue;
+    }
+
+    if (ch === ";" && parenDepth === 0) {
+      writeChar(ch);
+      pendingBreak = true;
+      continue;
+    }
+
+    writeChar(ch);
+  }
+
+  if (currentLine.trim().length > 0) {
+    commitLine();
+  }
+  while (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  return lines.join("\n") + "\n";
+}

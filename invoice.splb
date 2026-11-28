@@ -1,18 +1,18 @@
 SPLB 5
-CATALOG f27395a9be5f5f8137efc47bf5de8107a26e0ad613c48775eb6f8dfce19e6913
+CATALOG d9a77d12df473017c612cca5ff046520e1bed5ff8ae8982bac659a05e868f298
 CAPS ["model:default"]
 INPUTS
   raw_document string NONE
 STATE
 CONSTS
   c0 I 0
-  c1 S "unknown"
+  c1 S ""
   c2 I 2
   c3 I 1
   c4 S "default"
-  c5 S "Extract the invoice fields vendor, currency, optional po_number, and items from the raw document. For a missing po_number, return null. Each item must have a description and amount_cents as an integer."
+  c5 S "Extract the invoice fields vendor, currency, po_number, and items from the supplied document. Set po_number to null if it is absent. Each item must have description and amount_cents."
   c6 S "input"
-  c7 S "raw_document"
+  c7 S "document"
   c8 S "items"
   c9 S "amount_cents"
   c10 S "status"
@@ -25,15 +25,14 @@ CONSTS
   c17 S "code"
   c18 S "retryable"
   c19 S "failed"
-  c20 S ""
 SCHEMAS
   s0 {"additionalProperties":false,"properties":{"currency":{"enum":["EUR","GBP","USD"],"type":"string"},"items":{"items":{"additionalProperties":false,"properties":{"amount_cents":{"type":"integer"},"description":{"type":"string"}},"required":["amount_cents","description"],"type":"object"},"type":"array"},"po_number":{"anyOf":[{"type":"string"},{"type":"null"}]},"vendor":{"type":"string"}},"required":["currency","items","po_number","vendor"],"type":"object"}
 FN main () -> {error_code:string?,po_number:string,status:("failed"|"parsed"),total_cents:int,vendor:string} locals=9
   0000: PUSH_CONST c0
   0001: STORE_LOCAL 0
-  0002: PUSH_TRUE
+  0002: PUSH_CONST c1
   0003: STORE_LOCAL 1
-  0004: PUSH_CONST c1
+  0004: PUSH_TRUE
   0005: STORE_LOCAL 2
   0006: LOAD_LOCAL 0
   0007: PUSH_CONST c2
@@ -41,7 +40,7 @@ FN main () -> {error_code:string?,po_number:string,status:("failed"|"parsed"),to
   0009: DUP
   0010: JMP_IF_FALSE 0013
   0011: POP
-  0012: LOAD_LOCAL 1
+  0012: LOAD_LOCAL 2
   0013: JMP_IF_FALSE 0083
   0014: LOAD_LOCAL 0
   0015: PUSH_CONST c3
@@ -104,24 +103,24 @@ FN main () -> {error_code:string?,po_number:string,status:("failed"|"parsed"),to
   0072: STORE_LOCAL 8
   0073: LOAD_LOCAL 8
   0074: GET_FIELD c17
-  0075: STORE_LOCAL 2
+  0075: STORE_LOCAL 1
   0076: LOAD_LOCAL 8
   0077: GET_FIELD c18
   0078: NOT
   0079: JMP_IF_FALSE 0082
   0080: PUSH_FALSE
-  0081: STORE_LOCAL 1
+  0081: STORE_LOCAL 2
   0082: JMP 0006
   0083: PUSH_CONST c10
   0084: PUSH_CONST c19
   0085: PUSH_CONST c12
-  0086: PUSH_CONST c20
+  0086: PUSH_CONST c1
   0087: PUSH_CONST c13
   0088: PUSH_CONST c14
   0089: PUSH_CONST c15
   0090: PUSH_CONST c0
   0091: PUSH_CONST c16
-  0092: LOAD_LOCAL 2
+  0092: LOAD_LOCAL 1
   0093: MAKE_REC 5
   0094: RET
 END

@@ -212,7 +212,7 @@ export function CodeBlock({
         className="overflow-auto p-4 font-mono text-[12.5px] leading-6"
         style={maxHeight ? { maxHeight } : undefined}
       >
-        <code>
+        <code className="table w-full">
           {lines.map((line, i) => (
             <div key={i} className="table-row">
               {showLineNumbers && (

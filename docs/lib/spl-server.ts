@@ -10,6 +10,7 @@ import {
   canonicalTypeString,
   compileSource,
   createOfficialOpenAiClient,
+  formatSplSource,
   runVm,
   sha256Hex,
   translateProseToSpl,
@@ -339,7 +340,7 @@ export async function serverTranslateProse(params: {
 
   return {
     mode: useLive ? "live" : "demo",
-    source: res.source,
+    source: formatSplSource(res.source),
     attempts: res.attempts,
     diagnosticsHistory: res.diagnosticsHistory,
     ...serializeCompileMeta(res.compiled),

@@ -23,7 +23,7 @@ import {
   validateSignatureCatalog,
 } from "./index.js";
 import { EffectRecord, NormativeTrace, VmLimits } from "./vm.js";
-import { StreamingSplPrinter } from "./cli_highlight.js";
+import { StreamingSplPrinter, formatSplSource } from "./cli_highlight.js";
 
 const CLI_VERSION = "5.0.0";
 
@@ -693,7 +693,7 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
   });
 
   if (parsed.values["emit-source"]) {
-    fs.writeFileSync(parsed.values["emit-source"], res.source, "utf8");
+    fs.writeFileSync(parsed.values["emit-source"], formatSplSource(res.source), "utf8");
     if (!quiet) console.error(`${c.green("✓", true)} Saved SPL source -> ${c.cyan(parsed.values["emit-source"], true)}`);
   }
 
