@@ -1531,7 +1531,14 @@ class Checker {
       present.add(entry.key);
       const expected = allowed[entry.key];
       if (!expected) {
-        this.err("E_UNKNOWN_FIELD", `Unknown option '${entry.key}' in ${label}`, entry.span);
+        const allowedList = Object.keys(allowed).join(", ");
+        this.err(
+          "E_UNKNOWN_FIELD",
+          `Unknown option '${entry.key}' in ${label}. Allowed options: ${allowedList}`,
+          entry.span,
+          allowedList,
+          entry.key
+        );
         this.checkExpr(entry.value, scope);
         continue;
       }

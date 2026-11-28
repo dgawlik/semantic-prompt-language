@@ -22,6 +22,7 @@ import {
   validateSignatureCatalog,
 } from "./index.js";
 import { EffectRecord, NormativeTrace, VmLimits } from "./vm.js";
+import { StreamingSplPrinter } from "./cli_highlight.js";
 
 const CLI_VERSION = "5.0.0";
 
@@ -203,7 +204,8 @@ function printCommandHelp(cmd: string): void {
       "      --emit-source <file>   Also save the generated SPL v5 source code (.spl)",
       "      --max-attempts <n>     Max compile-repair attempts (default: 3)",
       "      --temperature <n>      Explicit temperature (omitted by default for reasoning models)",
-      "  -q, --quiet                Suppress progress logs on stderr",
+      "      --no-stream            Disable live colorized streaming of generated SPL code",
+      "  -q, --quiet                Suppress progress logs and streamed preview on stderr",
       "      --json                 Print machine-readable compilation summary JSON",
       "",
       c.bold("EXAMPLE"),
@@ -652,6 +654,7 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
     { name: "emit-source", aliases: ["emit-spl"], takesValue: true },
     { name: "max-attempts", takesValue: true },
     { name: "temperature", takesValue: true },
+    { name: "no-stream", takesValue: false },
     { name: "quiet", short: "q", takesValue: false },
     { name: "json", takesValue: false },
     { name: "help", short: "h", takesValue: false },
@@ -670,6 +673,7 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
 
   const prosePath = parsed.positionals[0];
   const quiet = Boolean(parsed.bools.quiet);
+  const enableStream = !quiet && !parsed.bools["no-stream"];
   const { catalog } = resolveCatalog(parsed.values.catalog, quiet);
   const model = parsed.values.model ?? process.env.SPL_MODEL ?? "gpt-4.1";
   const maxAttempts = Number(parsed.values["max-attempts"] ?? "3");
@@ -677,6 +681,8 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
   const prose = readTextOrStdin(prosePath);
 
   const client = createOfficialOpenAiClient();
+  let printer: StreamingSplPrinter | null = null;
+
   const res = await translateProseToSpl({
     prose,
     catalog,
@@ -684,11 +690,24 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
     model,
     temperature,
     maxAttempts,
+    stream: enableStream,
     onProgress: quiet
       ? undefined
       : (ev) => {
           if (ev.type === "attempt_start") {
             console.error(c.dim(`→ Translating ${prosePath} with ${ev.model} (attempt ${ev.attempt}/${ev.maxAttempts})...`, true));
+            if (enableStream) {
+              printer = new StreamingSplPrinter((chunk) => process.stderr.write(chunk), {
+                useColor: useColorStderr,
+                isTty: Boolean(process.stderr.isTTY),
+                title: `SPL v5 · attempt ${ev.attempt}/${ev.maxAttempts} (${ev.model})`,
+              });
+            }
+          } else if (ev.type === "code_delta") {
+            printer?.push(ev.delta);
+          } else if (ev.type === "attempt_end") {
+            printer?.finish();
+            printer = null;
           } else if (ev.type === "repair") {
             const codes = ev.diagnostics.map((d) => `${d.code}: ${d.message}`).join("; ");
             console.error(c.yellow(`  ↻ Attempt ${ev.attempt} failed static checks (${codes}) — repairing...`, true));
@@ -757,6 +776,7 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
     { name: "model", short: "m", takesValue: true },
     { name: "max-attempts", takesValue: true },
     { name: "temperature", takesValue: true },
+    { name: "no-stream", takesValue: false },
     { name: "json", takesValue: false },
     { name: "result-only", takesValue: false },
     { name: "quiet", short: "q", takesValue: false },
@@ -795,6 +815,8 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
     const model = parsed.values.model ?? process.env.SPL_MODEL ?? "gpt-4.1";
     const maxAttempts = Number(parsed.values["max-attempts"] ?? "3");
     const temperature = parsed.values.temperature !== undefined ? Number(parsed.values.temperature) : undefined;
+    const enableStream = !quiet && !parsed.bools["no-stream"];
+    let runPrinter: StreamingSplPrinter | null = null;
     const translated = await translateProseToSpl({
       prose: raw,
       catalog,
@@ -802,11 +824,24 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
       model,
       temperature,
       maxAttempts,
+      stream: enableStream,
       onProgress: quiet
         ? undefined
         : (ev) => {
             if (ev.type === "attempt_start") {
               console.error(c.dim(`→ Translating ${filePath} with ${ev.model} (attempt ${ev.attempt}/${ev.maxAttempts})...`, true));
+              if (enableStream) {
+                runPrinter = new StreamingSplPrinter((chunk) => process.stderr.write(chunk), {
+                  useColor: useColorStderr,
+                  isTty: Boolean(process.stderr.isTTY),
+                  title: `SPL v5 · attempt ${ev.attempt}/${ev.maxAttempts} (${ev.model})`,
+                });
+              }
+            } else if (ev.type === "code_delta") {
+              runPrinter?.push(ev.delta);
+            } else if (ev.type === "attempt_end") {
+              runPrinter?.finish();
+              runPrinter = null;
             } else if (ev.type === "repair") {
               console.error(c.yellow(`  ↻ Attempt ${ev.attempt} failed static checks — repairing...`, true));
             }

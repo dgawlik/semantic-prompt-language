@@ -7,6 +7,7 @@ import {
   HostRuntime,
   OpenAiClientLike,
   SignatureCatalog,
+  StreamingSplPrinter,
   compileSource,
   createEmptyCatalog,
   runVm,
@@ -478,5 +479,86 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
     const trace = await runVm({ bytecode: res.compiled.text, catalog });
     assert.equal(trace.result.status, "ok");
     assert.equal(trace.result.value, 3.5);
+  });
+
+  it("streams custom_tool_call_input deltas and pretty-prints ANSI-colored SPL via StreamingSplPrinter", async () => {
+    const catalog = makeFullCatalog();
+    const chunks = [
+      'input x: int; fn main() -> string {',
+      ' let v = model.decide("cls", "Go?", ["yes", "no"]);',
+      ' return v; }',
+    ];
+    const mockStreamClient: OpenAiClientLike = {
+      responses: {
+        async create(params) {
+          assert.equal(params.stream, true);
+          return (async function* () {
+            for (const c of chunks) {
+              yield { type: "response.custom_tool_call_input.delta", delta: c };
+            }
+            yield { type: "response.custom_tool_call_input.done", input: chunks.join("") };
+          })();
+        },
+      },
+      chat: { completions: { async create() { throw new Error("unused"); } } },
+    };
+
+    const rendered: string[] = [];
+    const printer = new StreamingSplPrinter((s) => rendered.push(s), {
+      useColor: true,
+      isTty: false,
+      title: "SPL v5 · stream test",
+    });
+
+    const receivedDeltas: string[] = [];
+    const res = await translateProseToSpl({
+      prose: "Decide yes or no",
+      catalog,
+      client: mockStreamClient,
+      model: "gpt-6-luna",
+      stream: true,
+      onCodeDelta: (d) => {
+        receivedDeltas.push(d);
+        printer.push(d);
+      },
+    });
+    printer.finish();
+
+    assert.equal(receivedDeltas.length, 3);
+    assert.equal(res.attempts, 1);
+    const out = rendered.join("");
+    assert.ok(out.includes("┌─ SPL v5 · stream test"));
+    assert.ok(out.includes("└"));
+    assert.ok(out.includes("\x1b[1;36mmodel.decide\x1b[0m")); // bold cyan leaf effect
+    assert.ok(out.includes("\x1b[1;35mfn\x1b[0m")); // bold magenta keyword
+    assert.ok(out.includes("\x1b[32m\"cls\"\x1b[0m")); // green string
+    // Compact single-line input was broken into multiple indented lines
+    assert.ok(out.split("\n").length >= 6);
+
+    // Regression: TTY line wrapping on lines wider than terminal columns must NEVER duplicate lines
+    const ttyChunks: string[] = [];
+    const ttyPrinter = new StreamingSplPrinter((s) => ttyChunks.push(s), {
+      useColor: false,
+      isTty: true,
+      columns: 60,
+      title: "wrap-test",
+    });
+    const longLine =
+      'let msg = `This is a very long template string exceeding sixty columns so it wraps across multiple rows: ${x}`;';
+    for (let i = 0; i < longLine.length; i += 6) {
+      ttyPrinter.push(longLine.slice(i, i + 6));
+    }
+    ttyPrinter.finish();
+
+    // Simulate a terminal interpreting \r\x1b[2K (only clears current physical row)
+    let rawTty = ttyChunks.join("");
+    const clearMatches = rawTty.match(/\r\x1b\[2K/g) ?? [];
+    // Once wrapped past column 60, no more \r\x1b[2K may be emitted for the rest of that line!
+    // Total chars before col 60 (~52 chars / 6 = ~8 repaints max), never one per 6-char chunk for the full 112 chars
+    assert.ok(clearMatches.length <= 10, `Expected <= 10 single-row repaints before wrap, got ${clearMatches.length}`);
+    // Verify the final substring after the last clear contains the complete longLine exactly once
+    const afterLastClear = rawTty.slice(rawTty.lastIndexOf("\r\x1b[2K") + 5);
+    const occurrences = afterLastClear.split("exceeding sixty columns").length - 1;
+    assert.equal(occurrences, 1);
   });
 });

@@ -7,4 +7,5 @@ export * from "./checker.js";
 export * from "./compiler.js";
 export * from "./builtins.js";
 export * from "./vm.js";
+export * from "./cli_highlight.js";
 export * from "./host/index.js";

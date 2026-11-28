@@ -14,23 +14,45 @@ import { CompileResult, compileSource } from "../compiler.js";
 import { JsonSchema, SplCompileError, SplDiagnostic } from "../types.js";
 import { EffectDispatchResult } from "../vm.js";
 
+export interface ResponseStreamEventLike {
+  type: string;
+  delta?: string;
+  input?: string;
+  response?: {
+    id?: string;
+    output_text?: string;
+    output?: Array<{
+      type?: string;
+      name?: string;
+      input?: string;
+      content?: Array<{ type?: string; text?: string }>;
+    }>;
+    usage?: Record<string, unknown>;
+  };
+}
+
+export interface ResponseObjectLike {
+  id?: string;
+  output_text?: string;
+  output?: Array<{
+    type?: string;
+    name?: string;
+    input?: string;
+    content?: Array<{ type?: string; text?: string }>;
+  }>;
+  usage?: Record<string, unknown>;
+}
+
 /**
  * Minimal structural interface over the official OpenAI SDK client so tests can
  * inject deterministic mocks while production uses `new OpenAI(...)`.
  */
 export interface OpenAiClientLike {
   responses: {
-    create(params: Record<string, unknown>, options?: Record<string, unknown>): Promise<{
-      id?: string;
-      output_text?: string;
-      output?: Array<{
-        type?: string;
-        name?: string;
-        input?: string;
-        content?: Array<{ type?: string; text?: string }>;
-      }>;
-      usage?: Record<string, unknown>;
-    }>;
+    create(
+      params: Record<string, unknown>,
+      options?: Record<string, unknown>
+    ): Promise<ResponseObjectLike | AsyncIterable<ResponseStreamEventLike>>;
   };
   chat: {
     completions: {
@@ -114,10 +136,10 @@ export class OpenAiModelAskAdapter {
     };
 
     try {
-      const resp = await this.client.responses.create(reqParams, {
+      const resp = (await this.client.responses.create(reqParams, {
         timeout: profile.timeout_ms ?? 30_000,
         maxRetries: 0,
-      });
+      })) as ResponseObjectLike;
 
       const rawText = extractResponseText(resp);
       const meta = {
@@ -334,6 +356,8 @@ export function loadSplV5LarkGrammar(): string {
 
 export type TranslateProgressEvent =
   | { type: "attempt_start"; attempt: number; maxAttempts: number; model: string }
+  | { type: "code_delta"; attempt: number; delta: string }
+  | { type: "attempt_end"; attempt: number; source: string }
   | { type: "repair"; attempt: number; maxAttempts: number; diagnostics: SplDiagnostic[] }
   | { type: "compiled"; attempt: number; sha256: string; capabilities: string[] };
 
@@ -346,6 +370,8 @@ export interface TranslateOptions {
   temperature?: number;
   maxOutputTokens?: number;
   larkGrammar?: string;
+  stream?: boolean;
+  onCodeDelta?: (delta: string, accumulated: string) => void;
   onProgress?: (event: TranslateProgressEvent) => void;
 }
 
@@ -382,8 +408,22 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
       role: "system",
       content: [
         "Translate the user's natural-language specification into valid SPL v5 source code via the emit_spl tool.",
-        "Push all classification/judgment to model.decide(...) and generation/extraction to model.ask<T>(...).",
-        "VM owns all control flow. Every variable, input, state, and function must be statically typed.",
+        "The VM owns all control flow. Push open-ended extraction/generation to model.ask<T>(...) and closed classification to model.decide(...).",
+        "",
+        "SPL v5 Language & Effect Reference (STRICT — do not invent option keys or fields):",
+        "- Module header: `type Name = ...;`, `input name: Type;`, `state name: Type = pure_init;`, `fn helper(...) -> Ret { ... }`, `fn main() -> Ret { ... }` (0 params on main; do NOT mix `fn main` with top-level statements).",
+        "- Types: `null`, `bool`, `int`, `float`, `string`, `json`, `void`, `Error`, `T?`, `list<T>`, `map<string, T>`, `{ field: T, ... }`, `\"a\" | \"b\"` (>=2 distinct string literals). No recursive types, no `int | string` unions, no implicit int/float coercion (use `as float` / `as int`).",
+        "- Mutability & Nullability: `let` is immutable, `let mut` is mutable. Access `T?` via `?.`, `??`, or narrow immutable bindings with `if (x == null) { return ...; }` / `if (x != null) { ... }`.",
+        "- Error handling: `try { ... } catch (err) { ... }` binds `err: Error` with fields `{ code: string, message: string, retryable: bool, details: json? }`. Check `err.code` and `err.retryable` directly in VM logic.",
+        "- model.ask<T>(profile_lit, prompt: string, opts?: { system?: string, input?: json }) -> T  [ONLY `system` and `input` are valid keys in opts! Pass extra data inside `input` or interpolate into `prompt`.]",
+        "- model.decide(profile_lit, prompt: string, [\"opt1\", \"opt2\", ...], opts?: { min_confidence?: float, system?: string, context?: json }) -> (\"opt1\" | \"opt2\" | ...) or nullable if `min_confidence` is set  [ONLY `min_confidence`, `system`, `context` are valid keys in opts!]",
+        "- web.search(query: string, opts?: { max_results?: int, domain?: string }) -> list<{ title: string, url: string, snippet: string }>",
+        "- web.fetch(url: string, opts?: { method?: \"GET\" | \"HEAD\" | \"POST\", headers?: map<string, string>, body?: string }) -> { status: int, url: string, content_type: string, headers: map<string, string>, body: string, truncated: bool }",
+        "- fs.read/exists/list/stat(root_lit, path) and fs.write/append(root_lit, path, content)",
+        "- shell.run(profile_lit, args_record) -> { exit_code: int, stdout: string, stderr: string, truncated: bool }",
+        "- tool.<name>(args_record), mcp.<server>.<tool>(args_record)",
+        "- Pure built-ins: `len(x)`, `str.slice/split/join/trim/lower/upper/contains/starts_with/ends_with/replace`, `list.push/slice/concat/contains`, `map.has/get/set/delete/keys/values`, `math.abs_i/abs_f/min_i/max_i/min_f/max_f/floor/ceil/round`, `json.parse`, `json.stringify`.",
+        "",
         `Available Signature Catalog: ${catalogSummary}`,
       ].join("\n"),
     },
@@ -397,6 +437,7 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     opts.onProgress?.({ type: "attempt_start", attempt, maxAttempts, model: opts.model });
+    const wantStream = Boolean(opts.stream || opts.onCodeDelta);
     const resp = await opts.client.responses.create(
       {
         model: opts.model,
@@ -404,6 +445,7 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
         ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
         max_output_tokens: opts.maxOutputTokens ?? 16384,
         store: false,
+        ...(wantStream ? { stream: true } : {}),
         tools: [
           {
             type: "custom",
@@ -421,7 +463,55 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
       { maxRetries: 0 }
     );
 
-    const code = extractLarkToolCode(resp);
+    let code = "";
+    if (isAsyncIterable(resp)) {
+      let sawCustomDelta = false;
+      let doneInput = "";
+      let fallbackText = "";
+      let completedResp: ResponseObjectLike | undefined;
+
+      for await (const ev of resp) {
+        if (ev.type === "response.custom_tool_call_input.delta" && typeof ev.delta === "string") {
+          sawCustomDelta = true;
+          code += ev.delta;
+          opts.onCodeDelta?.(ev.delta, code);
+          opts.onProgress?.({ type: "code_delta", attempt, delta: ev.delta });
+        } else if (ev.type === "response.custom_tool_call_input.done" && typeof ev.input === "string") {
+          doneInput = ev.input;
+        } else if (ev.type === "response.output_text.delta" && typeof ev.delta === "string") {
+          fallbackText += ev.delta;
+        } else if (ev.type === "response.completed" && ev.response) {
+          completedResp = ev.response;
+        }
+      }
+
+      if (doneInput) {
+        if (!sawCustomDelta) {
+          opts.onCodeDelta?.(doneInput, doneInput);
+          opts.onProgress?.({ type: "code_delta", attempt, delta: doneInput });
+        }
+        code = doneInput;
+      } else if (!code && fallbackText) {
+        code = fallbackText;
+        opts.onCodeDelta?.(fallbackText, fallbackText);
+        opts.onProgress?.({ type: "code_delta", attempt, delta: fallbackText });
+      } else if (!code && completedResp) {
+        code = extractLarkToolCode(completedResp);
+        if (code) {
+          opts.onCodeDelta?.(code, code);
+          opts.onProgress?.({ type: "code_delta", attempt, delta: code });
+        }
+      }
+    } else {
+      code = extractLarkToolCode(resp);
+      if (wantStream && code) {
+        opts.onCodeDelta?.(code, code);
+        opts.onProgress?.({ type: "code_delta", attempt, delta: code });
+      }
+    }
+
+    opts.onProgress?.({ type: "attempt_end", attempt, source: code });
+
     try {
       const compiled = compileSource(code, opts.catalog);
       opts.onProgress?.({
@@ -481,6 +571,10 @@ function extractLarkToolCode(resp: {
     }
   }
   return extractResponseText(resp);
+}
+
+function isAsyncIterable<T>(v: unknown): v is AsyncIterable<T> {
+  return Boolean(v && typeof v === "object" && Symbol.asyncIterator in (v as object));
 }
 
 export function createOfficialOpenAiClient(apiKey = process.env.OPENAI_API_KEY): OpenAiClientLike {
