@@ -21,6 +21,7 @@ const SECTIONS = [
   { id: "capabilities", label: "Catalog & Sandboxing", icon: ShieldCheck },
   { id: "bytecode", label: "SPLB 5 Bytecode", icon: Cpu },
   { id: "state-replay", label: "State & Strict Replay", icon: Database },
+  { id: "inputs", label: "Passing Inputs", icon: FileCode2 },
   { id: "cli", label: "CLI & VS Code Plugin", icon: Terminal },
 ];
 
@@ -138,6 +139,34 @@ const MCP_SERVERS_SNIPPET = `{
     }
   }
 }`;
+
+const INPUTS_JSON_SNIPPET = `{
+  "ticket": {
+    "id": 1042,
+    "text": "Charged twice on my April statement"
+  }
+}`;
+
+const PASSING_INPUTS_CLI_SNIPPET = `# 0. Inspect required inputs & types on any compiled .splb
+spl inspect ticket.splb
+
+# 1. JSON file (-i / --inputs / --input) — recommended for objects, lists & PowerShell
+spl run ticket.splb -c examples/catalog.json -i examples/01_ticket_inputs.json
+
+# 2. Typed repeatable --arg key=value (auto-coerced to declared SPL types)
+spl run routing.splb -c examples/catalog.json \\
+  --arg customer_id="cust_pro_42" \\
+  --arg refund_cents=4500 \\
+  --arg reason="Duplicate invoice"
+
+# 3. Mix a base JSON file with --arg overrides (precedence: --inputs < --input-json < --arg)
+spl run research.splb -c examples/catalog.json \\
+  -i examples/03_research_inputs.json \\
+  --arg out_file="custom_report.md"
+
+# 4. Inline JSON object (bash / zsh)
+spl run ticket.splb -c examples/catalog.json \\
+  --input-json '{"ticket":{"id":42,"text":"Charged twice"}}'`;
 
 const CLI_DOCS_SNIPPET = `# Scaffold a starter catalog.json + workflow.txt
 spl init
@@ -525,7 +554,55 @@ export default function DocsPage() {
             </p>
           </section>
 
-          {/* 8. CLI & VS Code */}
+          {/* 8. Passing Inputs */}
+          <section id="inputs" className="scroll-mt-24 space-y-5">
+            <h2 className="text-2xl font-bold tracking-tight text-white">Passing Inputs</h2>
+            <p className="text-sm leading-relaxed text-zinc-400">
+              Every compiled <code className="text-cyan-300">.splb</code> declares its typed{" "}
+              <code className="text-zinc-200">INPUTS</code> table in the header. Run{" "}
+              <code className="text-zinc-200">spl inspect &lt;file.splb&gt;</code> to see required vs. defaulted inputs,
+              then supply them via a JSON file (<code className="text-zinc-200">-i</code>), repeatable typed{" "}
+              <code className="text-zinc-200">--arg key=value</code> flags, or inline{" "}
+              <code className="text-zinc-200">--input-json</code>.
+            </p>
+
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+              <div className="rounded-xl border border-white/10 bg-zinc-900/50 p-4">
+                <div className="font-mono text-xs font-semibold text-cyan-300">-i / --inputs &lt;file.json&gt;</div>
+                <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+                  Best for nested records, lists, and Windows PowerShell (avoids shell quote stripping). Top-level JSON
+                  keys map directly to declared <code className="text-zinc-200">input</code> names.
+                </p>
+              </div>
+              <div className="rounded-xl border border-white/10 bg-zinc-900/50 p-4">
+                <div className="font-mono text-xs font-semibold text-violet-300">--arg key=value</div>
+                <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+                  Repeatable flag auto-coerced using the bytecode&apos;s declared type (<code className="text-amber-300">int</code>,{" "}
+                  <code className="text-amber-300">float</code>, <code className="text-amber-300">bool</code>,{" "}
+                  <code className="text-amber-300">string</code>, <code className="text-amber-300">null</code>, or JSON).
+                </p>
+              </div>
+              <div className="rounded-xl border border-white/10 bg-zinc-900/50 p-4">
+                <div className="font-mono text-xs font-semibold text-emerald-300">Validation &amp; Precedence</div>
+                <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+                  Merge order: <code className="text-zinc-200">--inputs</code> →{" "}
+                  <code className="text-zinc-200">--input-json</code> → <code className="text-zinc-200">--arg</code>.
+                  All values are strictly validated before execution starts; extra record keys are rejected.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              <div className="lg:col-span-5">
+                <CodeBlock code={INPUTS_JSON_SNIPPET} language="json" title="01_ticket_inputs.json" />
+              </div>
+              <div className="lg:col-span-7">
+                <CodeBlock code={PASSING_INPUTS_CLI_SNIPPET} language="bash" title="CLI Input Methods" />
+              </div>
+            </div>
+          </section>
+
+          {/* 9. CLI & VS Code */}
           <section id="cli" className="scroll-mt-24 space-y-5">
             <h2 className="text-2xl font-bold tracking-tight text-white">CLI Reference &amp; VS Code Extension</h2>
             <CodeBlock code={CLI_DOCS_SNIPPET} language="bash" title="End-to-End CLI Commands" />

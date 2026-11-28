@@ -357,7 +357,68 @@ spl inspect invoice.splb --disasm   # include full SPLB 5 disassembly
 spl inspect invoice.splb --json     # machine-readable JSON report
 ```
 
-### 4. Execute Bytecode (`spl run`)
+### 4. Passing Inputs (`-i`, `--arg`, `--input-json`)
+
+Before running a compiled `.splb`, check what inputs it expects with `spl inspect`:
+
+```bash
+spl inspect ticket.splb
+# Inputs (1):
+#   ticket: {id:int,text:string}  [required]
+```
+
+You can supply inputs in **three ways** (and combine them—later sources override earlier ones in the order `--inputs` → `--input-json` → `--arg`):
+
+#### Option A: JSON File (`-i` / `--inputs` / `--input`) — *Recommended for records, lists & PowerShell*
+
+Create a JSON object whose top-level keys match the declared `input` names (see [`examples/01_ticket_inputs.json`](./examples/01_ticket_inputs.json)):
+
+```json
+{
+  "ticket": {
+    "id": 1042,
+    "text": "Charged twice on my April statement"
+  }
+}
+```
+
+```bash
+spl run ticket.splb -c examples/catalog.json -i examples/01_ticket_inputs.json
+```
+
+#### Option B: Typed `--arg key=value` Flags (Repeatable) — *Best for primitives & quick overrides*
+
+Values are **automatically coerced** using the bytecode's declared `INPUTS` types (no JSON quoting needed for strings, ints, floats, bools, or `null`):
+
+```bash
+# Strings, integers, floats, booleans, and null
+spl run routing.splb -c examples/catalog.json \
+  --arg customer_id="cust_pro_42" \
+  --arg refund_cents=4500 \
+  --arg reason="Duplicate invoice"
+
+# Override a single field from a base JSON fixture
+spl run research.splb -c examples/catalog.json \
+  -i examples/03_research_inputs.json \
+  --arg out_file="custom_report.md"
+```
+
+#### Option C: Inline JSON Object (`--input-json`)
+
+```bash
+# bash / zsh
+spl run ticket.splb -c examples/catalog.json --input-json '{"ticket":{"id":42,"text":"Charged twice"}}'
+```
+
+> **Windows PowerShell tip:** PowerShell 5.1 strips unescaped inner double quotes in native argv strings—use `-i inputs.json` for nested JSON objects, or `--arg key="value"` for strings/numbers/booleans.
+
+**Validation & Defaults:**
+- Inputs with defaults (e.g. `input out_file: string = "brief.md";`) are optional.
+- If any required input is missing, `spl run` prints the exact missing names, types, and a ready-to-copy `--arg` hint.
+- All inputs are strictly validated against their SPL types before execution starts (closed records reject unknown fields, `int` enforces signed 64-bit bounds, `float` must be finite).
+- **Inputs vs. Durable State:** Inputs (`-i` / `--arg`) are immutable per-run parameters; durable state (`-s state.json --commit-state`) persists across runs and commits atomically on clean completion.
+
+### 5. Execute Bytecode (`spl run`)
 
 Pass inputs from a JSON file (`-i` / `--inputs`), inline JSON (`--input-json`), or typed `--arg key=value` flags (auto-coerced to the bytecode's declared `INPUTS` types—no shell JSON quoting headaches):
 
@@ -390,7 +451,7 @@ spl run examples/01_ticket_triage.txt -c examples/catalog.json -i examples/01_ti
 
 Output is colorized and human-readable on a TTY, and switches automatically to pure canonical JSON when piped (or when `--json` / `--result-only` is passed).
 
-### 5. Strict Offline Replay & Crash Recovery (`spl replay`)
+### 6. Strict Offline Replay & Crash Recovery (`spl replay`)
 
 ```bash
 # Verify byte-identical normative trace offline (0 API calls; traps on REPLAY_DIVERGENCE)
