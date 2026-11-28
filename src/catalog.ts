@@ -19,11 +19,14 @@ import {
 export type FsPermission = "read" | "write" | "append" | "exists" | "list" | "stat";
 export type WebMethod = "GET" | "HEAD" | "POST";
 
+export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high";
+
 export interface ModelProfile {
   provider: string;
   model: string;
   max_output_tokens: number;
   temperature?: number;
+  reasoning_effort?: ReasoningEffort;
   strict_schema: boolean;
   store?: boolean;
   timeout_ms?: number;
@@ -234,12 +237,14 @@ function parseSimpleTypeString(raw: string): SplType {
   }
 }
 
+const DEFAULT_MAX_OUTPUT_TOKENS = 16_384;
+
 function normalizeModelProfile(name: string, raw: unknown): ModelProfile {
   if (typeof raw === "string") {
     return {
       provider: "openai",
       model: raw,
-      max_output_tokens: 2048,
+      max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
       strict_schema: true,
     };
   }
@@ -253,10 +258,11 @@ function normalizeModelProfile(name: string, raw: unknown): ModelProfile {
   const out: ModelProfile = {
     provider: typeof o.provider === "string" ? o.provider : "openai",
     model: o.model,
-    max_output_tokens: typeof o.max_output_tokens === "number" ? o.max_output_tokens : 2048,
+    max_output_tokens: typeof o.max_output_tokens === "number" ? o.max_output_tokens : DEFAULT_MAX_OUTPUT_TOKENS,
     strict_schema: typeof o.strict_schema === "boolean" ? o.strict_schema : true,
   };
   if (typeof o.temperature === "number") out.temperature = o.temperature;
+  if (typeof o.reasoning_effort === "string") out.reasoning_effort = o.reasoning_effort as ReasoningEffort;
   if (typeof o.store === "boolean") out.store = o.store;
   if (typeof o.timeout_ms === "number") out.timeout_ms = o.timeout_ms;
   return out;

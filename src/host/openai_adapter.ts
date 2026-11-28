@@ -33,6 +33,8 @@ export interface ResponseStreamEventLike {
 
 export interface ResponseObjectLike {
   id?: string;
+  status?: string;
+  incomplete_details?: { reason?: string } | null;
   output_text?: string;
   output?: Array<{
     type?: string;
@@ -123,6 +125,7 @@ export class OpenAiModelAskAdapter {
       max_output_tokens: profile.max_output_tokens,
       store: profile.store ?? false,
       ...(profile.temperature !== undefined ? { temperature: profile.temperature } : {}),
+      ...(profile.reasoning_effort !== undefined ? { reasoning: { effort: profile.reasoning_effort } } : {}),
       text: isPlainText
         ? { format: { type: "text" } }
         : {
@@ -137,7 +140,7 @@ export class OpenAiModelAskAdapter {
 
     try {
       const resp = (await this.client.responses.create(reqParams, {
-        timeout: profile.timeout_ms ?? 30_000,
+        timeout: profile.timeout_ms ?? 120_000,
         maxRetries: 0,
       })) as ResponseObjectLike;
 
@@ -147,6 +150,26 @@ export class OpenAiModelAskAdapter {
         latency_ms: Date.now() - startMs,
         usage: resp.usage ?? null,
       };
+
+      const incompleteReason =
+        resp.status === "incomplete" ? (resp.incomplete_details?.reason ?? "incomplete") : null;
+      if (incompleteReason === "max_output_tokens" && (!rawText.trim() || !isPlainText)) {
+        const reasoningTokens = (
+          resp.usage?.output_tokens_details as { reasoning_tokens?: number } | undefined
+        )?.reasoning_tokens;
+        const rInfo = reasoningTokens !== undefined ? ` (reasoning_tokens=${reasoningTokens})` : "";
+        return {
+          outcome: {
+            status: "error",
+            error: new SplRecoverableError(
+              "MODEL_OUTPUT_TRUNCATED",
+              `Model response truncated at max_output_tokens=${profile.max_output_tokens}${rInfo}; increase max_output_tokens or set reasoning_effort in catalog.json`,
+              true
+            ).errObj,
+          },
+          non_normative_meta: meta,
+        };
+      }
 
       if (isPlainText) {
         return { outcome: { status: "ok", value: rawText }, non_normative_meta: meta };
@@ -419,7 +442,7 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
         "- model.decide(profile_lit, prompt: string, [\"opt1\", \"opt2\", ...], opts?: { min_confidence?: float, system?: string, context?: json }) -> (\"opt1\" | \"opt2\" | ...) or nullable if `min_confidence` is set  [ONLY `min_confidence`, `system`, `context` are valid keys in opts!]",
         "- web.search(query: string, opts?: { max_results?: int, domain?: string }) -> list<{ title: string, url: string, snippet: string }>",
         "- web.fetch(url: string, opts?: { method?: \"GET\" | \"HEAD\" | \"POST\", headers?: map<string, string>, body?: string }) -> { status: int, url: string, content_type: string, headers: map<string, string>, body: string, truncated: bool }",
-        "- fs.read/exists/list/stat(root_lit, path) and fs.write/append(root_lit, path, content)",
+        "- fs.read/exists/list/stat(root_lit, path) and fs.write/append(root_lit, path, content). IMPORTANT: fs.list(root, dir) returns bare entry basenames (NOT prefixed with dir) and includes subdirectories; when dir is not \".\", build child paths as `${dir}/${entry}` and check `fs.stat(root, fullPath).is_file` before calling `fs.read`.",
         "- shell.run(profile_lit, args_record) -> { exit_code: int, stdout: string, stderr: string, truncated: bool }",
         "- tool.<name>(args_record), mcp.<server>.<tool>(args_record)",
         "- Pure built-ins: `len(x)`, `str.slice/split/join/trim/lower/upper/contains/starts_with/ends_with/replace`, `list.push/slice/concat/contains`, `map.has/get/set/delete/keys/values`, `math.abs_i/abs_f/min_i/max_i/min_f/max_f/floor/ceil/round`, `json.parse`, `json.stringify`.",
@@ -438,30 +461,41 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     opts.onProgress?.({ type: "attempt_start", attempt, maxAttempts, model: opts.model });
     const wantStream = Boolean(opts.stream || opts.onCodeDelta);
-    const resp = await opts.client.responses.create(
-      {
-        model: opts.model,
-        input: messages,
-        ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
-        max_output_tokens: opts.maxOutputTokens ?? 16384,
-        store: false,
-        ...(wantStream ? { stream: true } : {}),
-        tools: [
-          {
-            type: "custom",
-            name: "emit_spl",
-            description: "Emit syntactically valid SPL v5 source code conforming to the Lark CFG.",
-            format: {
-              type: "grammar",
-              syntax: "lark",
-              definition: grammar,
+    let resp: ResponseObjectLike | AsyncIterable<ResponseStreamEventLike>;
+    try {
+      resp = await opts.client.responses.create(
+        {
+          model: opts.model,
+          input: messages,
+          ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+          max_output_tokens: opts.maxOutputTokens ?? 16384,
+          store: false,
+          ...(wantStream ? { stream: true } : {}),
+          tools: [
+            {
+              type: "custom",
+              name: "emit_spl",
+              description: "Emit syntactically valid SPL v5 source code conforming to the Lark CFG.",
+              format: {
+                type: "grammar",
+                syntax: "lark",
+                definition: grammar,
+              },
             },
-          },
-        ],
-        tool_choice: { type: "custom", name: "emit_spl" },
-      },
-      { maxRetries: 0 }
-    );
+          ],
+          tool_choice: { type: "custom", name: "emit_spl" },
+        },
+        { maxRetries: 0 }
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("Invalid value: 'custom'") || msg.includes("custom")) {
+        throw new Error(
+          `Model '${opts.model}' does not support OpenAI Lark CFG custom tools (${msg}). Use a GPT-5/GPT-6 model (e.g. -m gpt-5 or -m gpt-6-luna).`
+        );
+      }
+      throw err;
+    }
 
     let code = "";
     if (isAsyncIterable(resp)) {

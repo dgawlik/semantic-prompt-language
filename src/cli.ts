@@ -200,7 +200,7 @@ function printCommandHelp(cmd: string): void {
       "",
       c.bold("OPTIONS"),
       "  -c, --catalog <file>       Signature Catalog JSON (auto-uses ./catalog.json if present)",
-      "  -m, --model <id>           OpenAI model ID (default: $SPL_MODEL or gpt-4.1)",
+      "  -m, --model <id>           OpenAI model ID (default: $SPL_MODEL, catalog default model, or gpt-5)",
       "  -o, --out <file.splb>      Write compiled bytecode to file (prints to stdout if omitted)",
       "      --emit-source <file>   Also save the generated SPL v5 source code (.spl)",
       "      --max-attempts <n>     Max compile-repair attempts (default: 3)",
@@ -324,13 +324,30 @@ function resolveCatalog(flagPath: string | undefined, quiet: boolean): { catalog
 function parseMounts(specs: string[]): Record<string, string> {
   const mounts: Record<string, string> = {};
   for (const spec of specs) {
-    const eq = spec.indexOf("=");
-    if (eq <= 0) {
-      throw new Error(`Invalid --mount '${spec}'; expected <root>=<host_directory>`);
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)[=:](.+)$/.exec(spec);
+    if (!m) {
+      throw new Error(`Invalid --mount '${spec}'; expected <root>=<host_directory> or <root>:<host_directory>`);
     }
-    mounts[spec.slice(0, eq)] = path.resolve(spec.slice(eq + 1));
+    mounts[m[1]] = path.resolve(m[2]);
   }
   return mounts;
+}
+
+function writeFileEnsuringDir(filePath: string, content: string): void {
+  fs.mkdirSync(path.dirname(path.resolve(filePath)), { recursive: true });
+  fs.writeFileSync(filePath, content, "utf8");
+}
+
+function appendFileEnsuringDir(filePath: string, content: string): void {
+  fs.mkdirSync(path.dirname(path.resolve(filePath)), { recursive: true });
+  fs.appendFileSync(filePath, content, "utf8");
+}
+
+function resolveTranslatorModel(
+  flagModel: string | undefined,
+  catalog: ReturnType<typeof createEmptyCatalog>
+): string {
+  return flagModel ?? process.env.SPL_MODEL ?? catalog.models.default?.model ?? "gpt-5";
 }
 
 function coerceCliArg(rawVal: string, declaredType?: SplType): unknown {
@@ -604,7 +621,7 @@ async function cmdCompile(rawArgs: string[]): Promise<void> {
   try {
     const res = compileSource(src, catalog);
     if (parsed.values.out) {
-      fs.writeFileSync(parsed.values.out, res.text, "utf8");
+      writeFileEnsuringDir(parsed.values.out, res.text);
       if (!quiet) {
         console.error(
           `${c.green("✓", true)} Compiled ${srcPath} -> ${c.cyan(parsed.values.out, true)} ${c.dim(`(sha256: ${res.sha256.slice(0, 12)}...)`, true)}`
@@ -652,7 +669,7 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
   const quiet = Boolean(parsed.bools.quiet);
   const enableStream = !quiet && !parsed.bools["no-stream"];
   const { catalog } = resolveCatalog(parsed.values.catalog, quiet);
-  const model = parsed.values.model ?? process.env.SPL_MODEL ?? "gpt-4.1";
+  const model = resolveTranslatorModel(parsed.values.model, catalog);
   const maxAttempts = Number(parsed.values["max-attempts"] ?? "3");
   const temperature = parsed.values.temperature !== undefined ? Number(parsed.values.temperature) : undefined;
   const prose = readTextOrStdin(prosePath);
@@ -693,12 +710,12 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
   });
 
   if (parsed.values["emit-source"]) {
-    fs.writeFileSync(parsed.values["emit-source"], formatSplSource(res.source), "utf8");
+    writeFileEnsuringDir(parsed.values["emit-source"], formatSplSource(res.source));
     if (!quiet) console.error(`${c.green("✓", true)} Saved SPL source -> ${c.cyan(parsed.values["emit-source"], true)}`);
   }
 
   if (parsed.values.out) {
-    fs.writeFileSync(parsed.values.out, res.compiled.text, "utf8");
+    writeFileEnsuringDir(parsed.values.out, res.compiled.text);
     if (parsed.bools.json) {
       process.stdout.write(
         JSON.stringify(
@@ -790,7 +807,7 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
     if (!process.env.OPENAI_API_KEY) {
       throw new Error("OPENAI_API_KEY is required to auto-translate natural-language prose");
     }
-    const model = parsed.values.model ?? process.env.SPL_MODEL ?? "gpt-4.1";
+    const model = resolveTranslatorModel(parsed.values.model, catalog);
     const maxAttempts = Number(parsed.values["max-attempts"] ?? "3");
     const temperature = parsed.values.temperature !== undefined ? Number(parsed.values.temperature) : undefined;
     const enableStream = !quiet && !parsed.bools["no-stream"];
@@ -901,12 +918,12 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
       replayMode: existingWal && existingWal.length > 0 ? "recovery" : "live",
       onEffectRecorded: walPath
         ? (rec) => {
-            fs.appendFileSync(walPath, canonicalJsonStringify(rec) + "\n", "utf8");
+            appendFileEnsuringDir(walPath, canonicalJsonStringify(rec) + "\n");
           }
         : undefined,
       onCommitState: saveStatePath
         ? (finalState) => {
-            fs.writeFileSync(saveStatePath, canonicalJsonStringify(finalState) + "\n", "utf8");
+            writeFileEnsuringDir(saveStatePath, canonicalJsonStringify(finalState) + "\n");
           }
         : undefined,
     });
@@ -916,7 +933,7 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
 
   const traceOutPath = parsed.values["trace-out"];
   if (traceOutPath) {
-    fs.writeFileSync(traceOutPath, canonicalJsonStringify(trace) + "\n", "utf8");
+    writeFileEnsuringDir(traceOutPath, canonicalJsonStringify(trace) + "\n");
   }
 
   if (parsed.bools["result-only"]) {
@@ -1021,7 +1038,7 @@ async function cmdReplay(rawArgs: string[]): Promise<void> {
 
   const traceOutPath = parsed.values["trace-out"];
   if (traceOutPath) {
-    fs.writeFileSync(traceOutPath, canonicalJsonStringify(trace) + "\n", "utf8");
+    writeFileEnsuringDir(traceOutPath, canonicalJsonStringify(trace) + "\n");
   }
 
   if (strict && prevTrace) {

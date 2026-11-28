@@ -333,7 +333,7 @@ export async function serverTranslateProse(params: {
     prose: params.prose,
     catalog,
     client,
-    model: params.model || "gpt-4.1",
+    model: params.model || catalog.models.default?.model || "gpt-5",
     maxAttempts: Math.min(5, Math.max(1, params.maxAttempts ?? 3)),
     larkGrammar: SPL_V5_LARK_GRAMMAR,
   });

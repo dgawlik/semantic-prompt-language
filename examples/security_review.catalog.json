@@ -1,0 +1,27 @@
+{
+  "models": {
+    "default": "gpt-6-luna"
+  },
+  "decisions": {
+    "classifier_default": "gpt-6-luna"
+  },
+  "fs": {
+    "workspace": "read",
+    "output": "readwrite"
+  },
+  "web": {
+    "search": true,
+    "fetch": ["*"]
+  },
+  "shell": {
+    "list_files": {
+      "cmd": ["ls", "-l", "${path}"],
+      "cwd": "workspace",
+      "args": { "path?": "string" }
+    },
+    "pwd": {
+      "cmd": ["pwd"],
+      "cwd": "workspace"
+    }
+  }
+}
