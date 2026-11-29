@@ -45,8 +45,19 @@ export default function RootLayout({
               <a href="/" className="transition hover:text-red-600">
                 Overview
               </a>
+              <a href="/vm" className="transition hover:text-red-600">
+                VM
+              </a>
               <a href="/playground" className="transition hover:text-red-600">
                 Playground
+              </a>
+              <a
+                href="https://github.com/dgawlik/semantic-prompt-language/blob/main/VM-SPEC.md"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="transition hover:text-red-600"
+              >
+                VM-SPEC.md
               </a>
               <a
                 href="https://github.com/dgawlik/semantic-prompt-language/blob/main/SPEC.md"

@@ -36,7 +36,7 @@ const SPL_KEYWORDS = new Set([
 const SPL_TYPES = new Set(["bool", "int", "float", "string", "json", "void", "Error", "list", "map"]);
 const SPL_CONSTANTS = new Set(["true", "false", "null"]);
 const SPL_EFFECT_NS = new Set(["model", "web", "fs", "shell", "tool", "mcp"]);
-const SPL_BUILTINS = new Set(["str", "list", "map", "math", "json", "len"]);
+const SPL_BUILTINS = new Set(["str", "list", "map", "math", "json", "len", "log"]);
 
 function tokenizeSplLine(line: string): Token[] {
   const tokens: Token[] = [];
@@ -57,6 +57,8 @@ function tokenizeSplLine(line: string): Token[] {
     } else if (word.includes(".") && SPL_EFFECT_NS.has(word.split(".")[0])) {
       tokens.push({ text: word, className: "bg-red-50 px-1 font-semibold text-red-700" });
     } else if (word.includes(".") && SPL_BUILTINS.has(word.split(".")[0])) {
+      tokens.push({ text: word, className: "font-medium text-neutral-950 underline decoration-neutral-300" });
+    } else if (word === "len" || word === "log") {
       tokens.push({ text: word, className: "font-medium text-neutral-950 underline decoration-neutral-300" });
     } else if (SPL_KEYWORDS.has(word)) {
       tokens.push({ text: word, className: "font-bold text-red-600" });
@@ -83,7 +85,7 @@ function tokenizeSplLine(line: string): Token[] {
 
 function tokenizeSplbLine(line: string): Token[] {
   const tokens: Token[] = [];
-  const dirMatch = /^(SPLB|CATALOG|CAPS|INPUTS|STATE|CONSTS|SCHEMAS|FN|END)(\b.*)$/.exec(line);
+  const dirMatch = /^(SPLB|CATALOG|CAPS|INPUTS|STATE|CONSTS|TYPES|SCHEMAS|FN|END)(\b.*)$/.exec(line);
   if (dirMatch) {
     tokens.push({ text: dirMatch[1], className: "font-bold text-red-600" });
     if (dirMatch[2]) tokens.push({ text: dirMatch[2], className: "text-neutral-800" });
@@ -108,7 +110,7 @@ function tokenizeSplbLine(line: string): Token[] {
     return tokens;
   }
 
-  const poolMatch = /^(\s*)(c\d+|s\d+)(\s+)([IFSJ]\s+)?(.*)$/.exec(line);
+  const poolMatch = /^(\s*)(c\d+|t\d+|s\d+)(\s+)([IFSJ]\s+)?(.*)$/.exec(line);
   if (poolMatch) {
     tokens.push({ text: poolMatch[1] });
     tokens.push({ text: poolMatch[2], className: "font-bold text-neutral-950" });
