@@ -115,6 +115,9 @@ END
         replay_log: Vec::new(),
         replay_mode: ReplayMode::Live,
         wal_path: Some(wal_path.clone()),
+        on_log: None,
+        on_effect_start: None,
+        on_effect_recorded: None,
     })
     .await
     .unwrap();
@@ -147,6 +150,9 @@ END
         replay_log: live_trace.effects.clone(),
         replay_mode: ReplayMode::StrictReplay,
         wal_path: None,
+        on_log: None,
+        on_effect_start: None,
+        on_effect_recorded: None,
     })
     .await
     .unwrap();
@@ -175,6 +181,9 @@ END
         replay_log: partial_wal,
         replay_mode: ReplayMode::Recovery,
         wal_path: None,
+        on_log: None,
+        on_effect_start: None,
+        on_effect_recorded: None,
     })
     .await
     .unwrap();
@@ -200,6 +209,9 @@ END
         replay_log: mutated,
         replay_mode: ReplayMode::StrictReplay,
         wal_path: None,
+        on_log: None,
+        on_effect_start: None,
+        on_effect_recorded: None,
     })
     .await
     .unwrap();
@@ -219,6 +231,9 @@ END
         replay_log: vec![live_trace.effects[0].clone()],
         replay_mode: ReplayMode::StrictReplay,
         wal_path: None,
+        on_log: None,
+        on_effect_start: None,
+        on_effect_recorded: None,
     })
     .await
     .unwrap();

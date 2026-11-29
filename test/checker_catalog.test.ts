@@ -218,4 +218,25 @@ describe("§11.5.2 Static Type Checker & Catalog Verification", () => {
     assert.ok(compiled.program.capabilities.includes("fs:out:write"));
     assert.ok(compiled.program.capabilities.includes("web:fetch"));
   });
+
+  it("type-checks the log(...) built-in and rejects invalid usages", () => {
+    const valid = compileSource(
+      `
+      fn main() -> int {
+        log("starting");
+        log("count =", 42, true, null, { ok: true }, [1, 2]);
+        return 1;
+      }
+      `,
+      createEmptyCatalog()
+    );
+    assert.deepStrictEqual(valid.program.capabilities, []);
+    assert.ok(valid.text.includes("CALL_BUILTIN log 1"));
+    assert.ok(valid.text.includes("CALL_BUILTIN log 6"));
+
+    expectCompileError("fn main() -> void { log(); }", "E_ARITY");
+    expectCompileError('fn helper() -> void {} fn main() -> void { log(helper()); }', "E_TYPE_MISMATCH");
+    expectCompileError('fn main() -> void { let x = log("hi"); }', "E_INVALID_TYPE");
+    expectCompileError('state s: int = log("bad"); fn main() -> int { return s; }', "E_IMPURE_INIT");
+  });
 });

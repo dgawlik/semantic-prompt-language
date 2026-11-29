@@ -17,4 +17,8 @@ pub use effects::{RuntimeDispatcher, RuntimeDispatcherConfig};
 pub use trace::{EffectKind, EffectOutcome, EffectRecord, NormativeTrace, VmLimits, VmResult};
 pub use value::{canonical_json_parse, canonical_json_stringify, JsonValue, SplErrorValue, SplValue, TrapCode};
 pub use verifier::{verify_program, VerifyError, VerifyOptions};
-pub use vm::{run_vm, EffectDispatchResult, EffectDispatcher, EffectRequest, ReplayMode, RunVmError, RunVmOptions};
+pub use vm::{
+    format_effect_args_for_display, run_vm, EffectDispatchResult, EffectDispatcher,
+    EffectRecordedCallback, EffectRequest, EffectStartCallback, EffectStartEvent, LogCallback,
+    ReplayMode, RunVmError, RunVmOptions,
+};

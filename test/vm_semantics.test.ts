@@ -1,6 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { compileSource, createEmptyCatalog, runVm } from "../src/index.js";
+import {
+  compileSource,
+  createEmptyCatalog,
+  formatEffectArgsForDisplay,
+  runVm,
+  validateSignatureCatalog,
+} from "../src/index.js";
 
 async function evalSpl(src: string, inputs: Record<string, unknown> = {}, limits?: Record<string, unknown>) {
   const compiled = compileSource(src, createEmptyCatalog());
@@ -185,5 +191,81 @@ describe("§11.5.4 VM Semantics, Value Isolation, Built-ins, Traps & Limits", ()
     );
     assert.equal(memTrap.result.status, "trap");
     assert.equal(memTrap.result.trap_code, "LIMIT_EXCEEDED");
+  });
+
+  it("executes log(...) built-in via onLog hook without adding trace effects", async () => {
+    const compiled = compileSource(
+      `
+      fn main() -> string {
+        let j = json.parse("{\\"k\\":1}");
+        log("hello world");
+        log("step", 2, 3.5, false, null, [1, 2], j);
+        return "done";
+      }
+      `,
+      createEmptyCatalog()
+    );
+    const logs: string[] = [];
+    const trace = await runVm({
+      bytecode: compiled.text,
+      onLog: (msg) => logs.push(msg),
+    });
+    assert.equal(trace.result.status, "ok");
+    assert.equal(trace.result.value, "done");
+    assert.equal(trace.effects.length, 0);
+    assert.deepStrictEqual(logs, [
+      "hello world",
+      'step 2 3.5 false null [1,2] {"k":1}',
+    ]);
+  });
+
+  it("invokes onEffectStart eagerly before dispatch resolves with arguments and truncates long display strings", async () => {
+    const catalog = validateSignatureCatalog({
+      models: { default: "gpt-4.1" },
+    });
+    const compiled = compileSource(
+      `
+      fn main() -> string {
+        log("before ask");
+        let r = model.ask<string>("default", "Summarize", { input: { file: "a.ts" } });
+        log("after ask", r);
+        return r;
+      }
+      `,
+      catalog
+    );
+
+    const events: string[] = [];
+    const trace = await runVm({
+      bytecode: compiled.text,
+      catalog,
+      onLog: (msg) => events.push(`log:${msg}`),
+      onEffectStart: (ev) => {
+        events.push(`start:#${ev.seq}:${ev.kind}:${ev.target}:${formatEffectArgsForDisplay(ev.args)}`);
+      },
+      onEffectRecorded: (rec) => {
+        events.push(`recorded:#${rec.seq}:${rec.outcome.status}`);
+      },
+      dispatcher: {
+        async dispatch(req) {
+          events.push(`dispatch:#${req.seq}`);
+          return { outcome: { status: "ok", value: "summary" } };
+        },
+      },
+    });
+
+    assert.equal(trace.result.status, "ok");
+    assert.deepStrictEqual(events, [
+      "log:before ask",
+      'start:#0:model.ask:default:{"input":{"file":"a.ts"},"prompt":"Summarize"}',
+      "dispatch:#0",
+      "recorded:#0:ok",
+      "log:after ask summary",
+    ]);
+
+    const huge = "x".repeat(300);
+    const formatted = formatEffectArgsForDisplay({ path: "src/vm.ts", source: huge }, 20, 200);
+    assert.ok(formatted.includes('"path":"src/vm.ts"'));
+    assert.ok(formatted.includes("... (+280 chars)"));
   });
 });

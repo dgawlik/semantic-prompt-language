@@ -1,0 +1,85 @@
+type Severity = "critical" | "high" | "medium" | "low" | "none";
+type Review = {
+  severity: Severity,
+  summary: string,
+  evidence: string,
+  recommendation: string,
+  score: int
+};
+type Finding = { path: string, review: Review };
+
+fn collect_files(dir: string) -> list<string> {
+  let mut entries: list<string> = [];
+  try {
+    entries = fs.list("workspace", dir);
+  }
+  catch (err) {
+    return [];
+  }
+  let mut files: list<string> = [];
+  for (entry in entries) {
+    let child = `${dir}/${entry}`;
+    let mut is_file = false;
+    let mut stat_ok = true;
+    try {
+      let info = fs.stat("workspace", child);
+      is_file = info.is_file;
+    }
+    catch (err) {
+      stat_ok = false;
+    }
+    if (stat_ok) {
+      if (is_file) {
+        files = list.push(files, child);
+      }
+      else {
+        files = list.concat(files, collect_files(child));
+      }
+    }
+  }
+  return files;
+}
+
+fn main() -> void {
+  let files = collect_files("src");
+  let mut findings: list<Finding> = [];
+  for (path in files) {
+    let mut content = "";
+    let mut read_ok = true;
+    try {
+      content = fs.read("workspace", path);
+    }
+    catch (err) {
+      read_ok = false;
+    }
+    if (read_ok) {
+      let mut review: Review = {
+        severity: "none",
+        summary: "Review could not be completed.",
+        evidence: "",
+        recommendation: "Re-run the security review.",
+        score: 0
+      };
+      let mut review_ok = true;
+      try {
+        review = model.ask<Review>(
+          "default",
+          "Perform a security review of this source file. Identify concrete vulnerabilities only, cite concise code evidence, explain impact and remediation, and assign severity and an integer risk score from 0 (no identified issue) to 100 (most severe). Do not claim issues without evidence.",
+          { input: { path: path, source: content } }
+        );
+      }
+      catch (err) {
+        review_ok = false;
+      }
+      if (review_ok) {
+        findings = list.push(findings, { path: path, review: review });
+      }
+    }
+  }
+  let report = model.ask<string>(
+    "default",
+    "Write a Markdown security review report. Include a concise methodology and scope, then list the 3 most vulnerable reviewed files in descending risk order, with severity, concrete findings, evidence, impact, and remediation. If fewer than 3 files were reviewable, list only those. Do not invent findings; explicitly state when no vulnerabilities were identified. Include a short note that files which could not be read were skipped.",
+    { input: json.parse(json.stringify(findings)) }
+  );
+  fs.write("output", "report.md", report);
+}

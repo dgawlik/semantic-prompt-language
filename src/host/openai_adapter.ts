@@ -446,6 +446,7 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
         "- shell.run(profile_lit, args_record) -> { exit_code: int, stdout: string, stderr: string, truncated: bool }",
         "- tool.<name>(args_record), mcp.<server>.<tool>(args_record)",
         "- Pure built-ins: `len(x)`, `str.slice/split/join/trim/lower/upper/contains/starts_with/ends_with/replace`, `list.push/slice/concat/contains`, `map.has/get/set/delete/keys/values`, `math.abs_i/abs_f/min_i/max_i/min_f/max_f/floor/ceil/round`, `json.parse`, `json.stringify`.",
+        "- Logging built-in: `log(value, ...)` -> `void` (prints one or more non-void values to stderr during VM execution for progress/debugging; requires no capability and does not alter trace effects or return values). Use `log(...)` as a statement to report key milestones in multi-step workflows.",
         "",
         `Available Signature Catalog: ${catalogSummary}`,
       ].join("\n"),

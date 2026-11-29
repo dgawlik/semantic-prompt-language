@@ -366,6 +366,7 @@ Pure built-ins are compiled to `CALL_BUILTIN` and do NOT produce effect log entr
 - `math.floor(x: float) -> float` / `math.ceil(x: float) -> float` / `math.round(x: float) -> float`
 - `json.stringify(val: AnyValue) -> string` (canonical JSON: sorted object keys, no extra whitespace, finite numbers)
 - `json.parse(text: string) -> json` (raises catchable `Error { code: "JSON_PARSE_ERROR", ... }` on invalid JSON)
+- `log(val1: AnyValue, ...rest: AnyValue) -> void` (eagerly emits formatted diagnostic log lines to stderr/host log hook without producing effect records or altering replay/state; forbidden in pure state/input initializers)
 
 ### 4.8 Deterministic SPL Type to JSON Schema Mapping
 When generating JSON Schemas for `model.ask<T>`, `cast_json`, or validating catalog tool schemas, the compiler applies this deterministic mapping (compatible with OpenAI strict structured outputs):

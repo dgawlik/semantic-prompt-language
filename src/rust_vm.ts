@@ -20,6 +20,9 @@ export interface RustVmEnvelopeOptions {
   strictReplay?: boolean;
   walPath?: string;
   binaryPath?: string;
+  quiet?: boolean;
+  streamStderr?: boolean;
+  onStderr?: (chunk: string) => void;
 }
 
 /**
@@ -70,6 +73,7 @@ export async function runRustVm(options: RustVmEnvelopeOptions): Promise<Normati
   }
   if (options.replayEffects) envelope.replay_effects = options.replayEffects;
   if (options.walPath) envelope.wal_path = path.resolve(options.walPath);
+  if (options.quiet !== undefined) envelope.quiet = Boolean(options.quiet);
 
   const payload = canonicalJsonStringify(envelope);
 
@@ -88,6 +92,11 @@ export async function runRustVm(options: RustVmEnvelopeOptions): Promise<Normati
     });
     child.stderr.on("data", (chunk: string) => {
       stderr += chunk;
+      if (options.onStderr) {
+        options.onStderr(chunk);
+      } else if (options.streamStderr) {
+        process.stderr.write(chunk);
+      }
     });
 
     child.on("error", (err) => {

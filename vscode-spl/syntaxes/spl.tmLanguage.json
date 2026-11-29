@@ -163,7 +163,7 @@
         },
         {
           "name": "support.function.builtin.spl",
-          "match": "\\b(len)(?=\\s*\\()"
+          "match": "\\b(len|log)(?=\\s*\\()"
         }
       ]
     },

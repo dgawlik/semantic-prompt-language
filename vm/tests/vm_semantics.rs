@@ -21,6 +21,9 @@ async fn run_simple(bc: &str, inputs: BTreeMap<String, JsonValue>, limits: VmLim
         replay_log: Vec::new(),
         replay_mode: ReplayMode::Live,
         wal_path: None,
+        on_log: None,
+        on_effect_start: None,
+        on_effect_recorded: None,
     })
     .await
     .expect("vm verify + run");

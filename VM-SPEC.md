@@ -272,7 +272,7 @@ pub enum SplValue {
 
 Pure built-ins never produce WAL or trace effect entries and MUST match `SPEC.md` §4.7 exactly:
 
-- **General:** `len(string | list<T> | map<string, T>) -> int`
+- **General:** `len(string | list<T> | map<string, T>) -> int`, `log(val1, ...rest) -> void` (eagerly emits diagnostic log lines to stderr/host log callback; never recorded in WAL/trace effects; forbidden in pure state initializers)
 - **String:** `str.slice`, `str.split`, `str.join`, `str.trim`, `str.lower`, `str.upper` (Unicode simple case folding), `str.contains`, `str.starts_with`, `str.ends_with`, `str.replace`
 - **List:** `list.push`, `list.slice`, `list.concat`, `list.contains`
 - **Map:** `map.has`, `map.get`, `map.set`, `map.delete`, `map.keys` (canonical order), `map.values` (canonical key order)

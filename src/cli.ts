@@ -23,7 +23,7 @@ import {
   translateProseToSpl,
   validateSignatureCatalog,
 } from "./index.js";
-import { EffectRecord, NormativeTrace, VmLimits } from "./vm.js";
+import { EffectRecord, EffectStartEvent, NormativeTrace, VmLimits, formatEffectArgsForDisplay } from "./vm.js";
 import { StreamingSplPrinter, formatSplSource } from "./cli_highlight.js";
 
 const CLI_VERSION = "5.0.0";
@@ -421,6 +421,30 @@ function formatPrettyJson(val: unknown): string {
     (_k, v) => (typeof v === "bigint" ? Number(v) : v),
     2
   );
+}
+
+function printEagerLog(message: string): void {
+  process.stderr.write(`${c.green("[log]", true)} ${message}\n`);
+}
+
+function printEagerEffectStart(ev: EffectStartEvent): void {
+  const tag = ev.replayed ? `[effect #${ev.seq} replay]` : `[effect #${ev.seq}]`;
+  const argsStr = formatEffectArgsForDisplay(ev.args);
+  process.stderr.write(
+    `${c.dim(tag, true)} ${c.cyan(ev.kind, true)} ${c.yellow(ev.target, true)} ${c.dim(argsStr, true)}\n`
+  );
+}
+
+function printEagerEffectOutcome(rec: EffectRecord): void {
+  if (rec.outcome.status === "error") {
+    process.stderr.write(
+      `${c.dim(`[effect #${rec.seq}]`, true)} ${c.red(`err:${rec.outcome.error.code}`, true)} ${rec.outcome.error.message}\n`
+    );
+  } else if (rec.outcome.confidence !== undefined) {
+    process.stderr.write(
+      `${c.dim(`[effect #${rec.seq}]`, true)} ${c.green("ok", true)} ${c.dim(`(choice=${String(rec.outcome.value)}, confidence=${(rec.outcome.confidence * 100).toFixed(1)}%)`, true)}\n`
+    );
+  }
 }
 
 function printPrettyTrace(trace: NormativeTrace, savedStatePath?: string, traceOutPath?: string): void {
@@ -915,6 +939,8 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
       jsToolsPath: parsed.values["js-tools"],
       replayEffects: existingWal && existingWal.length > 0 ? existingWal : undefined,
       walPath,
+      quiet,
+      streamStderr: !quiet,
     });
     if (trace.result.status === "ok" && saveStatePath) {
       writeFileEnsuringDir(saveStatePath, canonicalJsonStringify(trace.result.final_state) + "\n");
@@ -941,11 +967,19 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
         dispatcher,
         replayLog: existingWal && existingWal.length > 0 ? existingWal : undefined,
         replayMode: existingWal && existingWal.length > 0 ? "recovery" : "live",
-        onEffectRecorded: walPath
-          ? (rec) => {
-              appendFileEnsuringDir(walPath, canonicalJsonStringify(rec) + "\n");
-            }
-          : undefined,
+        onLog: quiet ? () => {} : (msg) => printEagerLog(msg),
+        onEffectStart: quiet ? undefined : (ev) => printEagerEffectStart(ev),
+        onEffectRecorded:
+          walPath || !quiet
+            ? (rec) => {
+                if (walPath) {
+                  appendFileEnsuringDir(walPath, canonicalJsonStringify(rec) + "\n");
+                }
+                if (!quiet) {
+                  printEagerEffectOutcome(rec);
+                }
+              }
+            : undefined,
         onCommitState: saveStatePath
           ? (finalState) => {
               writeFileEnsuringDir(saveStatePath, canonicalJsonStringify(finalState) + "\n");
@@ -1057,6 +1091,9 @@ async function cmdReplay(rawArgs: string[]): Promise<void> {
       dispatcher,
       replayLog,
       replayMode: strict ? "strict_replay" : "recovery",
+      onLog: quiet ? () => {} : (msg) => printEagerLog(msg),
+      onEffectStart: quiet ? undefined : (ev) => printEagerEffectStart(ev),
+      onEffectRecorded: quiet ? undefined : (rec) => printEagerEffectOutcome(rec),
     });
   } finally {
     await replayMcpManager?.close();

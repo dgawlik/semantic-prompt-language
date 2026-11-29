@@ -4,15 +4,18 @@ use crate::effects::mcp::{parse_mcp_servers_config, McpServerConfig};
 use crate::effects::tool_bridge::ToolsWorkerConfig;
 use crate::effects::{RuntimeDispatcher, RuntimeDispatcherConfig};
 use crate::state::{commit_state_atomic, load_state_file};
-use crate::trace::{read_wal_jsonl, EffectRecord, VmLimits, VmResult};
+use crate::trace::{read_wal_jsonl, EffectOutcome, EffectRecord, VmLimits, VmResult};
 use crate::types::SplType;
 use crate::value::{canonical_json_parse, canonical_json_stringify, JsonValue};
 use crate::verifier::{verify_program, VerifyOptions};
-use crate::vm::{run_vm, NoopDispatcher, ReplayMode, RunVmOptions};
+use crate::vm::{
+    format_effect_args_for_display, run_vm, EffectRecordedCallback, EffectStartCallback,
+    LogCallback, NoopDispatcher, ReplayMode, RunVmOptions,
+};
 use clap::{Args, Parser, Subcommand};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -187,6 +190,10 @@ pub struct ReplayArgs {
     /// Output raw canonical trace JSON
     #[arg(long)]
     pub json: bool,
+
+    /// Suppress diagnostic messages and eager effect/log printing on stderr
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
 }
 
 #[derive(Args, Debug)]
@@ -201,6 +208,101 @@ pub struct InspectArgs {
     /// Output inspection report as JSON
     #[arg(long)]
     pub json: bool,
+}
+
+fn ansi_stderr(enabled: bool, code: &str, text: &str) -> String {
+    if enabled {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+fn make_stderr_hooks(
+    quiet: bool,
+) -> (
+    Option<LogCallback>,
+    Option<EffectStartCallback>,
+    Option<EffectRecordedCallback>,
+) {
+    if quiet {
+        return (Some(Arc::new(|_| {})), None, None);
+    }
+
+    let use_color = io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+
+    let on_log: LogCallback = Arc::new(move |msg: &str| {
+        let mut stderr = io::stderr();
+        let _ = writeln!(stderr, "{} {}", ansi_stderr(use_color, "32", "[log]"), msg);
+        let _ = stderr.flush();
+    });
+
+    let on_effect_start: EffectStartCallback = Arc::new(move |ev| {
+        let tag = if ev.replayed {
+            format!("[effect #{} replay]", ev.seq)
+        } else {
+            format!("[effect #{}]", ev.seq)
+        };
+        let args_str = format_effect_args_for_display(&ev.args, 200, 1024);
+        let mut stderr = io::stderr();
+        let _ = writeln!(
+            stderr,
+            "{} {} {} {}",
+            ansi_stderr(use_color, "2", &tag),
+            ansi_stderr(use_color, "36", ev.kind.as_str()),
+            ansi_stderr(use_color, "33", &ev.target),
+            ansi_stderr(use_color, "2", &args_str),
+        );
+        let _ = stderr.flush();
+    });
+
+    let on_effect_recorded: EffectRecordedCallback = Arc::new(move |rec| {
+        let tag = format!("[effect #{}]", rec.seq);
+        match &rec.outcome {
+            EffectOutcome::Error { error } => {
+                let mut stderr = io::stderr();
+                let _ = writeln!(
+                    stderr,
+                    "{} {} {}",
+                    ansi_stderr(use_color, "2", &tag),
+                    ansi_stderr(use_color, "31", &format!("err:{}", error.code)),
+                    error.message,
+                );
+                let _ = stderr.flush();
+            }
+            EffectOutcome::Ok {
+                value,
+                confidence: Some(conf),
+                ..
+            } => {
+                let choice = match value {
+                    JsonValue::String(s) => s.clone(),
+                    JsonValue::Null => "null".to_string(),
+                    other => canonical_json_stringify(other).unwrap_or_else(|_| "?".to_string()),
+                };
+                let mut stderr = io::stderr();
+                let _ = writeln!(
+                    stderr,
+                    "{} {} {}",
+                    ansi_stderr(use_color, "2", &tag),
+                    ansi_stderr(use_color, "32", "ok"),
+                    ansi_stderr(
+                        use_color,
+                        "2",
+                        &format!("(choice={choice}, confidence={:.1}%)", conf * 100.0)
+                    ),
+                );
+                let _ = stderr.flush();
+            }
+            _ => {}
+        }
+    });
+
+    (
+        Some(on_log),
+        Some(on_effect_start),
+        Some(on_effect_recorded),
+    )
 }
 
 /// Entrypoint returning process exit code:
@@ -324,6 +426,7 @@ async fn cmd_run(args: RunArgs) -> i32 {
         openai_base_url: None,
     }));
 
+    let (on_log, on_effect_start, on_effect_recorded) = make_stderr_hooks(args.quiet);
     let trace = match run_vm(RunVmOptions {
         bytecode_text: &bytecode_text,
         catalog: Some(&catalog),
@@ -335,6 +438,9 @@ async fn cmd_run(args: RunArgs) -> i32 {
         replay_log,
         replay_mode,
         wal_path: args.wal.clone(),
+        on_log,
+        on_effect_start,
+        on_effect_recorded,
     })
     .await
     {
@@ -550,6 +656,9 @@ async fn cmd_run_envelope(env_path: &str) -> i32 {
         }))
     };
 
+    let quiet = matches!(parsed.get("quiet"), Some(JsonValue::Bool(true)));
+    let (on_log, on_effect_start, on_effect_recorded) = make_stderr_hooks(quiet);
+
     let trace = match run_vm(RunVmOptions {
         bytecode_text: &bytecode_text,
         catalog: catalog.as_ref(),
@@ -565,6 +674,9 @@ async fn cmd_run_envelope(env_path: &str) -> i32 {
         replay_log,
         replay_mode,
         wal_path,
+        on_log,
+        on_effect_start,
+        on_effect_recorded,
     })
     .await
     {
@@ -839,6 +951,7 @@ async fn cmd_replay(args: ReplayArgs) -> i32 {
             }))
         };
 
+    let (on_log, on_effect_start, on_effect_recorded) = make_stderr_hooks(args.quiet);
     let trace = match run_vm(RunVmOptions {
         bytecode_text: &bytecode_text,
         catalog: catalog.as_ref(),
@@ -854,6 +967,9 @@ async fn cmd_replay(args: ReplayArgs) -> i32 {
         replay_log,
         replay_mode,
         wal_path: args.wal,
+        on_log,
+        on_effect_start,
+        on_effect_recorded,
     })
     .await
     {

@@ -10,6 +10,7 @@ import {
   codePointSlice,
   deepCloneSpl,
   deepEqualSpl,
+  formatFloatCanonical,
   makeSplObject,
   normalizeFloat,
   sortKeysCodePoint,
@@ -21,8 +22,37 @@ export interface BuiltinResult {
   workUnits: number;
 }
 
-export function callBuiltin(id: string, args: SplValue[]): BuiltinResult {
+export interface BuiltinHooks {
+  onLog?: (message: string, args: SplValue[]) => void;
+}
+
+export function formatLogArg(v: SplValue): string {
+  if (typeof v === "string") return v;
+  if (v === null) return "null";
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "bigint") return v.toString(10);
+  if (typeof v === "number") return formatFloatCanonical(v);
+  return canonicalJsonStringify(v);
+}
+
+export function formatLogArgs(args: SplValue[]): string {
+  return args.map(formatLogArg).join(" ");
+}
+
+export function callBuiltin(id: string, args: SplValue[], hooks?: BuiltinHooks): BuiltinResult {
   switch (id) {
+    case "log": {
+      if (args.length < 1) {
+        throw new SplTrapError("VM_INVARIANT_VIOLATION", "log() expects at least 1 argument");
+      }
+      const message = formatLogArgs(args);
+      if (hooks?.onLog) {
+        hooks.onLog(message, args.map(deepCloneSpl));
+      } else {
+        process.stderr.write(`[log] ${message}\n`);
+      }
+      return { value: null, workUnits: codePointLength(message) };
+    }
     case "len": {
       const x = args[0];
       if (typeof x === "string") {

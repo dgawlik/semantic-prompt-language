@@ -335,7 +335,10 @@ fn verify_pure_init_fn(
             ));
         };
         for ins in &f.code {
+            let is_impure_builtin = ins.op == "CALL_BUILTIN"
+                && ins.args.first().map(|s| s.as_str()) == Some("log");
             if ins.op.starts_with("EFF_")
+                || is_impure_builtin
                 || ins.op == "LOAD_INPUT"
                 || ins.op == "LOAD_STATE"
                 || ins.op == "STORE_STATE"
@@ -1802,6 +1805,13 @@ fn parse_flag01(s: &str, fn_name: &str, pc: usize) -> Result<bool, VerifyError> 
 
 fn verify_builtin_sig(id: &str, args: &[SplType]) -> Result<SplType, String> {
     match id {
+        "log" => {
+            if !args.is_empty() && args.iter().all(|t| *t != SplType::Void) {
+                Ok(SplType::Void)
+            } else {
+                Err("log expects at least 1 non-void argument".into())
+            }
+        }
         "len" => {
             if args.len() != 1 {
                 return Err("len expects 1 arg".into());

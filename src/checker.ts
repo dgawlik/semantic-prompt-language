@@ -1637,11 +1637,14 @@ class Checker {
       return this.checkBuiltinCall(id, expr.args, expr.span, scope, finish);
     }
 
-    // 2. Top-level built-in `len(...)` or top-level SPL function
+    // 2. Top-level built-in `len(...)` / `log(...)` or top-level SPL function
     if (expr.callee.kind === "var_ref") {
       const name = expr.callee.name;
       if (name === "len" && !scope.lookup("len") && !this.fnSigs.has("len")) {
         return this.checkBuiltinCall("len", expr.args, expr.span, scope, finish);
+      }
+      if (name === "log" && !scope.lookup("log") && !this.fnSigs.has("log")) {
+        return this.checkBuiltinCall("log", expr.args, expr.span, scope, finish);
       }
       if (EFFECT_NS.has(name)) {
         this.err("E_PARSE_EFFECT", `'${name}' is a reserved effect namespace`, expr.callee.span);
@@ -1720,6 +1723,22 @@ class Checker {
           this.err("E_TYPE_MISMATCH", `len() requires string, list, or map; got '${canonicalTypeString(t)}'`, args[0].span);
         }
         return finish(T_INT, { builtinId: id });
+      }
+      case "log": {
+        if (this.pureMode) {
+          this.err("E_IMPURE_INIT", "log() is forbidden in state/input initializers", span);
+        }
+        if (args.length < 1) {
+          this.err("E_ARITY", "log() expects at least 1 argument", span);
+          return finish(T_VOID, { builtinId: id });
+        }
+        for (let i = 0; i < args.length; i++) {
+          const t = this.checkExpr(args[i], scope);
+          if (t.kind === "void") {
+            this.err("E_TYPE_MISMATCH", `Argument ${i} to 'log' cannot have type void`, args[i].span);
+          }
+        }
+        return finish(T_VOID, { builtinId: id });
       }
       case "str.slice":
         checkArgs([T_STRING, T_INT, T_INT]);

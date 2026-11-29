@@ -24,7 +24,7 @@ const SPL_KEYWORDS = new Set([
 const SPL_TYPES = new Set(["bool", "int", "float", "string", "json", "void", "Error", "list", "map"]);
 const SPL_CONSTANTS = new Set(["true", "false", "null"]);
 const SPL_EFFECT_NS = new Set(["model", "web", "fs", "shell", "tool", "mcp"]);
-const SPL_BUILTINS = new Set(["str", "list", "map", "math", "json", "len"]);
+const SPL_BUILTINS = new Set(["str", "list", "map", "math", "json", "len", "log"]);
 
 const GUTTER_VISIBLE_WIDTH = 8; // "│   1 │ "
 
@@ -57,6 +57,8 @@ export function highlightSplLine(line: string, useColor: boolean): string {
     } else if (word.includes(".") && SPL_EFFECT_NS.has(word.split(".")[0])) {
       out += ansi(true, "1;36", word);
     } else if (word.includes(".") && SPL_BUILTINS.has(word.split(".")[0])) {
+      out += ansi(true, "36", word);
+    } else if (word === "len" || word === "log") {
       out += ansi(true, "36", word);
     } else if (SPL_KEYWORDS.has(word)) {
       out += ansi(true, "1;35", word);

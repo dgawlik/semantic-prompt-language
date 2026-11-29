@@ -1,4 +1,4 @@
-use crate::builtins::call_builtin;
+use crate::builtins::{call_builtin, format_log_args};
 use crate::bytecode::{
     bytecode_sha256, parse_bytecode, parse_indexed_ref, BytecodeProgram,
     ConstEntry,
@@ -29,6 +29,63 @@ pub struct EffectRequest {
     pub args: BTreeMap<String, JsonValue>,
     pub schema: Option<JsonValue>,
     pub decide_options: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EffectStartEvent {
+    pub seq: usize,
+    pub kind: EffectKind,
+    pub target: String,
+    pub args: BTreeMap<String, JsonValue>,
+    pub replayed: bool,
+}
+
+pub type LogCallback = Arc<dyn Fn(&str) + Send + Sync>;
+pub type EffectStartCallback = Arc<dyn Fn(&EffectStartEvent) + Send + Sync>;
+pub type EffectRecordedCallback = Arc<dyn Fn(&EffectRecord) + Send + Sync>;
+
+fn truncate_display_json(v: &JsonValue, max_str_chars: usize) -> JsonValue {
+    match v {
+        JsonValue::String(s) => {
+            let total = s.chars().count();
+            if total > max_str_chars {
+                let prefix: String = s.chars().take(max_str_chars).collect();
+                JsonValue::String(format!("{prefix}... (+{} chars)", total - max_str_chars))
+            } else {
+                JsonValue::String(s.clone())
+            }
+        }
+        JsonValue::Array(items) => JsonValue::Array(
+            items
+                .iter()
+                .map(|item| truncate_display_json(item, max_str_chars))
+                .collect(),
+        ),
+        JsonValue::Object(map) => {
+            let mut out = BTreeMap::new();
+            for (k, val) in map {
+                out.insert(k.clone(), truncate_display_json(val, max_str_chars));
+            }
+            JsonValue::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+pub fn format_effect_args_for_display(
+    args: &BTreeMap<String, JsonValue>,
+    max_str_chars: usize,
+    max_total_chars: usize,
+) -> String {
+    let truncated = truncate_display_json(&JsonValue::Object(args.clone()), max_str_chars);
+    let json = canonical_json_stringify(&truncated).unwrap_or_else(|_| "{}".to_string());
+    let total = json.chars().count();
+    if total > max_total_chars {
+        let prefix: String = json.chars().take(max_total_chars).collect();
+        format!("{prefix}... (+{} chars)", total - max_total_chars)
+    } else {
+        json
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +136,9 @@ pub struct RunVmOptions<'a> {
     pub replay_log: Vec<EffectRecord>,
     pub replay_mode: ReplayMode,
     pub wal_path: Option<PathBuf>,
+    pub on_log: Option<LogCallback>,
+    pub on_effect_start: Option<EffectStartCallback>,
+    pub on_effect_recorded: Option<EffectRecordedCallback>,
 }
 
 #[derive(Debug)]
@@ -144,6 +204,9 @@ struct StackVm {
     replay_log: Vec<EffectRecord>,
     replay_mode: ReplayMode,
     wal_path: Option<PathBuf>,
+    on_log: Option<LogCallback>,
+    on_effect_start: Option<EffectStartCallback>,
+    on_effect_recorded: Option<EffectRecordedCallback>,
 
     raw_inputs: BTreeMap<String, JsonValue>,
     raw_initial_state: BTreeMap<String, JsonValue>,
@@ -179,6 +242,9 @@ impl StackVm {
             replay_log: opts.replay_log,
             replay_mode: opts.replay_mode,
             wal_path: opts.wal_path,
+            on_log: opts.on_log,
+            on_effect_start: opts.on_effect_start,
+            on_effect_recorded: opts.on_effect_recorded,
             raw_inputs: opts.inputs,
             raw_initial_state: opts.initial_state,
             inputs: Vec::new(),
@@ -994,7 +1060,27 @@ impl StackVm {
                     args.push(self.pop()?);
                 }
                 args.reverse();
-                let (res, work) = call_builtin(id, &args)?;
+                let (res, work) = if id == "log" {
+                    if args.is_empty() {
+                        return Err(VmFault::trap(
+                            TrapCode::InternalInvariant,
+                            "builtin log: expected at least 1 arg",
+                        ));
+                    }
+                    let message = format_log_args(&args)?;
+                    if let Some(cb) = &self.on_log {
+                        cb(&message);
+                    } else {
+                        use std::io::Write;
+                        let mut stderr = std::io::stderr();
+                        let _ = writeln!(stderr, "[log] {message}");
+                        let _ = stderr.flush();
+                    }
+                    let w = message.chars().count();
+                    (SplValue::Null, w)
+                } else {
+                    call_builtin(id, &args)?
+                };
                 self.charge_work(work)?;
                 self.push(res)?;
                 self.check_memory()?;
@@ -1362,6 +1448,15 @@ impl StackVm {
                     ),
                 ));
             }
+            if let Some(cb) = &self.on_effect_start {
+                cb(&EffectStartEvent {
+                    seq,
+                    kind,
+                    target: target.clone(),
+                    args: args.clone(),
+                    replayed: true,
+                });
+            }
             self.recorded_effects.push(rec.clone());
             return match rec.outcome {
                 EffectOutcome::Ok { value, .. } => validate(&value)
@@ -1379,6 +1474,16 @@ impl StackVm {
                     target
                 ),
             ));
+        }
+
+        if let Some(cb) = &self.on_effect_start {
+            cb(&EffectStartEvent {
+                seq,
+                kind,
+                target: target.clone(),
+                args: args.clone(),
+                replayed: false,
+            });
         }
 
         // Live dispatch
@@ -1443,6 +1548,10 @@ impl StackVm {
         if let Some(wal) = &self.wal_path {
             append_wal_record(wal, &record)
                 .map_err(|e| VmFault::trap(TrapCode::InternalInvariant, e))?;
+        }
+
+        if let Some(cb) = &self.on_effect_recorded {
+            cb(&record);
         }
 
         self.recorded_effects.push(record);

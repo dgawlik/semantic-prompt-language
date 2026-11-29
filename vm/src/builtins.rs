@@ -1,12 +1,56 @@
 use crate::value::{
-    canonical_json_parse, canonical_spl_stringify, code_point_slice, deep_equal_spl,
-    normalize_float, structural_work_units, SplValue, TrapCode, VmFault,
+    canonical_json_parse, canonical_json_stringify, canonical_spl_stringify, code_point_slice,
+    deep_equal_spl, format_float_canonical, normalize_float, structural_work_units, JsonValue,
+    SplValue, TrapCode, VmFault,
 };
+use std::io::Write;
 use std::sync::Arc;
 
-/// Result of calling a pure deterministic built-in: `(return_value, extra_work_units)`.
+pub fn format_log_arg(v: &SplValue) -> Result<String, VmFault> {
+    match v {
+        SplValue::String(s) => Ok(s.to_string()),
+        SplValue::Null => Ok("null".to_string()),
+        SplValue::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
+        SplValue::Int(i) => Ok(i.to_string()),
+        SplValue::Float(f) => format_float_canonical(*f)
+            .map_err(|m| VmFault::trap(TrapCode::FloatNonFinite, m)),
+        SplValue::Json(j) => match j.as_ref() {
+            JsonValue::String(s) => Ok(s.clone()),
+            JsonValue::Null => Ok("null".to_string()),
+            JsonValue::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
+            JsonValue::Int(i) => Ok(i.to_string()),
+            JsonValue::Float(f) => format_float_canonical(*f)
+                .map_err(|m| VmFault::trap(TrapCode::FloatNonFinite, m)),
+            other => canonical_json_stringify(other)
+                .map_err(|m| VmFault::trap(TrapCode::FloatNonFinite, m)),
+        },
+        other => canonical_spl_stringify(other)
+            .map_err(|m| VmFault::trap(TrapCode::FloatNonFinite, m)),
+    }
+}
+
+pub fn format_log_args(args: &[SplValue]) -> Result<String, VmFault> {
+    let mut parts = Vec::with_capacity(args.len());
+    for arg in args {
+        parts.push(format_log_arg(arg)?);
+    }
+    Ok(parts.join(" "))
+}
+
+/// Result of calling a deterministic built-in: `(return_value, extra_work_units)`.
 pub fn call_builtin(id: &str, args: &[SplValue]) -> Result<(SplValue, usize), VmFault> {
     match id {
+        "log" => {
+            if args.is_empty() {
+                return Err(invariant(id, "expected at least 1 arg"));
+            }
+            let message = format_log_args(args)?;
+            let mut stderr = std::io::stderr();
+            let _ = writeln!(stderr, "[log] {message}");
+            let _ = stderr.flush();
+            let w = message.chars().count();
+            Ok((SplValue::Null, w))
+        }
         "len" => {
             expect_arity(id, args, 1)?;
             match &args[0] {

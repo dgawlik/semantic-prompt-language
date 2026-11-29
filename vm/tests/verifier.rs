@@ -335,3 +335,46 @@ END
     let prog = parse_bytecode(&bc).unwrap();
     verify_program(&prog, &VerifyOptions::with_defaults()).expect("narrowed GET_FIELD verifies");
 }
+
+#[test]
+fn verifies_log_builtin_and_rejects_invalid_log_usage() {
+    let sha = empty_catalog_sha();
+    let valid = format!(
+        "SPLB 6\nCATALOG {sha}\nCAPS []\nINPUTS\nSTATE\nCONSTS\n  c0 S \"hello\"\n  c1 I 42\nTYPES\n  t0 int\nSCHEMAS\nFN main () -> t0 locals=[]\n  0000: PUSH_CONST c0\n  0001: PUSH_CONST c1\n  0002: CALL_BUILTIN log 2\n  0003: POP\n  0004: PUSH_CONST c1\n  0005: RET\nEND\n"
+    );
+    verify_program(&parse_bytecode(&valid).unwrap(), &VerifyOptions::with_defaults())
+        .expect("valid log builtin verifies");
+
+    // 0-arity log rejected
+    let zero_arity = format!(
+        "SPLB 6\nCATALOG {sha}\nCAPS []\nINPUTS\nSTATE\nCONSTS\n  c0 I 1\nTYPES\n  t0 int\nSCHEMAS\nFN main () -> t0 locals=[]\n  0000: CALL_BUILTIN log 0\n  0001: POP\n  0002: PUSH_CONST c0\n  0003: RET\nEND\n"
+    );
+    assert_eq!(
+        verify_program(&parse_bytecode(&zero_arity).unwrap(), &VerifyOptions::with_defaults())
+            .unwrap_err()
+            .code,
+        "VERIFY_TYPE_ERROR"
+    );
+
+    // Storing void result of log into a local rejected
+    let store_void = format!(
+        "SPLB 6\nCATALOG {sha}\nCAPS []\nINPUTS\nSTATE\nCONSTS\n  c0 S \"x\"\n  c1 I 1\nTYPES\n  t0 int\n  t1 json\nSCHEMAS\nFN main () -> t0 locals=[t1]\n  0000: PUSH_CONST c0\n  0001: CALL_BUILTIN log 1\n  0002: STORE_LOCAL 0\n  0003: PUSH_CONST c1\n  0004: RET\nEND\n"
+    );
+    assert_eq!(
+        verify_program(&parse_bytecode(&store_void).unwrap(), &VerifyOptions::with_defaults())
+            .unwrap_err()
+            .code,
+        "VERIFY_TYPE_ERROR"
+    );
+
+    // log inside pure state initializer rejected
+    let impure_init = format!(
+        "SPLB 6\nCATALOG {sha}\nCAPS []\nINPUTS\nSTATE\n  s t0 fn:__init_s\nCONSTS\n  c0 S \"init\"\n  c1 I 1\nTYPES\n  t0 int\nSCHEMAS\nFN __init_s () -> t0 locals=[]\n  0000: PUSH_CONST c0\n  0001: CALL_BUILTIN log 1\n  0002: POP\n  0003: PUSH_CONST c1\n  0004: RET\nEND\nFN main () -> t0 locals=[]\n  0000: LOAD_STATE 0\n  0001: RET\nEND\n"
+    );
+    assert_eq!(
+        verify_program(&parse_bytecode(&impure_init).unwrap(), &VerifyOptions::with_defaults())
+            .unwrap_err()
+            .code,
+        "VERIFY_CFG_ERROR"
+    );
+}

@@ -12,6 +12,7 @@ import {
   checkInt64,
   codePointAtIndex,
   codePointLength,
+  codePointSlice,
   compareCodePoints,
   deepCloneSpl,
   deepEqualSpl,
@@ -143,6 +144,47 @@ export interface EffectRequest {
   decideOptions?: string[];
 }
 
+export interface EffectStartEvent {
+  seq: number;
+  kind: EffectKind;
+  target: string;
+  args: SplObject;
+  replayed: boolean;
+}
+
+function truncateDisplayValue(v: SplValue, maxStringChars: number): SplValue {
+  if (typeof v === "string") {
+    const len = codePointLength(v);
+    if (len > maxStringChars) {
+      return `${codePointSlice(v, 0, maxStringChars)}... (+${len - maxStringChars} chars)`;
+    }
+    return v;
+  }
+  if (Array.isArray(v)) {
+    return v.map((item) => truncateDisplayValue(item, maxStringChars));
+  }
+  if (v !== null && typeof v === "object") {
+    return makeSplObject(
+      Object.entries(v).map(([k, val]) => [k, truncateDisplayValue(val, maxStringChars)])
+    );
+  }
+  return v;
+}
+
+export function formatEffectArgsForDisplay(
+  args: SplObject,
+  maxStringChars = 200,
+  maxTotalChars = 1024
+): string {
+  const truncated = truncateDisplayValue(args, maxStringChars);
+  const json = canonicalJsonStringify(truncated);
+  const totalLen = codePointLength(json);
+  if (totalLen > maxTotalChars) {
+    return `${codePointSlice(json, 0, maxTotalChars)}... (+${totalLen - maxTotalChars} chars)`;
+  }
+  return json;
+}
+
 export interface EffectDispatchResult {
   outcome: EffectOutcome;
   non_normative_meta?: Record<string, unknown>;
@@ -162,6 +204,8 @@ export interface RunVmOptions {
   dispatcher?: EffectDispatcher;
   replayLog?: EffectRecord[];
   replayMode?: "live" | "recovery" | "strict_replay";
+  onLog?: (message: string, args: SplValue[]) => void;
+  onEffectStart?: (event: EffectStartEvent) => void | Promise<void>;
   onEffectRecorded?: (record: EffectRecord) => void | Promise<void>;
   onCommitState?: (finalState: SplObject) => void | Promise<void>;
 }
@@ -574,6 +618,16 @@ class StackVm {
         );
       }
 
+      if (this.options.onEffectStart) {
+        await this.options.onEffectStart({
+          seq,
+          kind,
+          target,
+          args: deepCloneSpl(canonArgs) as SplObject,
+          replayed: true,
+        });
+      }
+
       this.effectsByKind[kind]++;
       if (recorded.outcome.status === "ok") {
         const vRes = validateOk(recorded.outcome.value);
@@ -626,6 +680,16 @@ class StackVm {
 
     if (!this.options.dispatcher) {
       throw new SplTrapError("VM_INVARIANT_VIOLATION", `No EffectDispatcher configured for live effect '${kind}:${target}'`);
+    }
+
+    if (this.options.onEffectStart) {
+      await this.options.onEffectStart({
+        seq,
+        kind,
+        target,
+        args: deepCloneSpl(canonArgs) as SplObject,
+        replayed: false,
+      });
     }
 
     this.effectsByKind[kind]++;
@@ -1204,7 +1268,7 @@ class StackVm {
         const arity = Number(args[1]);
         const callArgs: SplValue[] = new Array(arity);
         for (let i = arity - 1; i >= 0; i--) callArgs[i] = this.pop();
-        const res = callBuiltin(id, callArgs);
+        const res = callBuiltin(id, callArgs, { onLog: this.options.onLog });
         if (res.workUnits >= 64) this.chargeSteps(Math.floor(res.workUnits / 64));
         this.push(res.value);
         this.checkMemory();

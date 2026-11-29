@@ -447,6 +447,8 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
           const tools = params.tools as Array<{ type: string; format: { syntax: string } }>;
           assert.equal(tools[0].type, "custom");
           assert.equal(tools[0].format.syntax, "lark");
+          const sysInput = params.input as Array<{ role: string; content: string }>;
+          assert.ok(sysInput[0].content.includes("log(value, ...)"));
 
           if (callNum === 1) {
             // Syntactically valid SPL, but type error (int + float)

@@ -140,3 +140,123 @@ process.stdout.write(JSON.stringify({
     };
     assert_eq!(fs_obj.get("total_runs"), Some(&JsonValue::Int(3)));
 }
+
+#[test]
+fn log_builtin_and_eager_effects_stream_to_stderr_in_rust_vm_cli() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("hello.txt"), "hi from disk").unwrap();
+
+    let ts_compile_script = r#"
+import { compileSource, validateSignatureCatalog } from "./dist/src/index.js";
+
+const cat = validateSignatureCatalog({
+  fs: { ws: "read" }
+});
+const source = `
+fn main() -> string {
+  log("reading file", "hello.txt");
+  let body = fs.read("ws", "hello.txt");
+  log("read bytes:", len(body));
+  return body;
+}
+`;
+const compiled = compileSource(source, cat);
+process.stdout.write(JSON.stringify({
+  catalog: cat,
+  bytecode: compiled.text
+}));
+"#;
+
+    let ts_out = Command::new("node")
+        .current_dir(&repo_root)
+        .args(["--input-type=module", "-e", ts_compile_script])
+        .output()
+        .expect("node must run TS compiler");
+    assert!(
+        ts_out.status.success(),
+        "TS compiler failed: {}",
+        String::from_utf8_lossy(&ts_out.stderr)
+    );
+    let ts_val: serde_json::Value = serde_json::from_slice(&ts_out.stdout).unwrap();
+    let bytecode = ts_val["bytecode"].as_str().unwrap();
+    let catalog = &ts_val["catalog"];
+
+    let spl_vm_bin = env!("CARGO_BIN_EXE_spl-vm");
+
+    // 1. Default (non-quiet): stderr eagerly receives [log] and [effect #0] with args, stdout has clean JSON trace
+    let envelope = serde_json::json!({
+        "bytecode": bytecode,
+        "catalog": catalog,
+        "mounts": { "ws": tmp.path().to_string_lossy() }
+    });
+    let mut child = Command::new(spl_vm_bin)
+        .args(["run", "--envelope", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn spl-vm");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(serde_json::to_string(&envelope).unwrap().as_bytes())
+        .unwrap();
+    let vm_out = child.wait_with_output().unwrap();
+    assert!(vm_out.status.success());
+
+    let stderr_text = String::from_utf8(vm_out.stderr).unwrap();
+    let idx_log1 = stderr_text
+        .find("[log] reading file hello.txt")
+        .expect("stderr should include first log line");
+    let idx_eff = stderr_text
+        .find(r#"[effect #0] fs ws:read {"op":"read","path":"hello.txt","root":"ws"}"#)
+        .expect("stderr should include eager effect line with arguments");
+    let idx_log2 = stderr_text
+        .find("[log] read bytes: 12")
+        .expect("stderr should include second log line");
+    assert!(
+        idx_log1 < idx_eff && idx_eff < idx_log2,
+        "expected log -> effect -> log ordering in stderr, got:\n{stderr_text}"
+    );
+
+    let trace = canonical_json_parse(&String::from_utf8(vm_out.stdout).unwrap()).unwrap();
+    let JsonValue::Object(t_obj) = trace else {
+        panic!("expected trace object");
+    };
+    let Some(JsonValue::Object(res_obj)) = t_obj.get("result") else {
+        panic!("missing result");
+    };
+    assert_eq!(
+        res_obj.get("value"),
+        Some(&JsonValue::String("hi from disk".into()))
+    );
+
+    // 2. quiet: true suppresses stderr output while preserving stdout trace
+    let quiet_env = serde_json::json!({
+        "bytecode": bytecode,
+        "catalog": catalog,
+        "mounts": { "ws": tmp.path().to_string_lossy() },
+        "quiet": true
+    });
+    let mut qchild = Command::new(spl_vm_bin)
+        .args(["run", "--envelope", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn quiet spl-vm");
+    qchild
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(serde_json::to_string(&quiet_env).unwrap().as_bytes())
+        .unwrap();
+    let q_out = qchild.wait_with_output().unwrap();
+    assert!(q_out.status.success());
+    assert!(
+        String::from_utf8(q_out.stderr).unwrap().trim().is_empty(),
+        "quiet mode should suppress stderr"
+    );
+}
