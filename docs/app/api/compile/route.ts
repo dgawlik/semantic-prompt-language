@@ -5,11 +5,11 @@ export const runtime = "nodejs";
 
 export async function POST(req: NextRequest) {
   try {
-    const body = (await req.json()) as { source?: string; catalog?: unknown };
+    const body = (await req.json()) as { source?: string };
     if (typeof body.source !== "string") {
       return NextResponse.json({ error: "Missing SPL source string." }, { status: 400 });
     }
-    const result = serverCompileSpl(body.source, body.catalog);
+    const result = serverCompileSpl(body.source);
     return NextResponse.json(result, { status: result.ok ? 200 : 422 });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

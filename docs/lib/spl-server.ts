@@ -1,10 +1,9 @@
 import {
-  EffectDispatchResult,
-  EffectDispatcher,
+  HostRuntime,
   OpenAiClientLike,
   SignatureCatalog,
   SplCompileError,
-  SplValue,
+  WebSearchProvider,
   canonicalJsonStringify,
   canonicalTraceJson,
   canonicalTypeString,
@@ -16,12 +15,8 @@ import {
   translateProseToSpl,
   validateSignatureCatalog,
 } from "../../dist/src/index.js";
-import { DEFAULT_CATALOG, WORKFLOW_PRESETS } from "./presets";
+import { DEFAULT_TRANSLATE_MODEL, PLAYGROUND_CATALOG } from "./presets";
 
-/**
- * Bundled normative llguidance-compatible Lark CFG so Vercel serverless
- * functions never depend on relative filesystem lookups.
- */
 export const SPL_V5_LARK_GRAMMAR = `start: program
 
 program: top_decl+ stmt* | stmt+
@@ -184,12 +179,85 @@ TEMPLATE_TEXT: /([^\\\`\\\\$]|\\\\[\\\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\})+/
 %ignore /[ \\t\\r\\n]+/
 `;
 
-export function toJsonSafe<T>(val: T): unknown {
-  return JSON.parse(canonicalJsonStringify(val));
+let cachedCatalog: SignatureCatalog | null = null;
+
+export function getPlaygroundCatalog(): SignatureCatalog {
+  if (!cachedCatalog) {
+    cachedCatalog = validateSignatureCatalog(PLAYGROUND_CATALOG);
+  }
+  return cachedCatalog;
 }
 
-export function resolveCatalog(raw?: unknown): SignatureCatalog {
-  return validateSignatureCatalog(raw ?? DEFAULT_CATALOG);
+function requireServerOpenAiClient(): OpenAiClientLike {
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error(
+      "Server OPENAI_API_KEY is not configured. Set OPENAI_API_KEY in your environment (or Vercel Project Settings)."
+    );
+  }
+  return createOfficialOpenAiClient(apiKey);
+}
+
+/**
+ * Live `web.search` provider backed by OpenAI's built-in Responses `web_search` tool,
+ * returning normalized `{ title, url, snippet }` records.
+ */
+function createOpenAiWebSearchProvider(client: OpenAiClientLike): WebSearchProvider {
+  return async (query, opts) => {
+    const q = opts.domain ? `site:${opts.domain} ${query}` : query;
+    const resp = (await client.responses.create(
+      {
+        model: "gpt-4.1-mini",
+        tools: [{ type: "web_search" }],
+        input: `Search the web for: ${q}. Return up to ${opts.max_results} relevant web results with title, url, and concise snippet.`,
+        max_output_tokens: 1024,
+        store: false,
+        text: {
+          format: {
+            type: "json_schema",
+            name: "web_search_results",
+            strict: true,
+            schema: {
+              type: "object",
+              additionalProperties: false,
+              required: ["results"],
+              properties: {
+                results: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    additionalProperties: false,
+                    required: ["title", "url", "snippet"],
+                    properties: {
+                      title: { type: "string" },
+                      url: { type: "string" },
+                      snippet: { type: "string" },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      { timeout: 30_000, maxRetries: 0 }
+    )) as { output_text?: string; output?: Array<{ content?: Array<{ text?: string }> }> };
+
+    const raw =
+      typeof resp.output_text === "string"
+        ? resp.output_text
+        : (resp.output ?? [])
+            .flatMap((i) => i.content ?? [])
+            .map((c) => c.text ?? "")
+            .join("");
+
+    const parsed = JSON.parse(raw) as { results?: Array<{ title: string; url: string; snippet: string }> };
+    return (parsed.results ?? []).slice(0, opts.max_results);
+  };
+}
+
+export function toJsonSafe<T>(val: T): unknown {
+  return JSON.parse(canonicalJsonStringify(val));
 }
 
 export function serializeCompileMeta(compiled: ReturnType<typeof compileSource>) {
@@ -220,126 +288,22 @@ export function serializeCompileMeta(compiled: ReturnType<typeof compileSource>)
   };
 }
 
-function synthesizeCustomDemoSpl(prose: string): string {
-  const lower = prose.toLowerCase();
-  // Match known presets closely first
-  for (const preset of WORKFLOW_PRESETS) {
-    if (prose.trim() === preset.prose.trim()) {
-      return preset.demoSpl;
-    }
-  }
-  if (lower.includes("invoice") && (lower.includes("extract") || lower.includes("vendor"))) {
-    return WORKFLOW_PRESETS[1].demoSpl;
-  }
-  if (lower.includes("web") && lower.includes("search")) {
-    return WORKFLOW_PRESETS[2].demoSpl;
-  }
-  if (lower.includes("mcp") || lower.includes("risk") || lower.includes("git_status")) {
-    return WORKFLOW_PRESETS[3].demoSpl;
-  }
-  if (lower.includes("ticket") && lower.includes("refund")) {
-    return WORKFLOW_PRESETS[0].demoSpl;
-  }
+export async function serverTranslateProse(params: { prose: string; model?: string; maxAttempts?: number }) {
+  const catalog = getPlaygroundCatalog();
+  const client = requireServerOpenAiClient();
+  const model = params.model?.trim() || DEFAULT_TRANSLATE_MODEL;
 
-  // Generic natural-language workflow synthesis (compiles through real SPL v5 compiler)
-  const escaped = prose.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\r?\n/g, " ").slice(0, 180);
-  return `input text: string = "Sample user request";
-state runs: int = 0;
-
-fn main() -> { verdict: string, confidence_ok: bool, response: string, runs: int } {
-  let decision = model.decide(
-    "classifier_default",
-    \`Evaluate input for workflow ("${escaped}"): \${text}\`,
-    ["proceed", "escalate", "reject"],
-    { min_confidence: 0.75 }
-  );
-
-  runs = runs + 1;
-
-  if (decision == null) {
-    return {
-      verdict: "escalate",
-      confidence_ok: false,
-      response: "Confidence below 0.75; routed to human review.",
-      runs: runs
-    };
-  }
-
-  switch (decision) {
-    case "proceed": {
-      let reply = model.ask<string>(
-        "default",
-        \`Execute instruction ("${escaped}") for input: \${text}\`
-      );
-      return { verdict: "proceed", confidence_ok: true, response: reply, runs: runs };
-    }
-    case "escalate": {
-      return { verdict: "escalate", confidence_ok: true, response: "Escalated by classifier.", runs: runs };
-    }
-    case "reject": {
-      return { verdict: "reject", confidence_ok: true, response: "Rejected by classifier.", runs: runs };
-    }
-  }
-}`;
-}
-
-function createDemoLarkClient(prose: string): OpenAiClientLike {
-  const matchedPreset = WORKFLOW_PRESETS.find((p) => p.prose.trim() === prose.trim());
-  const finalSpl = synthesizeCustomDemoSpl(prose);
-  let attempt = 0;
-
-  return {
-    responses: {
-      async create() {
-        attempt++;
-        if (attempt === 1 && matchedPreset?.demoFirstAttemptBuggySpl) {
-          return {
-            output: [{ type: "custom_tool_call", name: "emit_spl", input: matchedPreset.demoFirstAttemptBuggySpl }],
-          };
-        }
-        return {
-          output: [{ type: "custom_tool_call", name: "emit_spl", input: finalSpl }],
-        };
-      },
-    },
-    chat: {
-      completions: {
-        async create() {
-          throw new Error("Unused in translation demo");
-        },
-      },
-    },
-  };
-}
-
-export async function serverTranslateProse(params: {
-  prose: string;
-  catalog?: unknown;
-  model?: string;
-  apiKey?: string;
-  mode?: "live" | "demo";
-  maxAttempts?: number;
-}) {
-  const catalog = resolveCatalog(params.catalog);
-  const effectiveKey = params.apiKey?.trim() || process.env.OPENAI_API_KEY?.trim();
-  const useLive = params.mode === "live" || (params.mode !== "demo" && Boolean(effectiveKey));
-
-  if (useLive && !effectiveKey) {
-    throw new Error("Live mode requires an OpenAI API key (provide one in the API Key drawer or switch to Instant Demo).");
-  }
-
-  const client = useLive ? createOfficialOpenAiClient(effectiveKey) : createDemoLarkClient(params.prose);
   const res = await translateProseToSpl({
     prose: params.prose,
     catalog,
     client,
-    model: params.model || catalog.models.default?.model || "gpt-5",
-    maxAttempts: Math.min(5, Math.max(1, params.maxAttempts ?? 3)),
+    model,
+    maxAttempts: Math.min(4, Math.max(1, params.maxAttempts ?? 3)),
     larkGrammar: SPL_V5_LARK_GRAMMAR,
   });
 
   return {
-    mode: useLive ? "live" : "demo",
+    model,
     source: formatSplSource(res.source),
     attempts: res.attempts,
     diagnosticsHistory: res.diagnosticsHistory,
@@ -347,12 +311,13 @@ export async function serverTranslateProse(params: {
   };
 }
 
-export function serverCompileSpl(source: string, rawCatalog?: unknown) {
-  const catalog = resolveCatalog(rawCatalog);
+export function serverCompileSpl(source: string) {
+  const catalog = getPlaygroundCatalog();
   try {
     const compiled = compileSource(source, catalog);
     return {
       ok: true as const,
+      source: formatSplSource(source),
       ...serializeCompileMeta(compiled),
     };
   } catch (err) {
@@ -366,215 +331,24 @@ export function serverCompileSpl(source: string, rawCatalog?: unknown) {
   }
 }
 
-function generateMockForSchema(schema: Record<string, unknown> | undefined, prompt: string): SplValue {
-  if (!schema || (schema.type === "string" && !Array.isArray(schema.enum))) {
-    if (prompt.toLowerCase().includes("approval")) {
-      return "Your refund request has been approved and will post within 3–5 business days.";
-    }
-    return `Completed generated response for: ${prompt.slice(0, 72)}`;
-  }
-  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
-    return String(schema.enum[0]);
-  }
-  if (Array.isArray(schema.anyOf)) {
-    const nonNull = (schema.anyOf as Record<string, unknown>[]).find((b) => b.type !== "null");
-    return nonNull ? generateMockForSchema(nonNull, prompt) : null;
-  }
-  switch (schema.type) {
-    case "boolean":
-      return true;
-    case "integer":
-      return 12000n;
-    case "number":
-      return 0.42;
-    case "array": {
-      const itemSchema = (schema.items ?? {}) as Record<string, unknown>;
-      if (itemSchema.type === "string") {
-        return [
-          "VM owns all branching, loops, and state transitions",
-          "Model calls are strictly validated leaf data effects",
-          "Strict offline replay traps on any effect divergence",
-        ];
-      }
-      if (itemSchema.type === "object" && (itemSchema.properties as Record<string, unknown>)?.amount_cents) {
-        return [
-          { description: "Compute cluster", amount_cents: 12000n },
-          { description: "Object storage", amount_cents: 3500n },
-        ];
-      }
-      return [generateMockForSchema(itemSchema, prompt)];
-    }
-    case "object": {
-      const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
-      const out: Record<string, SplValue> = {};
-      for (const [k, ps] of Object.entries(props)) {
-        if (k === "vendor") out[k] = "Acme Cloud Corp";
-        else if (k === "po_number") out[k] = "PO-8812";
-        else if (k === "headline") out[k] = "SPL v5 Deterministic Agent Workflows";
-        else out[k] = generateMockForSchema(ps, prompt);
-      }
-      return out;
-    }
-    default:
-      return "ok";
-  }
-}
-
-/**
- * Sandboxed in-memory dispatcher for safe browser playground execution on Vercel.
- */
-function createPlaygroundDispatcher(): EffectDispatcher {
-  const virtualFs = new Map<string, string>();
-
-  return {
-    async dispatch(req): Promise<EffectDispatchResult> {
-      switch (req.kind) {
-        case "model.decide": {
-          const opts = req.decideOptions ?? (req.args.options as string[]) ?? ["yes", "no"];
-          const scores: Record<string, number> = {};
-          const topProb = 0.92;
-          const restProb = opts.length > 1 ? Number(((1 - topProb) / (opts.length - 1)).toFixed(4)) : 0;
-          opts.forEach((opt, i) => {
-            scores[opt] = i === 0 ? topProb : restProb;
-          });
-          const minConf = typeof req.args.min_confidence === "number" ? req.args.min_confidence : undefined;
-          const chosen = minConf !== undefined && topProb < minConf ? null : opts[0];
-          return {
-            outcome: {
-              status: "ok",
-              value: chosen,
-              decision_scores: scores,
-              confidence: topProb,
-            },
-            non_normative_meta: { sandbox: "playground_logprobs_sim" },
-          };
-        }
-        case "model.ask": {
-          const prompt = String(req.args.prompt ?? "");
-          return {
-            outcome: {
-              status: "ok",
-              value: generateMockForSchema(req.schema, prompt),
-            },
-            non_normative_meta: { sandbox: "playground_responses_sim" },
-          };
-        }
-        case "web.search": {
-          return {
-            outcome: {
-              status: "ok",
-              value: [
-                {
-                  title: "SPL v5 Specification",
-                  url: "https://spec.docs.org/spl-v5",
-                  snippet: "Deterministic stack VM with Lark CFG constrained compilation.",
-                },
-                {
-                  title: "External Unlisted Blog",
-                  url: "https://blocked.example.net/post",
-                  snippet: "Demonstrates policy-denied domain fallback to snippet.",
-                },
-              ],
-            },
-          };
-        }
-        case "web.fetch": {
-          const url = String(req.args.url ?? "");
-          if (url.includes("blocked.example.net")) {
-            return {
-              outcome: {
-                status: "error",
-                error: {
-                  code: "POLICY_DENIED",
-                  message: "Domain 'blocked.example.net' is not in allowed_domains",
-                  retryable: false,
-                  details: null,
-                },
-              },
-            };
-          }
-          return {
-            outcome: {
-              status: "ok",
-              value: {
-                status: 200n,
-                url,
-                content_type: "text/plain",
-                headers: { "content-type": "text/plain" },
-                body: `Fetched canonical documentation page from ${url}.`,
-                truncated: false,
-              },
-            },
-          };
-        }
-        case "fs": {
-          const key = `${String(req.args.root)}:${String(req.args.path)}`;
-          const op = String(req.args.op);
-          if (op === "write") {
-            virtualFs.set(key, String(req.args.content ?? ""));
-            return { outcome: { status: "ok", value: null } };
-          }
-          if (op === "append") {
-            virtualFs.set(key, (virtualFs.get(key) ?? "") + String(req.args.content ?? ""));
-            return { outcome: { status: "ok", value: null } };
-          }
-          if (op === "read") {
-            return { outcome: { status: "ok", value: virtualFs.get(key) ?? "" } };
-          }
-          if (op === "exists") {
-            return { outcome: { status: "ok", value: virtualFs.has(key) } };
-          }
-          if (op === "list") {
-            return { outcome: { status: "ok", value: Array.from(virtualFs.keys()) } };
-          }
-          return {
-            outcome: {
-              status: "ok",
-              value: { exists: virtualFs.has(key), is_file: true, is_dir: false, size_bytes: 128n },
-            },
-          };
-        }
-        case "shell": {
-          return {
-            outcome: {
-              status: "ok",
-              value: { exit_code: 0n, stdout: "", stderr: "", truncated: false },
-            },
-          };
-        }
-        case "js_tool": {
-          const amt = Number(req.args.amount_cents ?? 0);
-          const age = Math.max(1, Number(req.args.account_age_days ?? 30));
-          const score = Math.min(1, Number((amt / (age * 100)).toFixed(4)));
-          return {
-            outcome: { status: "ok", value: { score, flagged: score > 0.7 } },
-          };
-        }
-        case "mcp_tool": {
-          const id = String(req.args.customer_id ?? "");
-          return {
-            outcome: {
-              status: "ok",
-              value: {
-                tier: id.includes("ent") ? "enterprise" : "pro",
-                account_age_days: 180n,
-              },
-            },
-          };
-        }
-      }
-    },
-  };
-}
-
 export async function serverRunBytecode(params: {
   bytecode: string;
   inputs?: Record<string, unknown>;
   initialState?: Record<string, unknown>;
-  catalog?: unknown;
 }) {
-  const catalog = resolveCatalog(params.catalog);
-  const dispatcher = createPlaygroundDispatcher();
+  const catalog = getPlaygroundCatalog();
+  const client = requireServerOpenAiClient();
+
+  // Sandboxed live HostRuntime:
+  // - OpenAI model.ask (gpt-6-luna) & model.decide
+  // - Live web.search (OpenAI web_search) & SSRF-protected web.fetch
+  // - fs.*, shell.run, tool.*, mcp.* strictly restricted (absent from catalog & mounts)
+  const dispatcher = new HostRuntime({
+    catalog,
+    openaiClient: client,
+    webSearchProvider: createOpenAiWebSearchProvider(client),
+  });
+
   const trace = await runVm({
     bytecode: params.bytecode,
     catalog,
@@ -583,7 +357,6 @@ export async function serverRunBytecode(params: {
     dispatcher,
   });
 
-  // Immediately verify strict offline replay
   const replayed = await runVm({
     bytecode: params.bytecode,
     inputs: trace.inputs,
@@ -595,11 +368,10 @@ export async function serverRunBytecode(params: {
 
   const canonA = canonicalTraceJson(trace);
   const canonB = canonicalTraceJson(replayed);
-  const replayVerified = canonA === canonB;
 
   return {
     trace: toJsonSafe(trace),
-    replayVerified,
+    replayVerified: canonA === canonB,
     normativeTraceSha256: sha256Hex(canonA),
   };
 }

@@ -1,280 +1,397 @@
 import Link from "next/link";
-import {
-  ArrowRight,
-  BookOpen,
-  Cpu,
-  Database,
-  FileCode2,
-  GitBranch,
-  Github,
-  Lock,
-  Repeat,
-  Scale,
-  ShieldCheck,
-  Sparkles,
-  Terminal,
-} from "lucide-react";
+import { ArrowRight, Github, Play } from "lucide-react";
 import { CodeBlock } from "@/components/CodeBlock";
-import { InteractiveTranslator } from "@/components/InteractiveTranslator";
+import { PipelineDiagram, VmSecurityDiagram } from "@/components/Diagrams";
 
-const PIPELINE = [
-  {
-    step: "01",
-    title: "Natural-Language Prose",
-    desc: "Plain-English instructions paired with a host Signature Catalog declaring permitted capabilities.",
-    tag: "Input",
-    accent: "from-zinc-500/20 to-zinc-700/10 border-white/10",
-  },
-  {
-    step: "02",
-    title: "Lark CFG + Repair Loop",
-    desc: "OpenAI constrained decoding enforces SPL syntax while bounded retries repair static type & catalog errors.",
-    tag: "Non-deterministic",
-    accent: "from-violet-500/20 to-fuchsia-500/10 border-violet-400/25",
-  },
-  {
-    step: "03",
-    title: "Canonical SPLB 5 Bytecode",
-    desc: "Determinism boundary: fixed AST + catalog always emits byte-identical UTF-8 textual stack bytecode.",
-    tag: "Deterministic",
-    accent: "from-cyan-500/20 to-sky-500/10 border-cyan-400/30",
-  },
-  {
-    step: "04",
-    title: "Stack VM + Strict Replay",
-    desc: "Logical limits, transactional durable state, append-only effect log, and hard REPLAY_DIVERGENCE traps.",
-    tag: "Verifiable",
-    accent: "from-emerald-500/20 to-teal-500/10 border-emerald-400/25",
-  },
-];
+const PROSE_WALKTHROUGH = `Take a refund ticket input (id: int, text: string) and keep a persistent counter approved_count starting at 0.
+Use classifier_default to classify the ticket as "approve" or "reject" with min_confidence 0.8.
+- If below 0.8 (null), return "manual_review".
+- If "approve", increment approved_count and ask default to write a brief 1-sentence approval reply.
+- If "reject", return "rejected".`;
 
-const PILLARS = [
-  {
-    icon: GitBranch,
-    title: "VM Owns Control Flow",
-    body: "Branching, exhaustive switch, while/for loops, recursion, and try/catch execute deterministically in the stack VM—never improvised by an LLM loop.",
-    color: "text-cyan-300 bg-cyan-500/10 border-cyan-400/20",
-  },
-  {
-    icon: Scale,
-    title: "Leaf Decision & Generation APIs",
-    body: "model.decide runs a logprob-scored softmax classifier with min_confidence thresholds; model.ask<T> enforces strict JSON Schema validation at the boundary.",
-    color: "text-violet-300 bg-violet-500/10 border-violet-400/20",
-  },
-  {
-    icon: Cpu,
-    title: "Byte-Identical SPLB 5 Bytecode",
-    body: "Human-readable UTF-8 stack assembly with canonical constant pools, embedded catalog SHA-256, and sorted capability manifests. No algebraic rewrites.",
-    color: "text-sky-300 bg-sky-500/10 border-sky-400/20",
-  },
-  {
-    icon: Database,
-    title: "Transactional State & WAL Replay",
-    body: "Persistent state commits atomically on clean exit and rolls back on any trap. Crashed runs recover from the WAL; strict replay verifies zero divergence.",
-    color: "text-emerald-300 bg-emerald-500/10 border-emerald-400/20",
-  },
-  {
-    icon: ShieldCheck,
-    title: "Capability-Sandboxed Effects",
-    body: "Virtual-root fs.* blocks traversal & symlink escapes; shell.run uses argv-only execFile; web.fetch blocks SSRF private IPs; JS & MCP tools are schema-checked.",
-    color: "text-amber-300 bg-amber-500/10 border-amber-400/20",
-  },
-  {
-    icon: Lock,
-    title: "Checked i64 & Finite f64",
-    body: "Signed 64-bit BigInt overflow traps, finite float64 (-0.0 -> 0.0, NaN/Inf forbidden), Unicode code-point strings, value semantics, and integer step/memory limits.",
-    color: "text-fuchsia-300 bg-fuchsia-500/10 border-fuchsia-400/20",
-  },
-];
+const CATALOG_WALKTHROUGH = `{
+  "models": { "default": "gpt-6-luna" },
+  "decisions": { "classifier_default": "gpt-4.1-mini" }
+}`;
 
-const CLI_SNIPPET = `# 1. Compile natural-language instructions into canonical SPLB 5 bytecode
-spl translate examples/01_ticket_triage.txt -c examples/catalog.json -m gpt-6-luna -o ticket.splb
+const CLI_WALKTHROUGH = `# Compile natural language -> checksummed SPLB 5 bytecode (streams live colorized SPL)
+spl translate ticket.txt -c catalog.json -o ticket.splb
 
-# 2. Audit required capabilities, inputs, durable state, and SHA-256
+# Audit SHA-256, exact capabilities (CAPS), inputs, and durable state before running
 spl inspect ticket.splb
 
-# 3. Execute on the deterministic VM with atomic state commit + trace log
-spl run ticket.splb -c examples/catalog.json -i examples/01_ticket_inputs.json -s state.json --commit-state --trace-out trace.json
+# Execute on the deterministic VM with transactional state & trace recording
+spl run ticket.splb -c catalog.json -i ticket_inputs.json -s state.json --commit-state --trace-out trace.json
 
-# 4. Strictly verify deterministic replay offline (0 API calls)
+# Verify byte-identical execution offline (0 API calls; traps on REPLAY_DIVERGENCE)
 spl replay ticket.splb --trace trace.json --strict`;
 
-export default function HomePage() {
+const QUICKSTART_CLI = `git clone https://github.com/dgawlik/semantic-prompt-language.git
+cd semantic-prompt-language
+npm install && npm run build
+npm link
+
+# Scaffold a starter catalog.json and workflow.txt
+spl init
+
+# Optional: install VS Code syntax highlighting for .spl & .splb
+npm run install:vscode`;
+
+const COMPARISON_ROWS = [
+  {
+    dim: "Control flow",
+    agent: "Model decides next step at runtime",
+    spl: "Stack VM executes compiled bytecode deterministically",
+  },
+  {
+    dim: "Model outputs",
+    agent: "Often steer execution or shell commands",
+    spl: "Untrusted data validated against strict JSON Schemas at the boundary",
+  },
+  {
+    dim: "Permissions",
+    agent: "Ambient access to all registered tools",
+    spl: "Static CAPS manifest + SHA-256 CATALOG hash verified before PC 0000",
+  },
+  {
+    dim: "Reproducibility",
+    agent: "Non-deterministic; hard to debug",
+    spl: "Byte-identical SPLB 5 compilation & strict offline trace replay",
+  },
+  {
+    dim: "Failure & state",
+    agent: "Partial side effects on crashes",
+    spl: "Transactional state (atomic commit on exit, rollback on trap) + WAL recovery",
+  },
+];
+
+const FEATURES = [
+  {
+    num: "01",
+    title: "Virtual-Root Filesystem Sandboxing",
+    body: "Workflows only access explicitly mounted virtual roots (--mount workspace=./src). Path traversal (.., absolute paths) and symlink escapes are blocked unconditionally.",
+  },
+  {
+    num: "02",
+    title: "Leaf Decision & Generation APIs",
+    body: "model.decide runs logprob-scored softmax classification with min_confidence thresholds; model.ask<T> enforces plain text or strict JSON Schema validation at the VM boundary.",
+  },
+  {
+    num: "03",
+    title: "Multi-Step Checksummed Compilation",
+    body: "Compile once into human-readable, canonical SPLB 5 bytecode (CATALOG sha256, CAPS manifest) and run repeatedly across environments with content-addressed SHA-256 verification.",
+  },
+  {
+    num: "04",
+    title: "Restricted Capabilities by Default",
+    body: "Everything omitted from catalog.json is denied: argv-only shell.run (execFile, shell: false), SSRF-protected web.fetch, typed JS tools (--js-tools), and external stdio/HTTP MCP servers (--mcp-config).",
+  },
+  {
+    num: "05",
+    title: "Transactional State & WAL Recovery",
+    body: "Persistent state variables commit atomically only on clean return from main and roll back completely on any trap. Append-only WAL logs (--wal) resume crashed runs mid-flight.",
+  },
+  {
+    num: "06",
+    title: "Strict Replay & Logical Limits",
+    body: "Recorded runs replay offline with zero live calls and trap with uncatchable REPLAY_DIVERGENCE on any mismatch. Checked i64, finite f64, and integer step/memory budgets prevent runaway loops.",
+  },
+];
+
+const USE_CASES = [
+  {
+    title: "Automated Triage & Routing",
+    body: "Combine deterministic business rules and host risk scorers with calibrated model.decide confidence thresholds and human-review fallbacks.",
+  },
+  {
+    title: "Strict Document Extraction",
+    body: "Extract typed records with bounded try/catch retries and compute totals with checked 64-bit integer arithmetic inside the VM.",
+  },
+  {
+    title: "Auditable Code & Security Reviews",
+    body: "Mount a read-only workspace root, inspect files with fs.list/fs.read, aggregate findings across files, and write reports to an isolated output root.",
+  },
+  {
+    title: "Hybrid Tool & MCP Pipelines",
+    body: "Orchestrate GitHub/CRM MCP servers, local JS tools, and argv-safe shell profiles with a single auditable capability manifest and full replay traces.",
+  },
+];
+
+export default function LandingPage() {
   return (
-    <div className="relative">
+    <div>
       {/* Hero */}
-      <section className="relative overflow-hidden border-b border-white/[0.08] bg-grid-subtle">
-        <div className="hero-glow pointer-events-none absolute inset-0" />
-        <div className="relative mx-auto max-w-7xl px-6 pb-20 pt-20 sm:pt-28">
-          <div className="mx-auto max-w-3xl text-center">
-            <div className="mb-6 inline-flex items-center gap-2 rounded-full border border-cyan-400/25 bg-cyan-400/10 px-3.5 py-1 text-xs font-medium text-cyan-200">
-              <Sparkles className="h-3.5 w-3.5 text-cyan-300" />
-              <span>SPL v5 · OpenAI Lark CFG → Canonical SPLB 5 → Deterministic Stack VM</span>
-            </div>
-
-            <h1 className="bg-gradient-to-b from-white via-zinc-100 to-zinc-400 bg-clip-text text-4xl font-bold tracking-tight text-transparent sm:text-6xl sm:leading-[1.08]">
-              Natural language in.
-              <br />
-              <span className="bg-gradient-to-r from-cyan-300 via-sky-300 to-violet-400 bg-clip-text text-transparent">
-                Deterministic bytecode out.
-              </span>
-            </h1>
-
-            <p className="mx-auto mt-6 max-w-2xl text-base leading-relaxed text-zinc-400 sm:text-lg">
-              Semantic Prompt Language v5 compiles plain-English instructions into a statically typed Context-Free
-              Language and canonical UTF-8 stack bytecode.{" "}
-              <span className="text-zinc-200">The VM—not the model—owns control flow.</span> Model calls are explicit,
-              schema-validated leaf data effects.
-            </p>
-
-            <div className="mt-9 flex flex-wrap items-center justify-center gap-3">
-              <Link
-                href="/docs#translator"
-                className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-violet-400 px-6 py-3 text-sm font-semibold text-zinc-950 shadow-xl shadow-cyan-500/20 transition hover:brightness-110"
-              >
-                <Sparkles className="h-4 w-4" />
-                Try Interactive Translator
-                <ArrowRight className="h-4 w-4" />
-              </Link>
-              <Link
-                href="/docs"
-                className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-white/[0.04] px-6 py-3 text-sm font-semibold text-zinc-100 transition hover:border-white/25 hover:bg-white/[0.08]"
-              >
-                <BookOpen className="h-4 w-4 text-cyan-300" />
-                Read v5 Documentation
-              </Link>
-              <a
-                href="https://github.com/dgawlik/semantic-prompt-language"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-zinc-900/60 px-5 py-3 text-sm font-medium text-zinc-300 transition hover:border-white/25 hover:text-white"
-              >
-                <Github className="h-4 w-4" />
-                GitHub
-              </a>
-            </div>
+      <section className="bg-swiss-grid border-b border-neutral-950">
+        <div className="mx-auto max-w-6xl px-6 pb-16 pt-16 sm:pb-24 sm:pt-24">
+          <div className="mb-6 flex flex-wrap items-center gap-3 font-mono text-xs font-semibold uppercase tracking-widest">
+            <span className="bg-red-600 px-2.5 py-1 text-white">SPL v5</span>
+            <span className="text-neutral-950">Deterministic</span>
+            <span className="text-red-600">/</span>
+            <span className="text-neutral-950">Natural Language</span>
+            <span className="text-red-600">/</span>
+            <span className="text-neutral-950">Replayable Workflows for Node.js</span>
           </div>
 
-          {/* 4-Stage Pipeline Cards */}
-          <div className="mt-16 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
-            {PIPELINE.map((p) => (
-              <div
-                key={p.step}
-                className={`relative rounded-2xl border bg-gradient-to-b p-5 backdrop-blur-sm ${p.accent}`}
-              >
-                <div className="mb-3 flex items-center justify-between">
-                  <span className="font-mono text-xs font-bold text-zinc-400">{p.step}</span>
-                  <span className="rounded-full border border-white/10 bg-zinc-950/60 px-2.5 py-0.5 font-mono text-[10px] text-zinc-300">
-                    {p.tag}
-                  </span>
-                </div>
-                <h3 className="text-sm font-semibold text-white">{p.title}</h3>
-                <p className="mt-2 text-xs leading-relaxed text-zinc-400">{p.desc}</p>
-              </div>
-            ))}
+          <h1 className="max-w-4xl text-4xl font-black tracking-tight text-neutral-950 sm:text-6xl sm:leading-[1.03]">
+            Semantic Prompt Language.
+            <br />
+            <span className="text-red-600">The VM owns control flow.</span>
+          </h1>
+
+          <p className="mt-6 max-w-2xl text-base leading-relaxed text-neutral-700 sm:text-lg">
+            SPL converts plain-English workflows into minimal, human-readable bytecode executed on a deterministic
+            stack VM. Model calls are pushed down to explicit, schema-validated leaf effects, so every compiled
+            workflow is <strong className="font-semibold text-neutral-950">auditable, sandboxed, and strictly replayable.</strong>
+          </p>
+
+          <div className="mt-9 flex flex-wrap items-center gap-3">
+            <Link
+              href="/playground"
+              className="inline-flex items-center gap-2 bg-red-600 px-6 py-3.5 font-mono text-xs font-bold uppercase tracking-wider text-white shadow-[4px_4px_0px_0px_#0a0a0a] transition hover:translate-x-[2px] hover:translate-y-[2px] hover:shadow-none"
+            >
+              <Play className="h-3.5 w-3.5 fill-current" />
+              Open Live Playground
+              <ArrowRight className="h-4 w-4" />
+            </Link>
+            <a
+              href="https://github.com/dgawlik/semantic-prompt-language"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-2 border border-neutral-950 bg-white px-6 py-3.5 font-mono text-xs font-bold uppercase tracking-wider text-neutral-950 transition hover:bg-neutral-950 hover:text-white"
+            >
+              <Github className="h-4 w-4" />
+              View on GitHub
+            </a>
+            <a
+              href="https://github.com/dgawlik/semantic-prompt-language/blob/main/SPEC.md"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-4 py-3 font-mono text-xs font-semibold uppercase tracking-wider text-neutral-600 underline decoration-neutral-300 underline-offset-4 transition hover:text-red-600"
+            >
+              Read SPEC.md
+            </a>
           </div>
         </div>
       </section>
 
-      {/* Interactive Translator Preview */}
-      <section id="playground" className="mx-auto max-w-7xl px-6 py-20">
-        <div className="mb-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
+      {/* How It Works + Pipeline SVG Diagram */}
+      <section className="mx-auto max-w-6xl px-6 py-16">
+        <div className="mb-8 flex flex-col justify-between gap-2 border-b border-neutral-200 pb-4 sm:flex-row sm:items-end">
           <div>
-            <div className="inline-flex items-center gap-1.5 font-mono text-xs uppercase tracking-wider text-cyan-300">
-              <FileCode2 className="h-3.5 w-3.5" />
-              Live Compiler &amp; Stack VM
+            <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">01 / Architecture</div>
+            <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950 sm:text-3xl">How It Works</h2>
+          </div>
+          <p className="font-mono text-xs text-neutral-500">
+            Natural Language → Lark CFG → Static Check → SPLB 5 → Stack VM
+          </p>
+        </div>
+
+        <PipelineDiagram />
+
+        <div className="mt-8 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
+          {[
+            {
+              n: "1",
+              t: "Prose + catalog.json",
+              d: "Write the workflow in plain English alongside a compact catalog declaring allowed models, folders, web domains, shell profiles, JS tools, and MCP servers.",
+            },
+            {
+              n: "2",
+              t: "Constrained Lark CFG",
+              d: "OpenAI llguidance masks token logits with SPL's Context-Free Grammar, guaranteeing syntactically valid code—never arbitrary JS or eval().",
+            },
+            {
+              n: "3",
+              t: "Static Check & SPLB 5",
+              d: "Typechecker verifies strict types, nullability, exhaustiveness, and catalog permissions (with a bounded compile-repair loop), emitting byte-identical bytecode.",
+            },
+            {
+              n: "4",
+              t: "Stack VM & Strict Replay",
+              d: "Verifies catalog SHA-256 & CAPS at load time, enforces logical limits, validates every effect payload, commits state atomically, and records replay traces.",
+            },
+          ].map((step) => (
+            <div key={step.n} className="border border-neutral-950 bg-white p-5">
+              <div className="mb-2 inline-flex h-6 w-6 items-center justify-center bg-neutral-950 font-mono text-xs font-bold text-white">
+                {step.n}
+              </div>
+              <h3 className="text-sm font-bold text-neutral-950">{step.t}</h3>
+              <p className="mt-2 text-xs leading-relaxed text-neutral-600">{step.d}</p>
             </div>
-            <h2 className="mt-2 text-2xl font-bold tracking-tight text-white sm:text-3xl">
-              Translate natural language into verified SPL v5
+          ))}
+        </div>
+      </section>
+
+      {/* Why SPL Comparison Table */}
+      <section className="border-y border-neutral-950 bg-neutral-50 py-16">
+        <div className="mx-auto max-w-6xl px-6">
+          <div className="mb-8">
+            <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">02 / Why SPL</div>
+            <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950 sm:text-3xl">
+              Traditional Agent Loops vs. SPL v5
             </h2>
-            <p className="mt-2 max-w-2xl text-sm text-zinc-400">
-              Test instant prose-to-SPL translation (including the bounded compile-repair loop), edit generated code to
-              trigger real static diagnostics, inspect canonical <code className="text-cyan-300">SPLB 5</code> bytecode,
-              and run strict offline replay right in your browser.
+            <p className="mt-2 max-w-2xl text-sm text-neutral-600">
+              Agent loops let an LLM improvise branching, retries, and tool calls on every run. Small prompt drifts
+              silently alter execution paths, hide permissions, and make bugs impossible to reproduce.
             </p>
           </div>
+
+          <div className="overflow-x-auto border border-neutral-950 bg-white">
+            <table className="w-full text-left text-sm">
+              <thead className="border-b border-neutral-950 bg-neutral-950 font-mono text-xs uppercase tracking-wider text-white">
+                <tr>
+                  <th className="px-5 py-3.5">Dimension</th>
+                  <th className="px-5 py-3.5 text-neutral-400">Traditional Agent Loop</th>
+                  <th className="px-5 py-3.5 text-red-400">Semantic Prompt Language (SPL v5)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-200">
+                {COMPARISON_ROWS.map((row) => (
+                  <tr key={row.dim} className="hover:bg-neutral-50">
+                    <td className="whitespace-nowrap px-5 py-3.5 font-mono text-xs font-bold uppercase text-neutral-950">
+                      {row.dim}
+                    </td>
+                    <td className="px-5 py-3.5 text-neutral-500">{row.agent}</td>
+                    <td className="px-5 py-3.5 font-medium text-neutral-950">{row.spl}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      {/* 30-Second Walkthrough */}
+      <section className="mx-auto max-w-6xl px-6 py-16">
+        <div className="mb-8 flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
+          <div>
+            <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
+              03 / 30-Second Walkthrough
+            </div>
+            <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950 sm:text-3xl">
+              From Prose to Bytecode
+            </h2>
+          </div>
           <Link
-            href="/docs"
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-cyan-300 hover:text-cyan-200"
+            href="/playground"
+            className="inline-flex items-center gap-1.5 font-mono text-xs font-bold uppercase tracking-wider text-red-600 hover:text-neutral-950"
           >
-            Open inside full Docs
+            Run live in Playground
             <ArrowRight className="h-3.5 w-3.5" />
           </Link>
         </div>
 
-        <InteractiveTranslator compact />
-      </section>
-
-      {/* 6 Pillars */}
-      <section className="border-y border-white/[0.08] bg-zinc-950/60 py-20">
-        <div className="mx-auto max-w-7xl px-6">
-          <div className="max-w-2xl">
-            <div className="inline-flex items-center gap-1.5 font-mono text-xs uppercase tracking-wider text-violet-300">
-              <Repeat className="h-3.5 w-3.5" />
-              Architectural Guarantees
-            </div>
-            <h2 className="mt-2 text-2xl font-bold tracking-tight text-white sm:text-3xl">
-              Built for auditability, security, and exact replay
-            </h2>
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+          <div className="space-y-5 lg:col-span-5">
+            <CodeBlock code={PROSE_WALKTHROUGH} language="text" title="1. ticket.txt (Natural Language)" />
+            <CodeBlock code={CATALOG_WALKTHROUGH} language="json" title="2. catalog.json (Minimal Permissions)" />
           </div>
-
-          <div className="mt-10 grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
-            {PILLARS.map((item) => {
-              const Icon = item.icon;
-              return (
-                <div
-                  key={item.title}
-                  className="rounded-2xl border border-white/[0.08] bg-zinc-900/40 p-6 transition hover:border-white/15 hover:bg-zinc-900/70"
-                >
-                  <div className={`inline-flex rounded-xl border p-2.5 ${item.color}`}>
-                    <Icon className="h-5 w-5" />
-                  </div>
-                  <h3 className="mt-4 text-base font-semibold text-white">{item.title}</h3>
-                  <p className="mt-2 text-sm leading-relaxed text-zinc-400">{item.body}</p>
-                </div>
-              );
-            })}
+          <div className="lg:col-span-7">
+            <CodeBlock code={CLI_WALKTHROUGH} language="bash" title="3. Compile, Inspect, Run & Strict Replay" />
           </div>
         </div>
       </section>
 
-      {/* CLI Quickstart */}
-      <section className="mx-auto max-w-7xl px-6 py-20">
-        <div className="grid grid-cols-1 items-center gap-10 lg:grid-cols-12">
-          <div className="lg:col-span-5">
-            <div className="inline-flex items-center gap-1.5 font-mono text-xs uppercase tracking-wider text-emerald-300">
-              <Terminal className="h-3.5 w-3.5" />
-              CLI-First Workflow
+      {/* Security & Trust Model + SVG Diagram */}
+      <section className="border-y border-neutral-950 bg-neutral-50 py-16">
+        <div className="mx-auto max-w-6xl px-6">
+          <div className="mb-8">
+            <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
+              04 / Security &amp; Trust Model
             </div>
-            <h2 className="mt-2 text-2xl font-bold tracking-tight text-white sm:text-3xl">
-              Compile, inspect, run, and replay from your terminal
+            <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950 sm:text-3xl">
+              Catchable External Errors vs. Uncatchable VM Traps
             </h2>
-            <p className="mt-3 text-sm leading-relaxed text-zinc-400">
-              Every operation runs directly from the <code className="text-zinc-200">spl</code> CLI—no boilerplate
-              scripts required. Pass typed <code className="text-zinc-200">--arg key=value</code> inputs, mount virtual
-              FS roots with <code className="text-zinc-200">--mount</code>, commit transactional state with{" "}
-              <code className="text-zinc-200">--commit-state</code>, and verify traces offline with{" "}
-              <code className="text-zinc-200">--strict</code>.
-            </p>
-            <div className="mt-6 flex flex-wrap gap-3">
-              <Link
-                href="/docs#cli"
-                className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-white/[0.04] px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-white/[0.08]"
-              >
-                Full CLI Reference
-                <ArrowRight className="h-3.5 w-3.5" />
-              </Link>
-              <Link
-                href="/docs#bytecode"
-                className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-4 py-2.5 text-xs font-medium text-zinc-400 transition hover:text-white"
-              >
-                Explore SPLB 5 Opcodes
-              </Link>
-            </div>
           </div>
 
-          <div className="lg:col-span-7">
-            <CodeBlock code={CLI_SNIPPET} language="bash" title="Terminal — SPL v5 CLI" />
+          <VmSecurityDiagram />
+
+          <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2">
+            <div className="border border-neutral-950 bg-white p-5">
+              <div className="font-mono text-xs font-bold uppercase tracking-wider text-neutral-950">
+                Catchable Inside SPL (try / catch)
+              </div>
+              <p className="mt-2 text-xs leading-relaxed text-neutral-600">
+                Network errors, <code className="font-semibold text-neutral-950">POLICY_DENIED</code>,{" "}
+                <code className="font-semibold text-neutral-950">FS_NOT_FOUND</code>,{" "}
+                <code className="font-semibold text-neutral-950">MODEL_SCHEMA_ERROR</code>,{" "}
+                <code className="font-semibold text-neutral-950">MODEL_OUTPUT_TRUNCATED</code>, and{" "}
+                <code className="font-semibold text-neutral-950">TOOL_ERROR</code>—allowing workflows to retry or fall
+                back gracefully.
+              </p>
+            </div>
+            <div className="border border-red-600 bg-red-50 p-5">
+              <div className="font-mono text-xs font-bold uppercase tracking-wider text-red-700">
+                Uncatchable VM Traps (Immediate Halt + Rollback)
+              </div>
+              <p className="mt-2 text-xs leading-relaxed text-red-950">
+                <code className="font-semibold">LIMIT_EXCEEDED</code>, <code className="font-semibold">NUM_OVERFLOW</code>,{" "}
+                <code className="font-semibold">DIV_BY_ZERO</code>,{" "}
+                <code className="font-semibold">FLOAT_NON_FINITE</code>,{" "}
+                <code className="font-semibold">SHIFT_OUT_OF_RANGE</code>,{" "}
+                <code className="font-semibold">INDEX_OUT_OF_BOUNDS</code>, and{" "}
+                <code className="font-semibold">REPLAY_DIVERGENCE</code>. Generated code can never bypass budgets or
+                replay integrity.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Core Features */}
+      <section className="mx-auto max-w-6xl px-6 py-16">
+        <div className="mb-8">
+          <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">05 / Core Features</div>
+          <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950 sm:text-3xl">
+            Engineered for Determinism &amp; Auditability
+          </h2>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+          {FEATURES.map((f) => (
+            <div key={f.num} className="border border-neutral-950 bg-white p-6">
+              <div className="font-mono text-xs font-bold text-red-600">{f.num}</div>
+              <h3 className="mt-2 text-base font-bold text-neutral-950">{f.title}</h3>
+              <p className="mt-2 text-xs leading-relaxed text-neutral-600">{f.body}</p>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Built For + Quick Start */}
+      <section className="border-t border-neutral-950 bg-neutral-50 py-16">
+        <div className="mx-auto max-w-6xl px-6">
+          <div className="grid grid-cols-1 gap-10 lg:grid-cols-12">
+            <div className="lg:col-span-6">
+              <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">06 / Built For</div>
+              <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">Real Production Workflows</h2>
+              <div className="mt-6 space-y-3">
+                {USE_CASES.map((u) => (
+                  <div key={u.title} className="border-l-2 border-red-600 bg-white py-3 pl-4 pr-4">
+                    <h3 className="text-sm font-bold text-neutral-950">{u.title}</h3>
+                    <p className="mt-1 text-xs leading-relaxed text-neutral-600">{u.body}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="lg:col-span-6">
+              <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">07 / Quick Start</div>
+              <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">Install CLI &amp; Start Building</h2>
+              <div className="mt-6">
+                <CodeBlock code={QUICKSTART_CLI} language="bash" title="Local Setup (Node.js 22+)" />
+              </div>
+              <div className="mt-6 flex flex-wrap gap-3">
+                <Link
+                  href="/playground"
+                  className="inline-flex items-center gap-2 bg-neutral-950 px-5 py-3 font-mono text-xs font-bold uppercase tracking-wider text-white transition hover:bg-red-600"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  Launch Live Playground
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Link>
+              </div>
+            </div>
           </div>
         </div>
       </section>

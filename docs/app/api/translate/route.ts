@@ -2,15 +2,13 @@ import { NextRequest, NextResponse } from "next/server";
 import { serverTranslateProse } from "@/lib/spl-server";
 
 export const runtime = "nodejs";
+export const maxDuration = 60;
 
 export async function POST(req: NextRequest) {
   try {
     const body = (await req.json()) as {
       prose?: string;
-      catalog?: unknown;
       model?: string;
-      apiKey?: string;
-      mode?: "live" | "demo";
       maxAttempts?: number;
     };
 
@@ -20,10 +18,7 @@ export async function POST(req: NextRequest) {
 
     const result = await serverTranslateProse({
       prose: body.prose,
-      catalog: body.catalog,
       model: body.model,
-      apiKey: body.apiKey,
-      mode: body.mode,
       maxAttempts: body.maxAttempts,
     });
 

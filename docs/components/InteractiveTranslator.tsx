@@ -6,17 +6,16 @@ import {
   CheckCircle2,
   Code2,
   Cpu,
-  KeyRound,
-  Layers,
+  Globe,
   Loader2,
+  Lock,
   Play,
   RefreshCw,
   ShieldCheck,
   Sparkles,
-  Terminal,
   Wrench,
 } from "lucide-react";
-import { DEFAULT_CATALOG, WORKFLOW_PRESETS, WorkflowPreset } from "@/lib/presets";
+import { BASIC_EXAMPLE, DEFAULT_TRANSLATE_MODEL } from "@/lib/presets";
 import { CodeBlock } from "./CodeBlock";
 
 interface DiagnosticItem {
@@ -25,8 +24,7 @@ interface DiagnosticItem {
   span?: { line: number; col: number };
 }
 
-interface TranslateResponse {
-  mode: "live" | "demo";
+interface CompiledState {
   source: string;
   bytecode: string;
   sha256: string;
@@ -37,9 +35,9 @@ interface TranslateResponse {
   functions: Array<{ name: string; params: string[]; return_type: string; locals: number; instructions: number }>;
   consts_count: number;
   schemas_count: number;
-  attempts: number;
-  diagnosticsHistory: DiagnosticItem[][];
-  error?: string;
+  attempts?: number;
+  diagnosticsHistory?: DiagnosticItem[][];
+  model?: string;
 }
 
 interface RunResponse {
@@ -78,112 +76,59 @@ interface RunResponse {
   error?: string;
 }
 
-type OutputTab = "spl" | "bytecode" | "run" | "catalog";
+type OutputTab = "spl" | "bytecode" | "run";
 
-export function InteractiveTranslator({ compact = false }: { compact?: boolean }) {
-  const [selectedPreset, setSelectedPreset] = useState<WorkflowPreset>(WORKFLOW_PRESETS[0]);
-  const [prose, setProse] = useState<string>(WORKFLOW_PRESETS[0].prose);
-  const [catalogText, setCatalogText] = useState<string>(JSON.stringify(DEFAULT_CATALOG, null, 2));
-  const [inputsText, setInputsText] = useState<string>(JSON.stringify(WORKFLOW_PRESETS[0].defaultInputs, null, 2));
-  const [stateText, setStateText] = useState<string>(JSON.stringify(WORKFLOW_PRESETS[0].defaultState, null, 2));
-
-  const [mode, setMode] = useState<"demo" | "live">("demo");
-  const [model, setModel] = useState<string>("gpt-4.1");
-  const [apiKey, setApiKey] = useState<string>("");
-  const [showKeyBox, setShowKeyBox] = useState<boolean>(false);
+export function InteractiveTranslator() {
+  const [prose, setProse] = useState<string>(BASIC_EXAMPLE.prose);
+  const [inputsText, setInputsText] = useState<string>(JSON.stringify(BASIC_EXAMPLE.defaultInputs, null, 2));
 
   const [activeTab, setActiveTab] = useState<OutputTab>("spl");
   const [editingSpl, setEditingSpl] = useState<boolean>(false);
-  const [splDraft, setSplDraft] = useState<string>("");
+  const [splDraft, setSplDraft] = useState<string>(BASIC_EXAMPLE.starterSpl);
 
   const [translating, setTranslating] = useState<boolean>(false);
   const [compiling, setCompiling] = useState<boolean>(false);
   const [running, setRunning] = useState<boolean>(false);
 
-  const [translated, setTranslated] = useState<TranslateResponse | null>(null);
+  const [compiled, setCompiled] = useState<CompiledState | null>(null);
   const [compileErrors, setCompileErrors] = useState<DiagnosticItem[] | null>(null);
   const [runResult, setRunResult] = useState<RunResponse | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const selectPreset = (p: WorkflowPreset) => {
-    setSelectedPreset(p);
-    setProse(p.prose);
-    setInputsText(JSON.stringify(p.defaultInputs, null, 2));
-    setStateText(JSON.stringify(p.defaultState, null, 2));
-    setRunResult(null);
-    setCompileErrors(null);
-    setErrorMsg(null);
-    setEditingSpl(false);
-    void runTranslate(p.prose, "demo");
-  };
+  // Compile starter example immediately on mount so SPL Source + Bytecode are ready to inspect & run
+  useEffect(() => {
+    void compileSourceText(BASIC_EXAMPLE.starterSpl);
+  }, []);
 
-  const parseCatalogSafe = () => {
-    try {
-      return JSON.parse(catalogText);
-    } catch {
-      throw new Error("Catalog JSON is invalid. Fix syntax in the Catalog tab before compiling.");
-    }
-  };
-
-  const runTranslate = async (overrideProse?: string, overrideMode?: "demo" | "live") => {
-    setTranslating(true);
-    setErrorMsg(null);
-    setCompileErrors(null);
-    setRunResult(null);
-    try {
-      const cat = parseCatalogSafe();
-      const chosenMode = overrideMode ?? mode;
-      const res = await fetch("/api/translate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          prose: overrideProse ?? prose,
-          catalog: cat,
-          model,
-          mode: chosenMode,
-          apiKey: chosenMode === "live" && apiKey.trim() ? apiKey.trim() : undefined,
-          maxAttempts: 3,
-        }),
-      });
-      const data = (await res.json()) as TranslateResponse;
-      if (!res.ok || data.error) {
-        throw new Error(data.error || `Translation failed (${res.status})`);
-      }
-      setTranslated(data);
-      setSplDraft(data.source);
-      setEditingSpl(false);
-    } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : String(e));
-    } finally {
-      setTranslating(false);
-    }
-  };
-
-  const runRecompileSpl = async () => {
+  const compileSourceText = async (src: string) => {
     setCompiling(true);
     setErrorMsg(null);
     setCompileErrors(null);
     try {
-      const cat = parseCatalogSafe();
       const res = await fetch("/api/compile", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ source: splDraft, catalog: cat }),
+        body: JSON.stringify({ source: src }),
       });
       const data = await res.json();
       if (!data.ok) {
         setCompileErrors(data.diagnostics ?? [{ code: "E_COMPILE", message: data.error ?? "Compilation failed" }]);
         return;
       }
-      setTranslated((prev) => ({
-        mode: prev?.mode ?? "demo",
-        source: splDraft,
-        attempts: prev?.attempts ?? 1,
-        diagnosticsHistory: prev?.diagnosticsHistory ?? [],
-        ...data,
-      }));
+      setCompiled({
+        source: data.source ?? src,
+        bytecode: data.bytecode,
+        sha256: data.sha256,
+        catalog_sha256: data.catalog_sha256,
+        capabilities: data.capabilities,
+        inputs: data.inputs,
+        states: data.states,
+        functions: data.functions,
+        consts_count: data.consts_count,
+        schemas_count: data.schemas_count,
+      });
+      setSplDraft(data.source ?? src);
       setEditingSpl(false);
-      setRunResult(null);
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
     } finally {
@@ -191,22 +136,75 @@ export function InteractiveTranslator({ compact = false }: { compact?: boolean }
     }
   };
 
-  const runVmExecution = async () => {
-    if (!translated?.bytecode) return;
+  const handleTranslate = async () => {
+    setTranslating(true);
+    setErrorMsg(null);
+    setCompileErrors(null);
+    setRunResult(null);
+    try {
+      const res = await fetch("/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prose,
+          model: DEFAULT_TRANSLATE_MODEL,
+          maxAttempts: 3,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        throw new Error(data.error || `Translation failed (${res.status})`);
+      }
+      setCompiled(data as CompiledState);
+      setSplDraft(data.source);
+      setEditingSpl(false);
+      setActiveTab("spl");
+
+      // Sync starter input template if declared inputs changed
+      if (Array.isArray(data.inputs) && data.inputs.length > 0) {
+        try {
+          const cur = JSON.parse(inputsText || "{}");
+          const missingAny = data.inputs.some(
+            (i: { name: string; required: boolean }) => i.required && !(i.name in cur)
+          );
+          if (missingAny) {
+            const nextObj: Record<string, unknown> = {};
+            for (const i of data.inputs as Array<{ name: string; type: string }>) {
+              nextObj[i.name] =
+                i.type === "int"
+                  ? 1
+                  : i.type === "float"
+                    ? 0.5
+                    : i.type === "bool"
+                      ? true
+                      : "Semantic Prompt Language";
+            }
+            setInputsText(JSON.stringify(nextObj, null, 2));
+          }
+        } catch {
+          // leave user's current JSON untouched
+        }
+      }
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setTranslating(false);
+    }
+  };
+
+  const handleRun = async () => {
+    if (!compiled?.bytecode) return;
     setRunning(true);
     setErrorMsg(null);
     try {
-      const cat = parseCatalogSafe();
-      const inputs = JSON.parse(inputsText || "{}");
-      const initialState = JSON.parse(stateText || "{}");
+      const parsedInputs = JSON.parse(inputsText || "{}");
       const res = await fetch("/api/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          bytecode: translated.bytecode,
-          inputs,
-          initialState,
-          catalog: cat,
+          bytecode: compiled.bytecode,
+          inputs: parsedInputs,
+          initialState: {},
         }),
       });
       const data = (await res.json()) as RunResponse;
@@ -222,186 +220,129 @@ export function InteractiveTranslator({ compact = false }: { compact?: boolean }
     }
   };
 
-  useEffect(() => {
-    void runTranslate(WORKFLOW_PRESETS[0].prose, "demo");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   return (
-    <div className="overflow-hidden rounded-2xl border border-white/10 bg-zinc-900/50 shadow-2xl shadow-black/60 backdrop-blur-sm">
-      {/* Top Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] bg-zinc-950/80 px-4 py-3 sm:px-5">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {WORKFLOW_PRESETS.map((p) => {
-            const active = p.id === selectedPreset.id;
-            return (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => selectPreset(p)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                  active
-                    ? "border border-cyan-400/40 bg-cyan-400/15 text-cyan-200 shadow-sm shadow-cyan-500/10"
-                    : "border border-transparent bg-white/[0.03] text-zinc-400 hover:border-white/10 hover:text-zinc-200"
-                }`}
-              >
-                {p.label}
-              </button>
-            );
-          })}
+    <div className="border border-neutral-950 bg-white shadow-[6px_6px_0px_0px_#0a0a0a]">
+      {/* Baked-In Capability Policy Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-950 bg-neutral-950 px-5 py-3 text-white">
+        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+          <span className="bg-red-600 px-2 py-0.5 font-bold uppercase tracking-wider text-white">
+            MODEL: {DEFAULT_TRANSLATE_MODEL}
+          </span>
+          <span className="inline-flex items-center gap-1 border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-neutral-200">
+            <Globe className="h-3 w-3 text-white" />
+            web.search + web.fetch
+          </span>
+          <span className="inline-flex items-center gap-1 border border-neutral-700 bg-neutral-900 px-2 py-0.5 text-neutral-200">
+            <Sparkles className="h-3 w-3 text-white" />
+            model.ask + model.decide
+          </span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-lg border border-white/10 bg-zinc-900 p-0.5 text-[11px]">
-            <button
-              type="button"
-              onClick={() => setMode("demo")}
-              className={`rounded-md px-2.5 py-1 font-medium transition ${
-                mode === "demo" ? "bg-zinc-800 text-cyan-300" : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              Instant Demo
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMode("live");
-                setShowKeyBox(true);
-              }}
-              className={`rounded-md px-2.5 py-1 font-medium transition ${
-                mode === "live" ? "bg-zinc-800 text-violet-300" : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              Live OpenAI CFG
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setShowKeyBox((v) => !v)}
-            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition ${
-              showKeyBox || apiKey
-                ? "border-violet-400/40 bg-violet-500/10 text-violet-200"
-                : "border-white/10 bg-white/[0.03] text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <KeyRound className="h-3 w-3" />
-            {apiKey ? "Key Set" : "API Key"}
-          </button>
+        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+          <span className="inline-flex items-center gap-1 border border-red-600/80 bg-red-950/60 px-2 py-0.5 text-red-200">
+            <Lock className="h-3 w-3 text-red-400" />
+            fs.* RESTRICTED
+          </span>
+          <span className="inline-flex items-center gap-1 border border-red-600/80 bg-red-950/60 px-2 py-0.5 text-red-200">
+            <Lock className="h-3 w-3 text-red-400" />
+            shell.run RESTRICTED
+          </span>
         </div>
       </div>
 
-      {/* Collapsible Live OpenAI Key & Model Drawer */}
-      {showKeyBox && (
-        <div className="flex flex-wrap items-center gap-3 border-b border-white/[0.08] bg-violet-950/20 px-5 py-3 text-xs">
-          <div className="flex items-center gap-2">
-            <label htmlFor="spl-model" className="font-medium text-zinc-300">
-              Model
-            </label>
-            <select
-              id="spl-model"
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              className="rounded-md border border-white/15 bg-zinc-950 px-2.5 py-1 font-mono text-xs text-zinc-100 outline-none focus:border-cyan-400"
-            >
-              <option value="gpt-4.1">gpt-4.1</option>
-              <option value="gpt-6-luna">gpt-6-luna</option>
-              <option value="gpt-5">gpt-5</option>
-              <option value="gpt-5-mini">gpt-5-mini</option>
-            </select>
-          </div>
-          <div className="flex flex-1 items-center gap-2 min-w-[240px]">
-            <label htmlFor="spl-key" className="font-medium text-zinc-300 whitespace-nowrap">
-              OpenAI Key
-            </label>
-            <input
-              id="spl-key"
-              type="password"
-              value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
-              placeholder="sk-... (optional if server OPENAI_API_KEY is configured)"
-              className="w-full rounded-md border border-white/15 bg-zinc-950 px-3 py-1 font-mono text-xs text-zinc-100 placeholder-zinc-600 outline-none focus:border-cyan-400"
-            />
-          </div>
-          <span className="text-[11px] text-zinc-400">Sent only to /api/translate; never stored.</span>
-        </div>
-      )}
-
-      {/* Main Split Workspace */}
+      {/* Main Split Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12">
-        {/* Left: Natural-Language Prose Input */}
-        <div className="flex flex-col border-b border-white/[0.08] p-5 lg:col-span-5 lg:border-b-0 lg:border-r">
+        {/* Left Pane: Prose + Inputs */}
+        <div className="flex flex-col border-b border-neutral-950 bg-neutral-50/70 p-5 lg:col-span-5 lg:border-b-0 lg:border-r">
           <div className="mb-2 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <span className="inline-flex h-5 w-5 items-center justify-center rounded bg-cyan-500/15 font-mono text-[10px] font-bold text-cyan-300">
-                1
-              </span>
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
-                Natural-Language Instructions
-              </h3>
-            </div>
-            <span className="rounded-full border border-white/10 bg-white/[0.03] px-2 py-0.5 text-[10px] text-zinc-400">
-              {selectedPreset.badge}
+            <span className="font-mono text-xs font-bold uppercase tracking-wider text-neutral-950">
+              01 / Natural-Language Workflow
             </span>
+            <button
+              type="button"
+              onClick={() => {
+                setProse(BASIC_EXAMPLE.prose);
+                setInputsText(JSON.stringify(BASIC_EXAMPLE.defaultInputs, null, 2));
+                setRunResult(null);
+                void compileSourceText(BASIC_EXAMPLE.starterSpl);
+              }}
+              className="font-mono text-[11px] text-neutral-500 underline decoration-neutral-300 transition hover:text-red-600"
+            >
+              Reset Example
+            </button>
           </div>
 
           <textarea
             value={prose}
             onChange={(e) => setProse(e.target.value)}
-            rows={compact ? 11 : 14}
+            rows={8}
             spellCheck={false}
             placeholder="Describe your workflow in plain English..."
-            className="w-full flex-1 resize-none rounded-xl border border-white/10 bg-zinc-950/90 p-3.5 text-sm leading-relaxed text-zinc-100 placeholder-zinc-600 outline-none transition focus:border-cyan-400/60"
+            className="w-full resize-none border border-neutral-950 bg-white p-3.5 text-sm leading-relaxed text-neutral-950 outline-none focus:border-red-600"
           />
 
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="mt-4">
+            <label className="mb-1.5 block font-mono text-xs font-bold uppercase tracking-wider text-neutral-950">
+              02 / Run Inputs (JSON)
+            </label>
+            <textarea
+              value={inputsText}
+              onChange={(e) => setInputsText(e.target.value)}
+              rows={4}
+              spellCheck={false}
+              className="w-full resize-none border border-neutral-950 bg-white p-3 font-mono text-xs text-neutral-950 outline-none focus:border-red-600"
+            />
+          </div>
+
+          <div className="mt-4 flex flex-col gap-2 sm:flex-row">
             <button
               type="button"
               disabled={translating}
-              onClick={() => void runTranslate()}
-              className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-violet-400 px-4 py-2.5 text-xs font-semibold text-zinc-950 shadow-lg shadow-cyan-500/20 transition hover:brightness-110 disabled:opacity-60"
+              onClick={() => void handleTranslate()}
+              className="inline-flex flex-1 items-center justify-center gap-2 bg-red-600 px-4 py-3 font-mono text-xs font-bold uppercase tracking-wider text-white transition hover:bg-neutral-950 disabled:opacity-60"
             >
               {translating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-              {translating ? "Translating via Lark CFG..." : "Translate Prose → SPL + SPLB 5"}
+              {translating ? "Translating (gpt-6-luna)..." : "Translate Prose → SPL"}
             </button>
 
             <button
               type="button"
-              disabled={running || !translated}
-              onClick={() => void runVmExecution()}
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-400/30 bg-emerald-500/15 px-3.5 py-2.5 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
+              disabled={running || !compiled}
+              onClick={() => void handleRun()}
+              className="inline-flex items-center justify-center gap-2 border border-neutral-950 bg-neutral-950 px-4 py-3 font-mono text-xs font-bold uppercase tracking-wider text-white transition hover:bg-white hover:text-neutral-950 disabled:opacity-50"
             >
-              {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-              Run &amp; Replay
+              {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-3.5 w-3.5 fill-current" />}
+              {running ? "Running VM..." : "Run on VM"}
             </button>
           </div>
 
-          <div className="mt-3 rounded-lg border border-white/[0.06] bg-zinc-950/70 px-3 py-2 font-mono text-[11px] text-zinc-400">
-            <span className="text-zinc-500">$ </span>
-            spl translate workflow.txt -c catalog.json -m {model} -o out.splb
-          </div>
+          <p className="mt-3 font-mono text-[11px] leading-relaxed text-neutral-500">
+            Powered live on the server with <span className="font-semibold text-neutral-900">{DEFAULT_TRANSLATE_MODEL}</span>{" "}
+            Lark CFG + real <span className="font-semibold text-neutral-900">web.search</span> /{" "}
+            <span className="font-semibold text-neutral-900">web.fetch</span>. Try asking for file or shell access to
+            see the compiler reject it statically.
+          </p>
         </div>
 
-        {/* Right: Tabbed Compiled Output, Bytecode, VM Run & Replay, Catalog */}
+        {/* Right Pane: SPL Source / Bytecode / Run Results */}
         <div className="flex flex-col p-5 lg:col-span-7">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-zinc-950/90 p-1">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 pb-3">
+            <div className="flex items-center gap-1">
               {(
                 [
-                  { id: "spl", label: "SPL v5 Source", icon: Code2 },
-                  { id: "bytecode", label: "SPLB 5 Bytecode", icon: Cpu },
-                  { id: "run", label: "VM Run & Replay", icon: Play },
-                  { id: "catalog", label: "Catalog", icon: Layers },
+                  { id: "spl", label: "SPL Source", icon: Code2 },
+                  { id: "bytecode", label: "Bytecode (SPLB 5)", icon: Cpu },
+                  { id: "run", label: "Run Results", icon: Play },
                 ] as const
               ).map(({ id, label, icon: Icon }) => (
                 <button
                   key={id}
                   type="button"
                   onClick={() => setActiveTab(id)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  className={`inline-flex items-center gap-1.5 border px-3 py-1.5 font-mono text-xs font-semibold uppercase tracking-wider transition ${
                     activeTab === id
-                      ? "bg-white/10 text-white shadow-sm"
-                      : "text-zinc-400 hover:text-zinc-200"
+                      ? "border-neutral-950 bg-neutral-950 text-white"
+                      : "border-neutral-300 bg-white text-neutral-600 hover:border-neutral-950 hover:text-neutral-950"
                   }`}
                 >
                   <Icon className="h-3.5 w-3.5" />
@@ -410,64 +351,62 @@ export function InteractiveTranslator({ compact = false }: { compact?: boolean }
               ))}
             </div>
 
-            {translated && (
-              <div className="flex items-center gap-2 text-[11px]">
-                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-emerald-300">
-                  <CheckCircle2 className="h-3 w-3" />
-                  {translated.attempts === 1 ? "Compiled (1st try)" : `Repaired in ${translated.attempts} attempts`}
-                </span>
-              </div>
+            {compiled && (
+              <span className="inline-flex items-center gap-1.5 border border-neutral-950 bg-neutral-50 px-2.5 py-1 font-mono text-[11px] font-semibold text-neutral-950">
+                <CheckCircle2 className="h-3.5 w-3.5 text-red-600" />
+                {compiled.attempts
+                  ? compiled.attempts === 1
+                    ? "Translated (1 attempt)"
+                    : `Repaired in ${compiled.attempts} attempts`
+                  : "Compiled"}
+              </span>
             )}
           </div>
 
           {errorMsg && (
-            <div className="mb-3 flex items-start gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
-              <span>{errorMsg}</span>
+            <div className="mb-4 flex items-start gap-2.5 border border-red-600 bg-red-50 px-4 py-3 text-xs text-red-900">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+              <span className="font-mono">{errorMsg}</span>
             </div>
           )}
 
-          {/* Compile-repair loop trace callout */}
-          {translated && translated.diagnosticsHistory.length > 0 && activeTab === "spl" && (
-            <div className="mb-3 rounded-xl border border-amber-400/25 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
-              <div className="flex items-center gap-1.5 font-semibold text-amber-300">
+          {compiled?.diagnosticsHistory && compiled.diagnosticsHistory.length > 0 && activeTab === "spl" && (
+            <div className="mb-4 border border-neutral-950 bg-red-50 px-4 py-3 text-xs">
+              <div className="flex items-center gap-1.5 font-mono font-bold uppercase text-red-700">
                 <Wrench className="h-3.5 w-3.5" />
-                Bounded Compile-Repair Loop Activated (Attempt 1 → Attempt 2)
+                Compile-Repair Loop Fixed {compiled.diagnosticsHistory.length} Attempt(s)
               </div>
-              <p className="mt-1 text-[11px] text-amber-200/80">
-                Static checker caught{" "}
-                {translated.diagnosticsHistory[0].map((d) => `${d.code}`).join(", ")} on attempt 1 and fed structured
-                diagnostics back to the Lark CFG translator to produce verified bytecode.
+              <p className="mt-1 font-mono text-[11px] text-neutral-700">
+                Caught {compiled.diagnosticsHistory.flat().map((d) => d.code).join(", ")} and repaired automatically via
+                Lark CFG.
               </p>
             </div>
           )}
 
-          {/* Tab 1: Generated SPL Source (View or Edit + Live Recompile) */}
+          {/* TAB 1: SPL Source */}
           {activeTab === "spl" && (
             <div className="flex flex-1 flex-col">
-              <div className="mb-2 flex items-center justify-between text-xs">
-                <span className="text-zinc-400">
-                  Statically typed SPL v5 · edit to test live type/nullability/capability diagnostics
-                </span>
+              <div className="mb-2 flex items-center justify-between font-mono text-[11px] text-neutral-500">
+                <span>Statically typed SPL v5 · edit to test type &amp; restriction checks</span>
                 <div className="flex items-center gap-2">
                   {editingSpl ? (
                     <>
                       <button
                         type="button"
                         onClick={() => {
-                          setSplDraft(translated?.source ?? "");
+                          setSplDraft(compiled?.source ?? "");
                           setEditingSpl(false);
                           setCompileErrors(null);
                         }}
-                        className="rounded-md px-2 py-1 text-zinc-400 hover:text-white"
+                        className="px-2 py-1 text-neutral-600 hover:text-neutral-950"
                       >
                         Cancel
                       </button>
                       <button
                         type="button"
                         disabled={compiling}
-                        onClick={() => void runRecompileSpl()}
-                        className="inline-flex items-center gap-1 rounded-md bg-cyan-400 px-2.5 py-1 font-semibold text-zinc-950 hover:brightness-110"
+                        onClick={() => void compileSourceText(splDraft)}
+                        className="inline-flex items-center gap-1 bg-red-600 px-2.5 py-1 font-bold uppercase text-white hover:bg-neutral-950"
                       >
                         {compiling ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
                         Recompile
@@ -477,7 +416,7 @@ export function InteractiveTranslator({ compact = false }: { compact?: boolean }
                     <button
                       type="button"
                       onClick={() => setEditingSpl(true)}
-                      className="rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-zinc-300 hover:border-white/20 hover:text-white"
+                      className="border border-neutral-300 px-2.5 py-1 font-semibold uppercase text-neutral-800 hover:border-neutral-950"
                     >
                       Edit SPL
                     </button>
@@ -486,11 +425,11 @@ export function InteractiveTranslator({ compact = false }: { compact?: boolean }
               </div>
 
               {compileErrors && (
-                <div className="mb-3 space-y-1 rounded-xl border border-red-500/30 bg-red-950/40 p-3 font-mono text-xs text-red-200">
+                <div className="mb-3 space-y-1 border border-red-600 bg-red-50 p-3 font-mono text-xs text-red-900">
                   {compileErrors.map((d, i) => (
                     <div key={i}>
-                      <span className="font-bold text-red-400">{d.code}</span>
-                      {d.span ? <span className="text-zinc-400"> ({d.span.line}:{d.span.col})</span> : null}:{" "}
+                      <span className="font-bold text-red-700">{d.code}</span>
+                      {d.span ? <span className="text-neutral-500"> ({d.span.line}:{d.span.col})</span> : null}:{" "}
                       {d.message}
                     </div>
                   ))}
@@ -501,173 +440,159 @@ export function InteractiveTranslator({ compact = false }: { compact?: boolean }
                 <textarea
                   value={splDraft}
                   onChange={(e) => setSplDraft(e.target.value)}
-                  rows={15}
+                  rows={16}
                   spellCheck={false}
-                  className="w-full flex-1 rounded-xl border border-cyan-400/40 bg-zinc-950 p-4 font-mono text-xs leading-6 text-zinc-100 outline-none"
+                  className="w-full flex-1 border border-red-600 bg-white p-4 font-mono text-xs leading-6 text-neutral-950 outline-none"
                 />
               ) : (
                 <CodeBlock
-                  code={translated?.source ?? "// Click Translate Prose to generate SPL v5"}
+                  code={compiled?.source ?? "// Compiling..."}
                   language="spl"
-                  title="generated.spl"
-                  maxHeight="380px"
+                  title="workflow.spl"
+                  maxHeight="420px"
                   showLineNumbers
                 />
               )}
             </div>
           )}
 
-          {/* Tab 2: Canonical SPLB 5 Bytecode */}
-          {activeTab === "bytecode" && translated && (
+          {/* TAB 2: Bytecode (SPLB 5) */}
+          {activeTab === "bytecode" && compiled && (
             <div className="flex flex-1 flex-col gap-3">
-              <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                <span className="rounded-md border border-white/10 bg-zinc-950 px-2.5 py-1 font-mono text-zinc-300">
-                  SHA-256: <span className="text-cyan-300">{translated.sha256.slice(0, 16)}…</span>
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                <span className="border border-neutral-950 bg-neutral-50 px-2.5 py-1 text-neutral-900">
+                  SHA-256: <strong className="text-red-600">{compiled.sha256.slice(0, 16)}…</strong>
                 </span>
-                <span className="rounded-md border border-white/10 bg-zinc-950 px-2.5 py-1 font-mono text-zinc-300">
-                  Consts: {translated.consts_count} · Schemas: {translated.schemas_count}
+                <span className="border border-neutral-300 bg-white px-2.5 py-1 text-neutral-700">
+                  Consts: {compiled.consts_count} · Schemas: {compiled.schemas_count}
                 </span>
-                {translated.capabilities.map((cap) => (
+                {compiled.capabilities.map((cap) => (
                   <span
                     key={cap}
-                    className="inline-flex items-center gap-1 rounded-md border border-amber-400/25 bg-amber-500/10 px-2 py-1 font-mono text-amber-200"
+                    className="inline-flex items-center gap-1 border border-neutral-950 bg-neutral-950 px-2 py-1 text-white"
                   >
-                    <ShieldCheck className="h-3 w-3 text-amber-300" />
+                    <ShieldCheck className="h-3 w-3 text-red-500" />
                     {cap}
                   </span>
                 ))}
               </div>
-              <CodeBlock code={translated.bytecode} language="splb" title="program.splb (SPLB 5)" maxHeight="350px" />
+              <CodeBlock code={compiled.bytecode} language="splb" title="workflow.splb — Canonical SPLB 5" maxHeight="390px" />
             </div>
           )}
 
-          {/* Tab 3: VM Execution & Strict Replay */}
+          {/* TAB 3: Run Results */}
           {activeTab === "run" && (
-            <div className="flex flex-1 flex-col gap-3">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block font-mono text-[11px] text-zinc-400">Inputs JSON</label>
-                  <textarea
-                    value={inputsText}
-                    onChange={(e) => setInputsText(e.target.value)}
-                    rows={4}
-                    spellCheck={false}
-                    className="w-full rounded-xl border border-white/10 bg-zinc-950 p-2.5 font-mono text-xs text-zinc-100 outline-none focus:border-cyan-400/60"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block font-mono text-[11px] text-zinc-400">Initial Durable State JSON</label>
-                  <textarea
-                    value={stateText}
-                    onChange={(e) => setStateText(e.target.value)}
-                    rows={4}
-                    spellCheck={false}
-                    className="w-full rounded-xl border border-white/10 bg-zinc-950 p-2.5 font-mono text-xs text-zinc-100 outline-none focus:border-cyan-400/60"
-                  />
-                </div>
-              </div>
-
+            <div className="flex flex-1 flex-col">
               {!runResult ? (
-                <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-white/10 bg-zinc-950/50 p-8 text-center">
-                  <Terminal className="mb-2 h-6 w-6 text-zinc-500" />
-                  <p className="text-sm text-zinc-300">Execute compiled SPLB 5 bytecode on the deterministic stack VM</p>
-                  <p className="mt-1 text-xs text-zinc-500">
-                    Runs live sandboxed effects, commits transactional state, and verifies byte-identical strict offline replay.
+                <div className="flex flex-1 flex-col items-center justify-center border border-dashed border-neutral-400 bg-neutral-50 p-10 text-center">
+                  <Cpu className="mb-3 h-7 w-7 text-neutral-400" />
+                  <div className="text-sm font-bold text-neutral-950">Ready to Execute on Deterministic Stack VM</div>
+                  <p className="mt-1 max-w-md text-xs text-neutral-600">
+                    Runs compiled <code className="font-semibold text-neutral-950">SPLB 5</code> bytecode live with{" "}
+                    <code className="font-semibold text-neutral-950">{DEFAULT_TRANSLATE_MODEL}</code>,{" "}
+                    <code className="font-semibold text-neutral-950">web.search</code>, and{" "}
+                    <code className="font-semibold text-neutral-950">web.fetch</code>, then verifies strict offline
+                    replay automatically.
                   </p>
                   <button
                     type="button"
-                    disabled={running || !translated}
-                    onClick={() => void runVmExecution()}
-                    className="mt-4 inline-flex items-center gap-2 rounded-lg bg-emerald-400 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:brightness-110"
+                    disabled={running || !compiled}
+                    onClick={() => void handleRun()}
+                    className="mt-5 inline-flex items-center gap-2 bg-red-600 px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider text-white transition hover:bg-neutral-950 disabled:opacity-50"
                   >
-                    {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-                    Execute &amp; Verify Strict Replay
+                    {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-3.5 w-3.5 fill-current" />}
+                    {running ? "Executing Live..." : "Run Live & Verify Replay"}
                   </button>
                 </div>
               ) : (
-                <div className="space-y-3 rounded-xl border border-white/10 bg-zinc-950 p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-4 border border-neutral-950 bg-white p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 pb-3">
                     <div className="flex items-center gap-2">
                       {runResult.trace.result.status === "ok" ? (
-                        <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-0.5 font-mono text-xs font-semibold text-emerald-300">
-                          <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span className="inline-flex items-center gap-1 bg-neutral-950 px-2.5 py-1 font-mono text-xs font-bold uppercase text-white">
+                          <CheckCircle2 className="h-3.5 w-3.5 text-red-500" />
                           OK
                         </span>
                       ) : (
-                        <span className="inline-flex items-center gap-1 rounded-full border border-red-400/30 bg-red-500/15 px-2.5 py-0.5 font-mono text-xs font-semibold text-red-300">
+                        <span className="inline-flex items-center gap-1 bg-red-600 px-2.5 py-1 font-mono text-xs font-bold uppercase text-white">
                           <AlertTriangle className="h-3.5 w-3.5" />
                           TRAP [{runResult.trace.result.trap_code}]
                         </span>
                       )}
                       {runResult.replayVerified && (
-                        <span className="inline-flex items-center gap-1 rounded-full border border-cyan-400/30 bg-cyan-500/10 px-2.5 py-0.5 font-mono text-[11px] text-cyan-200">
-                          <ShieldCheck className="h-3 w-3" />
-                          Strict Replay Verified
+                        <span className="inline-flex items-center gap-1 border border-neutral-950 bg-neutral-50 px-2.5 py-1 font-mono text-[11px] font-semibold text-neutral-950">
+                          <ShieldCheck className="h-3.5 w-3.5 text-red-600" />
+                          STRICT REPLAY VERIFIED
                         </span>
                       )}
                     </div>
-                    <span className="font-mono text-[11px] text-zinc-500">
-                      steps={runResult.trace.result.metrics.steps} · mem={runResult.trace.result.metrics.peak_memory_bytes}B ·
-                      effects={runResult.trace.result.metrics.effects_count}
+                    <span className="font-mono text-[11px] text-neutral-500">
+                      steps={runResult.trace.result.metrics.steps} · mem={runResult.trace.result.metrics.peak_memory_bytes}B
+                      · effects={runResult.trace.result.metrics.effects_count}
                     </span>
                   </div>
 
                   <div>
-                    <div className="mb-1 font-mono text-[11px] uppercase tracking-wider text-zinc-500">Return Value</div>
-                    <pre className="overflow-auto rounded-lg bg-zinc-900/90 p-3 font-mono text-xs text-emerald-200">
-                      {JSON.stringify(runResult.trace.result.value ?? runResult.trace.result.trap_message, null, 2)}
-                    </pre>
+                    <div className="mb-1.5 font-mono text-[11px] font-bold uppercase tracking-wider text-neutral-500">
+                      Return Value
+                    </div>
+                    <CodeBlock
+                      code={JSON.stringify(
+                        runResult.trace.result.value ?? runResult.trace.result.trap_message,
+                        null,
+                        2
+                      )}
+                      language="json"
+                      maxHeight="200px"
+                    />
                   </div>
 
                   {runResult.trace.result.final_state &&
                     Object.keys(runResult.trace.result.final_state).length > 0 && (
                       <div>
-                        <div className="mb-1 font-mono text-[11px] uppercase tracking-wider text-zinc-500">
+                        <div className="mb-1.5 font-mono text-[11px] font-bold uppercase tracking-wider text-neutral-500">
                           Atomically Committed State
                         </div>
-                        <pre className="overflow-auto rounded-lg bg-zinc-900/90 p-2.5 font-mono text-xs text-amber-200">
-                          {JSON.stringify(runResult.trace.result.final_state, null, 2)}
-                        </pre>
+                        <CodeBlock
+                          code={JSON.stringify(runResult.trace.result.final_state, null, 2)}
+                          language="json"
+                        />
                       </div>
                     )}
 
                   {runResult.trace.effects.length > 0 && (
                     <div>
-                      <div className="mb-1.5 font-mono text-[11px] uppercase tracking-wider text-zinc-500">
-                        Normalized Effect Log ({runResult.trace.effects.length})
+                      <div className="mb-2 font-mono text-[11px] font-bold uppercase tracking-wider text-neutral-500">
+                        Recorded Effect Trace ({runResult.trace.effects.length})
                       </div>
-                      <div className="space-y-1.5">
+                      <div className="divide-y divide-neutral-200 border border-neutral-950">
                         {runResult.trace.effects.map((eff) => (
-                          <div
-                            key={eff.seq}
-                            className="rounded-lg border border-white/[0.06] bg-zinc-900/70 px-3 py-2 font-mono text-[11px]"
-                          >
+                          <div key={eff.seq} className="bg-neutral-50 px-3 py-2 font-mono text-[11px]">
                             <div className="flex items-center justify-between">
                               <span>
-                                <span className="text-zinc-500">#{eff.seq}</span>{" "}
-                                <span className="font-semibold text-cyan-300">{eff.kind}</span>{" "}
-                                <span className="text-zinc-400">{eff.target}</span>
+                                <span className="text-neutral-400">#{eff.seq}</span>{" "}
+                                <span className="font-bold text-neutral-950">{eff.kind}</span>{" "}
+                                <span className="text-neutral-500">{eff.target}</span>
                               </span>
                               <span
                                 className={
-                                  eff.outcome.status === "ok" ? "text-emerald-300" : "text-red-300"
+                                  eff.outcome.status === "ok"
+                                    ? "font-bold text-neutral-950"
+                                    : "font-bold text-red-600"
                                 }
                               >
-                                {eff.outcome.status === "ok" ? "ok" : `err:${eff.outcome.error?.code}`}
+                                {eff.outcome.status === "ok" ? "OK" : `ERR:${eff.outcome.error?.code}`}
                               </span>
                             </div>
                             {eff.outcome.decision_scores && (
-                              <div className="mt-1.5 space-y-1">
+                              <div className="mt-2 space-y-1">
                                 {Object.entries(eff.outcome.decision_scores).map(([label, prob]) => (
                                   <div key={label} className="flex items-center gap-2">
-                                    <span className="w-24 truncate text-zinc-300">{label}</span>
-                                    <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-zinc-800">
-                                      <div
-                                        className="h-full rounded-full bg-gradient-to-r from-cyan-400 to-violet-400"
-                                        style={{ width: `${Math.round(prob * 100)}%` }}
-                                      />
+                                    <span className="w-28 truncate text-neutral-800">{label}</span>
+                                    <div className="h-1.5 flex-1 bg-neutral-200">
+                                      <div className="h-full bg-red-600" style={{ width: `${Math.round(prob * 100)}%` }} />
                                     </div>
-                                    <span className="w-12 text-right text-zinc-400">
+                                    <span className="w-12 text-right text-neutral-600">
                                       {(prob * 100).toFixed(1)}%
                                     </span>
                                   </div>
@@ -681,23 +606,6 @@ export function InteractiveTranslator({ compact = false }: { compact?: boolean }
                   )}
                 </div>
               )}
-            </div>
-          )}
-
-          {/* Tab 4: Editable Signature Catalog */}
-          {activeTab === "catalog" && (
-            <div className="flex flex-1 flex-col gap-2">
-              <p className="text-xs text-zinc-400">
-                Edit the host Signature Catalog to test static capability enforcement (e.g., remove a model profile or fs
-                permission and recompile).
-              </p>
-              <textarea
-                value={catalogText}
-                onChange={(e) => setCatalogText(e.target.value)}
-                rows={15}
-                spellCheck={false}
-                className="w-full flex-1 rounded-xl border border-white/10 bg-zinc-950 p-3.5 font-mono text-xs leading-5 text-zinc-200 outline-none focus:border-cyan-400/60"
-              />
             </div>
           )}
         </div>

@@ -18,7 +18,7 @@ const jetbrainsMono = JetBrains_Mono({
 export const metadata: Metadata = {
   title: "SPL v5 — Semantic Prompt Language",
   description:
-    "Compile natural-language instructions via OpenAI Lark CFG into statically typed, canonical SPLB 5 bytecode and execute on a deterministic stack VM.",
+    "Deterministic, natural-language, replayable workflows for Node.js. Compile prose via OpenAI Lark CFG into canonical SPLB 5 bytecode and run on a sandboxed stack VM.",
 };
 
 export default function RootLayout({
@@ -27,38 +27,40 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className={`${inter.variable} ${jetbrainsMono.variable} dark`}>
-      <body className="min-h-screen antialiased selection:bg-cyan-500/30 selection:text-cyan-100">
+    <html lang="en" className={`${inter.variable} ${jetbrainsMono.variable}`}>
+      <body className="min-h-screen bg-white text-neutral-950 selection:bg-red-600 selection:text-white">
         <Navbar />
         <main>{children}</main>
-        <footer className="border-t border-white/10 bg-zinc-950/90 py-10 text-sm text-zinc-500">
-          <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-4 px-6 sm:flex-row">
-            <div className="flex items-center gap-2.5">
-              <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-gradient-to-br from-cyan-400 to-violet-500 font-mono text-xs font-bold text-zinc-950">
+        <footer className="border-t border-neutral-950 bg-white py-10 text-xs text-neutral-600">
+          <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-6 sm:flex-row">
+            <div className="flex items-center gap-3">
+              <span className="inline-flex h-6 w-6 items-center justify-center bg-neutral-950 font-mono text-[11px] font-bold text-white">
                 S5
               </span>
-              <span className="font-medium text-zinc-300">Semantic Prompt Language v5</span>
-              <span className="text-zinc-600">·</span>
-              <span>SPLB 5 Deterministic Stack VM</span>
+              <span className="font-semibold text-neutral-950">Semantic Prompt Language v5</span>
+              <span className="text-neutral-300">/</span>
+              <span className="font-mono text-neutral-500">SPLB 5 Stack VM</span>
             </div>
-            <div className="flex items-center gap-5 text-xs text-zinc-400">
-              <a href="/docs" className="transition hover:text-white">
-                Documentation
+            <div className="flex items-center gap-6 font-mono text-neutral-600">
+              <a href="/" className="transition hover:text-red-600">
+                Overview
               </a>
-              <a href="/docs#translator" className="transition hover:text-white">
-                Interactive Translator
+              <a href="/playground" className="transition hover:text-red-600">
+                Playground
               </a>
-              <a href="/docs#bytecode" className="transition hover:text-white">
-                Bytecode Spec
-              </a>
-              <a href="/docs#cli" className="transition hover:text-white">
-                CLI
+              <a
+                href="https://github.com/dgawlik/semantic-prompt-language/blob/main/SPEC.md"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="transition hover:text-red-600"
+              >
+                SPEC.md
               </a>
               <a
                 href="https://github.com/dgawlik/semantic-prompt-language"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="transition hover:text-white"
+                className="transition hover:text-red-600"
               >
                 GitHub
               </a>

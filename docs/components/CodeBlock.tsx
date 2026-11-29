@@ -47,36 +47,36 @@ function tokenizeSplLine(line: string): Token[] {
   let m: RegExpExecArray | null;
   while ((m = regex.exec(line)) !== null) {
     if (m.index > last) {
-      tokens.push({ text: line.slice(last, m.index), className: "text-zinc-300" });
+      tokens.push({ text: line.slice(last, m.index), className: "text-neutral-700" });
     }
     const word = m[0];
     if (word.startsWith("//")) {
-      tokens.push({ text: word, className: "text-zinc-500 italic" });
+      tokens.push({ text: word, className: "text-neutral-400 italic" });
     } else if (word.startsWith('"') || word.startsWith("`")) {
-      tokens.push({ text: word, className: "text-emerald-300" });
+      tokens.push({ text: word, className: "text-neutral-600" });
     } else if (word.includes(".") && SPL_EFFECT_NS.has(word.split(".")[0])) {
-      tokens.push({ text: word, className: "text-cyan-300 font-medium" });
+      tokens.push({ text: word, className: "bg-red-50 px-1 font-semibold text-red-700" });
     } else if (word.includes(".") && SPL_BUILTINS.has(word.split(".")[0])) {
-      tokens.push({ text: word, className: "text-sky-300" });
+      tokens.push({ text: word, className: "font-medium text-neutral-950 underline decoration-neutral-300" });
     } else if (SPL_KEYWORDS.has(word)) {
-      tokens.push({ text: word, className: "text-violet-400 font-medium" });
+      tokens.push({ text: word, className: "font-bold text-red-600" });
     } else if (SPL_TYPES.has(word)) {
-      tokens.push({ text: word, className: "text-amber-300" });
+      tokens.push({ text: word, className: "font-semibold text-neutral-950" });
     } else if (SPL_CONSTANTS.has(word)) {
-      tokens.push({ text: word, className: "text-orange-300" });
+      tokens.push({ text: word, className: "font-semibold text-red-700" });
     } else if (/^[0-9]/.test(word)) {
-      tokens.push({ text: word, className: "text-amber-200" });
+      tokens.push({ text: word, className: "font-medium text-neutral-950" });
     } else if (/^[A-Z][A-Za-z0-9_]*$/.test(word)) {
-      tokens.push({ text: word, className: "text-amber-200" });
+      tokens.push({ text: word, className: "font-semibold text-neutral-900" });
     } else if (word === "??" || word === "?." || word === "?.[" || word === "->") {
-      tokens.push({ text: word, className: "text-fuchsia-300" });
+      tokens.push({ text: word, className: "font-bold text-red-600" });
     } else {
-      tokens.push({ text: word, className: "text-zinc-100" });
+      tokens.push({ text: word, className: "text-neutral-950" });
     }
     last = regex.lastIndex;
   }
   if (last < line.length) {
-    tokens.push({ text: line.slice(last), className: "text-zinc-300" });
+    tokens.push({ text: line.slice(last), className: "text-neutral-700" });
   }
   return tokens;
 }
@@ -85,25 +85,25 @@ function tokenizeSplbLine(line: string): Token[] {
   const tokens: Token[] = [];
   const dirMatch = /^(SPLB|CATALOG|CAPS|INPUTS|STATE|CONSTS|SCHEMAS|FN|END)(\b.*)$/.exec(line);
   if (dirMatch) {
-    tokens.push({ text: dirMatch[1], className: "text-violet-400 font-semibold" });
-    if (dirMatch[2]) tokens.push({ text: dirMatch[2], className: "text-zinc-300" });
+    tokens.push({ text: dirMatch[1], className: "font-bold text-red-600" });
+    if (dirMatch[2]) tokens.push({ text: dirMatch[2], className: "text-neutral-800" });
     return tokens;
   }
 
   const insMatch = /^(\s*)(\d{4,}:)(\s+)([A-Z0-9_]+)(.*)$/.exec(line);
   if (insMatch) {
     tokens.push({ text: insMatch[1] });
-    tokens.push({ text: insMatch[2], className: "text-zinc-500" });
+    tokens.push({ text: insMatch[2], className: "text-neutral-400" });
     tokens.push({ text: insMatch[3] });
     const op = insMatch[4];
     const opClass = op.startsWith("EFF_")
-      ? "text-cyan-300 font-semibold"
+      ? "bg-red-50 px-1 font-bold text-red-700"
       : op.startsWith("JMP") || op.startsWith("CALL") || op === "RET" || op.startsWith("TRY_")
-        ? "text-violet-300 font-medium"
-        : "text-sky-200";
+        ? "font-bold text-neutral-950"
+        : "font-medium text-neutral-800";
     tokens.push({ text: op, className: opClass });
     if (insMatch[5]) {
-      tokens.push({ text: insMatch[5], className: "text-amber-200" });
+      tokens.push({ text: insMatch[5], className: "text-neutral-600" });
     }
     return tokens;
   }
@@ -111,25 +111,22 @@ function tokenizeSplbLine(line: string): Token[] {
   const poolMatch = /^(\s*)(c\d+|s\d+)(\s+)([IFSJ]\s+)?(.*)$/.exec(line);
   if (poolMatch) {
     tokens.push({ text: poolMatch[1] });
-    tokens.push({
-      text: poolMatch[2],
-      className: poolMatch[2].startsWith("c") ? "text-amber-300 font-medium" : "text-fuchsia-300 font-medium",
-    });
+    tokens.push({ text: poolMatch[2], className: "font-bold text-neutral-950" });
     tokens.push({ text: poolMatch[3] });
-    if (poolMatch[4]) tokens.push({ text: poolMatch[4], className: "text-violet-300 font-semibold" });
-    tokens.push({ text: poolMatch[5], className: "text-emerald-300" });
+    if (poolMatch[4]) tokens.push({ text: poolMatch[4], className: "font-bold text-red-600" });
+    tokens.push({ text: poolMatch[5], className: "text-neutral-600" });
     return tokens;
   }
 
-  return [{ text: line, className: "text-zinc-200" }];
+  return [{ text: line, className: "text-neutral-800" }];
 }
 
 function tokenizeLine(line: string, lang: Language): Token[] {
   if (lang === "spl") return tokenizeSplLine(line);
   if (lang === "splb") return tokenizeSplbLine(line);
   if (lang === "bash") {
-    if (line.trimStart().startsWith("#")) return [{ text: line, className: "text-zinc-500 italic" }];
-    return [{ text: line, className: "text-cyan-100" }];
+    if (line.trimStart().startsWith("#")) return [{ text: line, className: "text-neutral-400 italic" }];
+    return [{ text: line, className: "text-neutral-950" }];
   }
   if (lang === "json") {
     const out: Token[] = [];
@@ -137,19 +134,19 @@ function tokenizeLine(line: string, lang: Language): Token[] {
     let last = 0;
     let m: RegExpExecArray | null;
     while ((m = rx.exec(line)) !== null) {
-      if (m.index > last) out.push({ text: line.slice(last, m.index), className: "text-zinc-400" });
+      if (m.index > last) out.push({ text: line.slice(last, m.index), className: "text-neutral-500" });
       const w = m[0];
       const nextChar = line[rx.lastIndex];
-      if (w.startsWith('"') && nextChar === ":") out.push({ text: w, className: "text-sky-300" });
-      else if (w.startsWith('"')) out.push({ text: w, className: "text-emerald-300" });
-      else if (/^[tfn]/.test(w)) out.push({ text: w, className: "text-violet-400" });
-      else out.push({ text: w, className: "text-amber-200" });
+      if (w.startsWith('"') && nextChar === ":") out.push({ text: w, className: "font-semibold text-neutral-950" });
+      else if (w.startsWith('"')) out.push({ text: w, className: "text-neutral-600" });
+      else if (/^[tfn]/.test(w)) out.push({ text: w, className: "font-bold text-red-600" });
+      else out.push({ text: w, className: "font-medium text-neutral-950" });
       last = rx.lastIndex;
     }
-    if (last < line.length) out.push({ text: line.slice(last), className: "text-zinc-400" });
+    if (last < line.length) out.push({ text: line.slice(last), className: "text-neutral-500" });
     return out;
   }
-  return [{ text: line, className: "text-zinc-200" }];
+  return [{ text: line, className: "text-neutral-800" }];
 }
 
 export function CodeBlock({
@@ -171,28 +168,28 @@ export function CodeBlock({
     try {
       await navigator.clipboard.writeText(code);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      setTimeout(() => setCopied(false), 1500);
     } catch {
-      // ignore clipboard denial
+      // ignore
     }
   };
 
   const lines = code.replace(/\r\n/g, "\n").split("\n");
 
   return (
-    <div className="group relative overflow-hidden rounded-xl border border-white/10 bg-zinc-950/95 shadow-xl shadow-black/40">
+    <div className="group relative overflow-hidden border border-neutral-950 bg-neutral-50">
       {title && (
-        <div className="flex items-center justify-between border-b border-white/[0.07] bg-white/[0.02] px-4 py-2">
+        <div className="flex items-center justify-between border-b border-neutral-950 bg-neutral-950 px-4 py-2 text-white">
           <div className="flex items-center gap-2">
-            <span className="h-2 w-2 rounded-full bg-cyan-400/70" />
-            <span className="font-mono text-xs text-zinc-400">{title}</span>
+            <span className="h-2 w-2 bg-red-600" />
+            <span className="font-mono text-[11px] font-medium uppercase tracking-wider">{title}</span>
           </div>
           <button
             type="button"
             onClick={handleCopy}
-            className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.03] px-2 py-1 font-mono text-[11px] text-zinc-400 transition hover:border-white/20 hover:text-white"
+            className="inline-flex items-center gap-1 border border-neutral-700 px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-neutral-300 transition hover:border-white hover:text-white"
           >
-            {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+            {copied ? <Check className="h-3 w-3 text-red-400" /> : <Copy className="h-3 w-3" />}
             {copied ? "Copied" : "Copy"}
           </button>
         </div>
@@ -202,9 +199,9 @@ export function CodeBlock({
           type="button"
           onClick={handleCopy}
           aria-label="Copy code"
-          className="absolute right-3 top-3 z-10 inline-flex items-center gap-1 rounded-md border border-white/10 bg-zinc-900/90 px-2 py-1 font-mono text-[11px] text-zinc-400 opacity-0 transition hover:border-white/20 hover:text-white group-hover:opacity-100"
+          className="absolute right-2.5 top-2.5 z-10 inline-flex items-center gap-1 border border-neutral-300 bg-white px-2 py-1 font-mono text-[10px] uppercase tracking-wider text-neutral-700 opacity-0 transition hover:border-neutral-950 hover:text-neutral-950 group-hover:opacity-100"
         >
-          {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+          {copied ? <Check className="h-3 w-3 text-red-600" /> : <Copy className="h-3 w-3" />}
           {copied ? "Copied" : "Copy"}
         </button>
       )}
@@ -216,7 +213,7 @@ export function CodeBlock({
           {lines.map((line, i) => (
             <div key={i} className="table-row">
               {showLineNumbers && (
-                <span className="table-cell select-none pr-4 text-right text-zinc-600">{i + 1}</span>
+                <span className="table-cell select-none pr-4 text-right text-neutral-400">{i + 1}</span>
               )}
               <span className="table-cell whitespace-pre">
                 {tokenizeLine(line, language).map((tok, j) => (
