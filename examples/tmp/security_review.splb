@@ -24,10 +24,12 @@ CONSTS
   c17 S "input"
   c18 S "path"
   c19 S "source"
-  c20 S "review"
-  c21 S "Write a Markdown security review report. Include a concise methodology and scope, then list the 3 most vulnerable reviewed files in descending risk order, with severity, concrete findings, evidence, impact, and remediation. If fewer than 3 files were reviewable, list only those. Do not invent findings; explicitly state when no vulnerabilities were identified. Include a short note that files which could not be read were skipped."
-  c22 S "output"
-  c23 S "report.md"
+  c20 S "Reviewed: "
+  c21 S " successfully"
+  c22 S "review"
+  c23 S "Write a Markdown security review report. Include a concise methodology and scope, then list the 3 most vulnerable reviewed files in descending risk order, with severity, concrete findings, evidence, impact, and remediation. If fewer than 3 files were reviewable, list only those. Do not invent findings; explicitly state when no vulnerabilities were identified. Include a short note that files which could not be read were skipped."
+  c24 S "output"
+  c25 S "report.md"
 TYPES
   t0 string
   t1 list<string>
@@ -130,7 +132,7 @@ FN main () -> t6 locals=[t1,t7,t1,t3,t0,t0,t4,t2,t8,t4,t2,t0]
   0010: LOAD_LOCAL 2
   0011: LIST_LEN
   0012: ILT
-  0013: JMP_IF_FALSE 0078
+  0013: JMP_IF_FALSE 0085
   0014: LOAD_LOCAL 2
   0015: LOAD_LOCAL 3
   0016: GET_INDEX
@@ -149,7 +151,7 @@ FN main () -> t6 locals=[t1,t7,t1,t3,t0,t0,t4,t2,t8,t4,t2,t0]
   0029: PUSH_FALSE
   0030: STORE_LOCAL 6
   0031: LOAD_LOCAL 6
-  0032: JMP_IF_FALSE 0073
+  0032: JMP_IF_FALSE 0080
   0033: PUSH_CONST c7
   0034: PUSH_CONST c8
   0035: PUSH_CONST c9
@@ -164,7 +166,7 @@ FN main () -> t6 locals=[t1,t7,t1,t3,t0,t0,t4,t2,t8,t4,t2,t0]
   0044: STORE_LOCAL 8
   0045: PUSH_TRUE
   0046: STORE_LOCAL 9
-  0047: TRY_PUSH 0060
+  0047: TRY_PUSH 0067
   0048: PUSH_CONST c16
   0049: PUSH_CONST c17
   0050: PUSH_CONST c18
@@ -175,38 +177,45 @@ FN main () -> t6 locals=[t1,t7,t1,t3,t0,t0,t4,t2,t8,t4,t2,t0]
   0055: MAKE_REC 1 t10
   0056: EFF_ASK c15 s0 t8 1
   0057: STORE_LOCAL 8
-  0058: TRY_POP
-  0059: JMP 0063
-  0060: STORE_LOCAL 10
-  0061: PUSH_FALSE
-  0062: STORE_LOCAL 9
-  0063: LOAD_LOCAL 9
-  0064: JMP_IF_FALSE 0073
-  0065: LOAD_LOCAL 1
-  0066: PUSH_CONST c18
-  0067: LOAD_LOCAL 4
-  0068: PUSH_CONST c20
-  0069: LOAD_LOCAL 8
-  0070: MAKE_REC 2 t11
-  0071: CALL_BUILTIN list.push 2
-  0072: STORE_LOCAL 1
-  0073: LOAD_LOCAL 3
-  0074: PUSH_CONST c2
-  0075: IADD
-  0076: STORE_LOCAL 3
-  0077: JMP 0009
-  0078: PUSH_CONST c21
-  0079: PUSH_CONST c17
-  0080: LOAD_LOCAL 1
-  0081: CALL_BUILTIN json.stringify 1
-  0082: CALL_BUILTIN json.parse 1
-  0083: MAKE_REC 1 t10
-  0084: EFF_ASK c15 s1 t0 1
-  0085: STORE_LOCAL 11
-  0086: PUSH_CONST c23
-  0087: LOAD_LOCAL 11
-  0088: EFF_FS write c22
-  0089: POP
-  0090: PUSH_NULL
-  0091: RET
+  0058: PUSH_CONST c20
+  0059: LOAD_LOCAL 4
+  0060: FMT_VAL
+  0061: PUSH_CONST c21
+  0062: STR_CONCAT 3
+  0063: CALL_BUILTIN log 1
+  0064: POP
+  0065: TRY_POP
+  0066: JMP 0070
+  0067: STORE_LOCAL 10
+  0068: PUSH_FALSE
+  0069: STORE_LOCAL 9
+  0070: LOAD_LOCAL 9
+  0071: JMP_IF_FALSE 0080
+  0072: LOAD_LOCAL 1
+  0073: PUSH_CONST c18
+  0074: LOAD_LOCAL 4
+  0075: PUSH_CONST c22
+  0076: LOAD_LOCAL 8
+  0077: MAKE_REC 2 t11
+  0078: CALL_BUILTIN list.push 2
+  0079: STORE_LOCAL 1
+  0080: LOAD_LOCAL 3
+  0081: PUSH_CONST c2
+  0082: IADD
+  0083: STORE_LOCAL 3
+  0084: JMP 0009
+  0085: PUSH_CONST c23
+  0086: PUSH_CONST c17
+  0087: LOAD_LOCAL 1
+  0088: CALL_BUILTIN json.stringify 1
+  0089: CALL_BUILTIN json.parse 1
+  0090: MAKE_REC 1 t10
+  0091: EFF_ASK c15 s1 t0 1
+  0092: STORE_LOCAL 11
+  0093: PUSH_CONST c25
+  0094: LOAD_LOCAL 11
+  0095: EFF_FS write c24
+  0096: POP
+  0097: PUSH_NULL
+  0098: RET
 END

@@ -67,6 +67,7 @@ fn main() -> void {
           "Perform a security review of this source file. Identify concrete vulnerabilities only, cite concise code evidence, explain impact and remediation, and assign severity and an integer risk score from 0 (no identified issue) to 100 (most severe). Do not claim issues without evidence.",
           { input: { path: path, source: content } }
         );
+        log(`Reviewed: ${path} successfully`);
       }
       catch (err) {
         review_ok = false;
