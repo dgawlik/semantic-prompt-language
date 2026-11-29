@@ -124,7 +124,7 @@ export type VmResult =
     };
 
 export interface NormativeTrace {
-  spec_version: "5";
+  spec_version: "6";
   bytecode_sha256: string;
   catalog_sha256: string;
   inputs: SplObject;
@@ -439,7 +439,7 @@ class StackVm {
       }
 
       return {
-        spec_version: "5",
+        spec_version: "6",
         bytecode_sha256: this.bytecodeSha,
         catalog_sha256: this.prog.catalogSha256,
         inputs: inputsSnapshot,
@@ -470,7 +470,7 @@ class StackVm {
       }
 
       return {
-        spec_version: "5",
+        spec_version: "6",
         bytecode_sha256: this.bytecodeSha,
         catalog_sha256: this.prog.catalogSha256,
         inputs: inputsSnapshot,
@@ -1245,7 +1245,7 @@ class StackVm {
       case "EFF_ASK": {
         const profile = this.resolveConst(args[0]) as string;
         const schema = this.resolveSchema(args[1]);
-        const hasOpts = args[2] === "1";
+        const hasOpts = args[3] === "1";
         const opts = hasOpts ? (this.pop() as SplObject) : {};
         const prompt = this.pop() as string;
         const effArgs = makeSplObject([
@@ -1268,7 +1268,7 @@ class StackVm {
       case "EFF_DECIDE": {
         const profile = this.resolveConst(args[0]) as string;
         const optionsList = this.resolveConst(args[1]) as string[];
-        const hasCfg = args[2] === "1";
+        const hasCfg = args[3] === "1";
         const cfg = hasCfg ? (this.pop() as SplObject) : {};
         const prompt = this.pop() as string;
 

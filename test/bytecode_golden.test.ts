@@ -5,6 +5,7 @@ import {
   compileSource,
   createEmptyCatalog,
   parseBytecode,
+  runRustVm,
   runVm,
   serializeBytecode,
 } from "../src/index.js";
@@ -73,7 +74,7 @@ fn main() -> string {
 `;
 
 describe("§11.5.3 Canonical Bytecode Golden & Round-Trip Tests", () => {
-  it("produces byte-identical SPLB 5 across repeated compilations and catalog key permutations", () => {
+  it("produces byte-identical SPLB 6 across repeated compilations and catalog key permutations", () => {
     const c1 = compileSource(SPEC_SECTION_10_SOURCE, makeTicketCatalog(false));
     const c2 = compileSource(SPEC_SECTION_10_SOURCE, makeTicketCatalog(false));
     const c3 = compileSource(SPEC_SECTION_10_SOURCE, makeTicketCatalog(true));
@@ -82,13 +83,15 @@ describe("§11.5.3 Canonical Bytecode Golden & Round-Trip Tests", () => {
     assert.equal(c1.sha256, c2.sha256);
     assert.equal(c1.text, c3.text);
     assert.equal(c1.sha256, c3.sha256);
-    assert.ok(c1.text.startsWith("SPLB 5\n"));
+    assert.ok(c1.text.startsWith("SPLB 6\n"));
     assert.ok(!c1.text.includes("\r"));
     assert.ok(c1.text.endsWith("\n"));
     assert.ok(c1.text.includes('CAPS ["decision:classifier_default","model:default"]\n'));
+    assert.ok(c1.text.includes("TYPES\n"));
+    assert.ok(c1.text.includes("locals=["));
   });
 
-  it("round-trips SPLB 5 text losslessly through parseBytecode and serializeBytecode", () => {
+  it("round-trips SPLB 6 text losslessly through parseBytecode and serializeBytecode", () => {
     const compiled = compileSource(SPEC_SECTION_10_SOURCE, makeTicketCatalog(false));
     const reparsed = parseBytecode(compiled.text);
     const reserialized = serializeBytecode(reparsed);
@@ -144,5 +147,19 @@ describe("§11.5.3 Canonical Bytecode Golden & Round-Trip Tests", () => {
       decision_scores: { approve: 0.95, reject: 0.05 },
       confidence: 0.95,
     });
+
+    // Cross-verify exact strict replay parity on the standalone Rust spl-vm binary
+    const rustTrace = await runRustVm({
+      bytecode: compiled.text,
+      catalog,
+      inputs: { ticket: { id: 42, text: "Charged twice" } },
+      initialState: { approved_count: 3 },
+      replayEffects: trace.effects,
+      strictReplay: true,
+    });
+    assert.equal(rustTrace.result.status, "ok");
+    assert.equal(rustTrace.result.value, "Refund #42 approved.");
+    assert.deepStrictEqual(rustTrace.result.final_state, { approved_count: 4n });
+    assert.equal(rustTrace.effects.length, 2);
   });
 });

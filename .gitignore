@@ -6,3 +6,4 @@
 **/.github
 **/.env.local
 **/.env.*.local
+vm/target

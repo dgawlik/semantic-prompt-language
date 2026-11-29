@@ -17,6 +17,7 @@ import {
   createEmptyCatalog,
   createOfficialOpenAiClient,
   parseBytecode,
+  runRustVm,
   runVm,
   sha256Hex,
   translateProseToSpl,
@@ -159,13 +160,13 @@ function parseFlags(argv: string[], specs: FlagSpec[]): ParsedArgs {
 function printMainHelp(): void {
   console.log(
     [
-      `${c.bold("SPL v5")} ${c.dim(`(v${CLI_VERSION})`)} — Compile natural language into deterministic SPLB 5 bytecode`,
+      `${c.bold("SPL v5")} ${c.dim(`(v${CLI_VERSION})`)} — Compile natural language into deterministic SPLB 6 bytecode`,
       "",
       c.bold("USAGE"),
       "  spl <command> [options]",
       "",
       c.bold("COMMANDS"),
-      `  ${c.cyan("translate")}  Compile natural-language prose (.txt or -) into SPLB 5 bytecode`,
+      `  ${c.cyan("translate")}  Compile natural-language prose (.txt or -) into SPLB 6 bytecode`,
       `  ${c.cyan("run")}        Execute .splb bytecode (or auto-compile .spl / .txt prose)`,
       `  ${c.cyan("replay")}     Strictly verify a trace offline (--strict) or recover from a WAL`,
       `  ${c.cyan("inspect")}    Audit bytecode hash, capabilities, inputs, state, and disassembly`,
@@ -196,7 +197,7 @@ function printCommandHelp(cmd: string): void {
     translate: [
       `${c.bold("spl translate")} <prose.txt|-> [options]`,
       "",
-      "Compile natural-language instructions into canonical SPLB 5 bytecode via OpenAI Lark CFG.",
+      "Compile natural-language instructions into canonical SPLB 6 bytecode via OpenAI Lark CFG.",
       "",
       c.bold("OPTIONS"),
       "  -c, --catalog <file>       Signature Catalog JSON (auto-uses ./catalog.json if present)",
@@ -215,7 +216,7 @@ function printCommandHelp(cmd: string): void {
     run: [
       `${c.bold("spl run")} <file.splb|file.spl|prose.txt|-> [options]`,
       "",
-      "Execute compiled SPLB 5 bytecode (or auto-compile .spl / .txt prose) on the deterministic VM.",
+      "Execute compiled SPLB 6 bytecode (or auto-compile .spl / .txt prose) on the deterministic VM.",
       "",
       c.bold("OPTIONS"),
       "  -c, --catalog <file>       Signature Catalog JSON (auto-uses ./catalog.json if present)",
@@ -231,6 +232,7 @@ function printCommandHelp(cmd: string): void {
       "      --mcp-module <mod.mjs> Custom ESM module exporting default MCP handler(server, tool, args)",
       "      --limits <file.json>   Override VM logical limits JSON",
       "      --wal <wal.jsonl>      Append-only effect write-ahead log (also resumes if non-empty)",
+      "      --vm <rust|js>         Select VM runtime (default: js; 'rust' invokes ./vm spl-vm binary)",
       "      --trace-out <file>     Save full canonical trace JSON to file",
       "  -m, --model <id>           Translator model if running a .txt prose file directly",
       "      --max-attempts <n>     Max compile-repair attempts for .txt files (default: 3)",
@@ -270,13 +272,13 @@ function printCommandHelp(cmd: string): void {
       "Audit bytecode SHA-256, catalog digest, capabilities, inputs, durable state, and functions.",
       "",
       c.bold("OPTIONS"),
-      "      --disasm               Also print the full SPLB 5 bytecode disassembly",
+      "      --disasm               Also print the full SPLB 6 bytecode disassembly",
       "      --json                 Output inspection report as JSON",
     ],
     compile: [
       `${c.bold("spl compile")} <source.spl|-> [options]`,
       "",
-      "Compile an SPL v5 source file into canonical UTF-8 SPLB 5 bytecode.",
+      "Compile an SPL v5 source file into canonical UTF-8 SPLB 6 bytecode.",
       "",
       c.bold("OPTIONS"),
       "  -c, --catalog <file>       Signature Catalog JSON (auto-uses ./catalog.json if present)",
@@ -562,7 +564,7 @@ async function cmdInspect(rawArgs: string[]): Promise<void> {
     return;
   }
 
-  console.log(`${c.bold("SPLB 5 Bytecode")} ${c.dim(`(${bcPath})`)}`);
+  console.log(`${c.bold("SPLB 6 Bytecode")} ${c.dim(`(${bcPath})`)}`);
   console.log(`  Bytecode SHA-256 : ${c.cyan(bcSha)}`);
   console.log(`  Catalog SHA-256  : ${c.dim(prog.catalogSha256)}`);
   console.log(
@@ -767,6 +769,7 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
     { name: "mcp-module", takesValue: true },
     { name: "limits", takesValue: true },
     { name: "wal", takesValue: true },
+    { name: "vm", takesValue: true },
     { name: "trace-out", aliases: ["save-trace"], takesValue: true },
     { name: "model", short: "m", takesValue: true },
     { name: "max-attempts", takesValue: true },
@@ -894,41 +897,64 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
   }
 
   const fsRootMounts = parseMounts(parsed.multi.mount ?? []);
-  const jsTools = await loadJsTools(parsed.values["js-tools"]);
-  let mcpManager: McpClientManager | undefined;
-  let mcpHandler = await loadMcpHandler(parsed.values["mcp-module"]);
-  if (parsed.values["mcp-config"]) {
-    const rawMcp = JSON.parse(fs.readFileSync(parsed.values["mcp-config"], "utf8"));
-    mcpManager = McpClientManager.fromConfigFileObject(rawMcp);
-    mcpHandler = mcpManager.asHandler();
-  }
-  const openaiClient = process.env.OPENAI_API_KEY ? createOfficialOpenAiClient() : undefined;
-  const dispatcher = new HostRuntime({ catalog, openaiClient, fsRootMounts, jsTools, mcpHandler });
+  const vmEngine = (parsed.values.vm ?? "js").toLowerCase();
 
   let trace: NormativeTrace;
-  try {
-    trace = await runVm({
-      bytecode: prog,
+  if (vmEngine === "rust") {
+    const rawMcp = parsed.values["mcp-config"]
+      ? (JSON.parse(fs.readFileSync(parsed.values["mcp-config"], "utf8")) as Record<string, unknown>)
+      : undefined;
+    trace = await runRustVm({
+      bytecode,
       catalog: catPath ? catalog : undefined,
       inputs,
       initialState,
       limits,
-      dispatcher,
-      replayLog: existingWal && existingWal.length > 0 ? existingWal : undefined,
-      replayMode: existingWal && existingWal.length > 0 ? "recovery" : "live",
-      onEffectRecorded: walPath
-        ? (rec) => {
-            appendFileEnsuringDir(walPath, canonicalJsonStringify(rec) + "\n");
-          }
-        : undefined,
-      onCommitState: saveStatePath
-        ? (finalState) => {
-            writeFileEnsuringDir(saveStatePath, canonicalJsonStringify(finalState) + "\n");
-          }
-        : undefined,
+      mounts: fsRootMounts,
+      mcpServers: rawMcp,
+      jsToolsPath: parsed.values["js-tools"],
+      replayEffects: existingWal && existingWal.length > 0 ? existingWal : undefined,
+      walPath,
     });
-  } finally {
-    await mcpManager?.close();
+    if (trace.result.status === "ok" && saveStatePath) {
+      writeFileEnsuringDir(saveStatePath, canonicalJsonStringify(trace.result.final_state) + "\n");
+    }
+  } else {
+    const jsTools = await loadJsTools(parsed.values["js-tools"]);
+    let mcpManager: McpClientManager | undefined;
+    let mcpHandler = await loadMcpHandler(parsed.values["mcp-module"]);
+    if (parsed.values["mcp-config"]) {
+      const rawMcp = JSON.parse(fs.readFileSync(parsed.values["mcp-config"], "utf8"));
+      mcpManager = McpClientManager.fromConfigFileObject(rawMcp);
+      mcpHandler = mcpManager.asHandler();
+    }
+    const openaiClient = process.env.OPENAI_API_KEY ? createOfficialOpenAiClient() : undefined;
+    const dispatcher = new HostRuntime({ catalog, openaiClient, fsRootMounts, jsTools, mcpHandler });
+
+    try {
+      trace = await runVm({
+        bytecode: prog,
+        catalog: catPath ? catalog : undefined,
+        inputs,
+        initialState,
+        limits,
+        dispatcher,
+        replayLog: existingWal && existingWal.length > 0 ? existingWal : undefined,
+        replayMode: existingWal && existingWal.length > 0 ? "recovery" : "live",
+        onEffectRecorded: walPath
+          ? (rec) => {
+              appendFileEnsuringDir(walPath, canonicalJsonStringify(rec) + "\n");
+            }
+          : undefined,
+        onCommitState: saveStatePath
+          ? (finalState) => {
+              writeFileEnsuringDir(saveStatePath, canonicalJsonStringify(finalState) + "\n");
+            }
+          : undefined,
+      });
+    } finally {
+      await mcpManager?.close();
+    }
   }
 
   const traceOutPath = parsed.values["trace-out"];
@@ -1082,7 +1108,7 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd === "-v" || cmd === "--version") {
-    console.log(`spl v${CLI_VERSION} (SPLB 5)`);
+    console.log(`spl v${CLI_VERSION} (SPLB 6)`);
     return;
   }
 

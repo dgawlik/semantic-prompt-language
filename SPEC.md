@@ -1,19 +1,20 @@
 # Semantic Prompt Language (SPL) v5 Specification
 
-> **Status:** Normative Engineering Specification (v5.0)
+> **Status:** Normative Engineering Specification (Language v5.0 / Bytecode `SPLB 6`)
+> **Related:** [SPL Virtual Machine (`spl-vm`) Specification](VM-SPEC.md)
 > **Keywords:** The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `MAY`, and `OPTIONAL` in this document are to be interpreted as described in RFC 2119.
 
 ---
 
 ## 1. Scope, Architecture, and Reproducibility
 
-SPL v5 turns natural-language instructions into a minimal, statically typed Context-Free Language (CFL) via OpenAI Lark CFG constrained decoding, compiles the resulting AST against a host-supplied Signature Catalog into compact, human-readable canonical UTF-8 textual stack bytecode (`SPLB 5`), and executes that bytecode on a deterministic stack VM.
+SPL v5 turns natural-language instructions into a minimal, statically typed Context-Free Language (CFL) via OpenAI Lark CFG constrained decoding, compiles the resulting AST against a host-supplied Signature Catalog into compact, human-readable canonical UTF-8 textual stack bytecode (`SPLB 6`), and executes that bytecode on a deterministic, statically verified stack VM (`spl-vm`, see [VM-SPEC.md](VM-SPEC.md)).
 
 **Core invariants:**
 1. **The VM owns control flow.** Branching, looping, function calls, state updates, and error handling are executed exclusively by the VM.
 2. **Models are stateless leaf effects.** A model call (`model.ask` or `model.decide`) is an explicit effect for generation or judgment. Its output is untrusted data validated at the effect boundary—never executable code, dynamic control flow, or ambient authority.
-3. **Clean break (v5).** SPL v5 is a clean break from earlier SPL versions. It provides checked 64-bit integer arithmetic and bitwise operations, finite 64-bit floating-point arithmetic, boolean logic, UTF-8 strings and template strings, typed bindings, nullability checks, structural records, lists, maps, literal string unions, durable transactional state, `if`/`else`, `switch`, `while`, array `for`, top-level named functions, `try`/`catch`, leaf model generation and logprob/classifier-backed decisions, web search/fetch, shell profiles, virtual-root file I/O, and host-registered JS and MCP tools.
-4. **Reference runtime independence.** The Node.js reference implementation uses the official OpenAI SDK (`openai`). SDK defaults (retries, timeouts, temperature, schema flags, response storage, etc.) MUST NOT define language behavior; every parameter affecting semantics MUST be specified explicitly by this spec or the host catalog/profile.
+3. **Clean break (v5 / `SPLB 6`).** SPL v5 is a clean break from earlier SPL versions. It provides checked 64-bit integer arithmetic and bitwise operations, finite 64-bit floating-point arithmetic, boolean logic, UTF-8 strings and template strings, typed bindings, nullability checks, structural records, lists, maps, literal string unions, durable transactional state, `if`/`else`, `switch`, `while`, array `for`, top-level named functions, `try`/`catch`, leaf model generation and logprob/classifier-backed decisions, web search/fetch, shell profiles, virtual-root file I/O, and external/MCP tools. Bytecode `SPLB 6` adds a `TYPES` pool and typed function headers so the native Rust VM (`spl-vm`) statically verifies bytecode at load time.
+4. **Runtime & SDK independence.** The TypeScript frontend uses the official OpenAI SDK (`openai`) for prose-to-SPL translation, while the normative VM runtime (`spl-vm` in `./vm`) is a standalone Rust executable implementing all effects natively. SDK or HTTP client defaults (retries, timeouts, temperature, schema flags, response storage, etc.) MUST NOT define language behavior; every parameter affecting semantics MUST be specified explicitly by this spec, [VM-SPEC.md](VM-SPEC.md), or the host catalog/profile.
 
 ### 1.1 Pipeline and Reproducibility Contract
 
@@ -23,10 +24,10 @@ Natural-language prose
    ▼
 SPL v5 Source ──► Deterministic Parser ──► Typed AST (+ Signature Catalog)
    │  ═══════════════════════ DETERMINISM BOUNDARY ═══════════════════════
-   │  [Deterministic compiler]
+   │  [Deterministic compiler (TypeScript frontend)]
    ▼
-Canonical UTF-8 Textual Stack Bytecode (SPLB 5)
-   │  [Deterministic VM]
+Canonical UTF-8 Textual Stack Bytecode (SPLB 6)
+   │  [Load-time Static Bytecode Verifier + Deterministic Rust VM (spl-vm)]
    ▼
 Result + Atomic Durable State Commit + Logical Execution Trace
 ```
@@ -548,6 +549,7 @@ type WebSearchResult = {
 };
 ```
 - Enforces `catalog.web.search.enabled` and caps `max_results` at `max_results_cap`.
+- In the normative Rust VM (`spl-vm`, see [VM-SPEC.md](VM-SPEC.md) §6.2), `web.search` is backed natively by the OpenAI Responses API `web_search` tool and normalized into `list<WebSearchResult>`.
 
 #### `web.fetch`
 ```spl
@@ -568,7 +570,7 @@ type WebFetchResponse = {
   truncated: bool
 };
 ```
-- Enforces `allowed_methods`, `allowed_domains`/`denied_domains`, `block_private_ips` (SSRF protection including DNS resolution and redirect targets), `max_redirects`, and `max_response_bytes`.
+- Enforces `allowed_methods`, `allowed_domains`/`denied_domains`, `block_private_ips` (SSRF protection including DNS resolution, DNS-pinning against rebinding, and redirect target re-validation), `max_redirects`, and `max_response_bytes`.
 - Response header keys are normalized to lowercase and sorted canonically.
 - Policy violation raises catchable `Error { code: "POLICY_DENIED", retryable: false, ... }`.
 
@@ -582,8 +584,8 @@ All `fs.*` operations take a string-literal `root` referencing `catalog.fs_roots
 - `fs.stat(root, path) -> { exists: bool, is_file: bool, is_dir: bool, size_bytes: int }`
 
 **Path safety rules (normative):**
-- `path` MUST use `/` separators, MUST NOT start with `/`, MUST NOT contain `..` segments, null bytes (`\0`), backslashes (`\`), or drive prefixes (`C:`).
-- Host MUST resolve symlinks and verify the canonical target remains strictly inside the mounted root directory. Violations raise `Error { code: "POLICY_DENIED", retryable: false, ... }`.
+- `path` MUST use `/` separators, MUST NOT start with `/`, MUST NOT contain `..` segments, empty segments (`a//b`), null bytes (`\0`), backslashes (`\`), colons (`:`, blocking drive prefixes and NTFS Alternate Data Streams), or Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, case-insensitive).
+- The VM MUST use capability-based handle-relative I/O (or equivalent TOCTOU-safe symlink/junction resolution, see [VM-SPEC.md](VM-SPEC.md) §6.3) verifying the target remains strictly inside the mounted root directory. Violations raise `Error { code: "POLICY_DENIED", retryable: false, ... }`.
 - Reads/writes exceeding `max_file_bytes` raise `Error { code: "FS_LIMIT_EXCEEDED", retryable: false, ... }`.
 
 ### 6.4 Shell Profiles (`shell.run`)
@@ -601,16 +603,16 @@ type ShellResult = {
 ```
 - `profile` MUST be a string literal referencing `catalog.shell_profiles`.
 - `args_record` MUST match the profile's `params_schema`.
-- **No shell interpolation:** The host MUST spawn `executable` directly via `execFile`/`posix_spawn` with an explicit `argv` array constructed from `base_argv` + substituted `argv_template` slots. Invoking `/bin/sh -c`, `cmd.exe /c`, or PowerShell string evaluation is FORBIDDEN.
-- Non-zero `exit_code` is returned as normal data in `ShellResult` (NOT an exception), allowing SPL control flow to inspect it. Timeout, spawn failure, or missing executable raises catchable `Error { code: "SHELL_ERROR", ... }`.
+- **No shell interpolation:** The VM MUST spawn `executable` directly via `execFile`/`posix_spawn`/direct OS exec with an explicit `argv` array constructed from `base_argv` + substituted `argv_template` slots, clearing the environment to `env_allowlist` only. Invoking `/bin/sh -c`, `cmd.exe /c`, or PowerShell string evaluation is FORBIDDEN.
+- Non-zero `exit_code` is returned as normal data in `ShellResult` (NOT an exception), allowing SPL control flow to inspect it. Timeout (terminating the child process tree via Unix process group or Windows Job Object), spawn failure, or missing executable raises catchable `Error { code: "SHELL_ERROR", ... }`.
 
-### 6.5 Host-Registered JS Tools and MCP Tools
-- **JS Tools:** `tool.<name>(args_record) -> ResultType`
+### 6.5 External Tools (`tool.*`) and Standard MCP Tools (`mcp.*`)
+- **External / JS Tools:** `tool.<name>(args_record) -> ResultType`
   - Statically typed via `catalog.js_tools[name]`.
-  - Host invokes registered JS handler with deep-cloned canonical JSON `args`, enforces timeout, validates return value against `result_schema`.
+  - In `spl-vm` ([VM-SPEC.md](VM-SPEC.md) §6.6), invoked via a lazy-spawned external worker process speaking newline-delimited JSON-RPC 2.0 over stdio (e.g., a Node.js worker shim for `js_tools.mjs` or a custom executable), enforcing `timeout_ms` and validating the returned value against `result_schema`.
 - **MCP Tools:** `mcp.<server>.<tool>(args_record) -> ResultType`
   - Statically typed via `catalog.mcp_tools[server][tool]`.
-  - Host invokes MCP `tools/call`, extracts structured/JSON payload, validates against `result_schema`.
+  - In `spl-vm` ([VM-SPEC.md](VM-SPEC.md) §6.5), invoked via a standards-compliant MCP 2025 client supporting **stdio** and **Streamable HTTP** transports (lazy connect, static `${ENV_VAR}` header auth, `MCP-Protocol-Version`, `Mcp-Session-Id`, SSE/JSON response handling, `tools/call`), validating the extracted payload against `result_schema`.
 - Tool failures or schema mismatches raise catchable `Error { code: "TOOL_ERROR" | "TOOL_SCHEMA_ERROR", ... }`.
 
 ---
@@ -640,41 +642,46 @@ type ShellResult = {
 
 ---
 
-## 8. Canonical Textual Stack Bytecode (`SPLB 5`)
+## 8. Canonical Textual Stack Bytecode (`SPLB 6`)
 
-The compiled artifact is a **canonical UTF-8 text file** (`.splb`) with `\n` (LF) line endings, no trailing whitespace on any line, and a single trailing `\n`.
+> See [VM-SPEC.md](VM-SPEC.md) §§2–3 for the full load-time static bytecode verifier specification and error codes.
+
+The compiled artifact is a **canonical UTF-8 text file** (`.splb`, no BOM) with `\n` (LF) line endings, no trailing whitespace on any line, and a single trailing `\n`.
 
 ### 8.1 File Layout
 
 Sections MUST appear in this exact order:
 
 ```text
-SPLB 5
+SPLB 6
 CATALOG <64-char lowercase hex sha256>
 CAPS <canonical JSON array of sorted capability strings>
 INPUTS
-  <name> <canonical_type> <const_idx_or_NONE>
+  <name> <t_idx> <const_idx_or_NONE>
 STATE
-  <name> <canonical_type> <init_fn_or_const>
+  <name> <t_idx> <const_idx_or_fn_ref>
 CONSTS
   c0 <kind> <canonical_literal>
   c1 <kind> <canonical_literal>
+TYPES
+  t0 <canonical_type_expr>
 SCHEMAS
   s0 <canonical JSON schema>
-FN <name> (<param_types>) -> <ret_type> locals=<N>
+FN <name> (<param_t_idxs>) -> <ret_t_idx> locals=[<local_t_idxs>]
   0000: <OPCODE> [operands...]
   0001: <OPCODE> [operands...]
 END
 ```
 
 **Canonicalization Rules:**
-- `INPUTS` and `STATE` are listed in declaration order from the AST.
+- `INPUTS` and `STATE` are listed in declaration order from the AST. `STATE` entries reference either a constant `c<idx>` or a pure zero-argument initializer function `fn:<init_name>`.
 - `CONSTS` are deduplicated and assigned sequential IDs `c0, c1, ...` strictly in order of first encounter during a deterministic left-to-right pre-order AST compilation pass.
   - Kinds: `I` (base-10 `i64`), `F` (canonical finite `f64`), `S` (canonical JSON string literal), `J` (canonical JSON value).
+- `TYPES` are deduplicated canonical SPL type strings assigned `t0, t1, ...` in order of first encounter, enabling source-free static load-time verification in `spl-vm`.
 - `SCHEMAS` are deduplicated canonical JSON schemas assigned `s0, s1, ...` in order of first encounter.
-- `FN` blocks are emitted in AST declaration order, with `main` emitted last (or in its declared position; **normative:** `FN` blocks are emitted sorted lexicographically by function name, with `main` always emitted last).
+- `FN` blocks are emitted sorted lexicographically by function name, with `main` always emitted last.
 - Instruction addresses are 4-digit zero-padded decimal indices (`0000:`, `0001:`, ..., expanding to 5+ digits if `>= 10000`).
-- Local slots `0..arity-1` are function parameters in declaration order; remaining local slots are assigned sequentially in deterministic pre-order AST declaration order.
+- Local slots `0..arity-1` are function parameters in declaration order (matching `<param_t_idxs>`); remaining local slots are assigned sequentially in deterministic pre-order AST declaration order, with every slot's canonical type listed in `locals=[<local_t_idxs>]`.
 - Canonical type strings use zero extra spaces: `int`, `float`, `bool`, `string`, `null`, `json`, `void`, `Error`, `T?`, `list<T>`, `map<string,T>`, `{a:int,b:string}` (sorted keys), `("a"|"b")` (sorted literals).
 
 ### 8.2 Complete Opcode Table
@@ -709,12 +716,12 @@ Every instruction operates on the VM operand stack (top of stack = right-hand op
 | | `IS_NULL` | — | `a -> bool` | Push `a == null` |
 | **Casts & Strings** | `CAST_I2F` | — | `int -> float` | Explicit `int as float` |
 | | `CAST_F2I` | — | `float -> int` | Explicit `float as int` (checked) |
-| | `CAST_JSON` | `s<idx>` | `json -> T` | Runtime-validate `json` against schema `s<idx>` (raises catchable `CAST_ERROR`) |
+| | `CAST_JSON` | `s<idx> t<type>` | `json -> T` | Runtime-validate `json` against schema `s<idx>` & type `t<type>` (raises catchable `CAST_ERROR`) |
 | | `STR_CONCAT` | `<n>` | `s1..sn -> s` | Concatenate `n` strings |
 | | `FMT_VAL` | — | `v -> string` | Canonical string formatting for template interpolation |
-| **Containers** | `MAKE_LIST` | `<n>` | `v1..vn -> list` | Construct list of `n` items |
-| | `MAKE_REC` | `<n>` | `k1,v1..kn,vn -> rec` | Construct record (compiler emits keys in sorted order) |
-| | `MAKE_MAP` | `<n>` | `k1,v1..kn,vn -> map` | Construct map (VM inserts in canonical sorted key order) |
+| **Containers** | `MAKE_LIST` | `<n> t<list>` | `v1..vn -> list` | Construct typed list of `n` items |
+| | `MAKE_REC` | `<n> t<rec>` | `k1,v1..kn,vn -> rec` | Construct typed record (compiler emits keys in sorted order) |
+| | `MAKE_MAP` | `<n> t<map>` | `k1,v1..kn,vn -> map` | Construct typed map (VM inserts in canonical sorted key order) |
 | | `GET_FIELD` | `c<key>` | `rec -> v` | Read record field |
 | | `GET_FIELD_OPT` | `c<key>` | `rec? -> v?` | If `null`, push `null`; else read field |
 | | `SET_FIELD` | `c<key>` | `rec, v -> rec'` | Value-semantic record field update |
@@ -732,14 +739,14 @@ Every instruction operates on the VM operand stack (top of stack = right-hand op
 | | `RET` | — | `v ->` | Return top value to caller frame |
 | **Exceptions** | `TRY_PUSH` | `<catch_pc>` | — | Push exception handler frame `(catch_pc, stack_depth)` |
 | | `TRY_POP` | — | — | Pop innermost exception handler frame |
-| **Effects** | `EFF_ASK` | `c<prof> s<idx> <has_opts>` | `prompt, [opts] -> T` | Invoke `model.ask<T>` |
-| | `EFF_DECIDE` | `c<prof> c<opts_list> <has_cfg>` | `prompt, [cfg] -> U \| U?` | Invoke `model.decide` |
+| **Effects** | `EFF_ASK` | `c<prof> s<idx> t<ret> <has_opts>` | `prompt, [opts] -> T` | Invoke `model.ask<T>` |
+| | `EFF_DECIDE` | `c<prof> c<opts_list> t<ret> <has_cfg>` | `prompt, [cfg] -> U \| U?` | Invoke `model.decide` |
 | | `EFF_WEB_SEARCH` | `<has_opts>` | `query, [opts] -> list` | Invoke `web.search` |
 | | `EFF_WEB_FETCH` | `<has_opts>` | `url, [opts] -> rec` | Invoke `web.fetch` |
 | | `EFF_FS` | `<op> c<root>` | `path, [content] -> r` | Invoke `fs.<op>` |
 | | `EFF_SHELL` | `c<prof> s<res_idx>` | `args -> ShellResult` | Invoke `shell.run` |
-| | `EFF_JS_TOOL` | `c<name> s<res_idx>` | `args -> T` | Invoke `tool.<name>` |
-| | `EFF_MCP_TOOL` | `c<srv> c<tool> s<res_idx>` | `args -> T` | Invoke `mcp.<srv>.<tool>` |
+| | `EFF_JS_TOOL` | `c<name> s<res_idx> t<ret>` | `args -> T` | Invoke `tool.<name>` |
+| | `EFF_MCP_TOOL` | `c<srv> c<tool> s<res_idx> t<ret>` | `args -> T` | Invoke `mcp.<srv>.<tool>` |
 
 When a recoverable `Error` is raised:
 - If an active `TRY` handler exists in the current or any enclosing call frame, the VM unwinds call frames and operand stack to the handler's saved depth, pushes the `Error` record onto the operand stack, and jumps to `catch_pc` (where `STORE_LOCAL` binds `err`).
@@ -780,7 +787,7 @@ The host supplies a `Limits` object (all non-negative integers). All accounting 
 }
 ```
 
-- **Step accounting:** Every executed opcode increments `steps` by `1`. Variable-length operations (`STR_CONCAT`, `MAKE_LIST`, `MAKE_MAP`, `CALL_BUILTIN`, `EQ`/`NEQ` deep comparisons) additionally charge `1` step per 64 elements/code-points processed.
+- **Step accounting:** Every executed opcode increments `steps` by `1`. Variable-length operations (`STR_CONCAT`, `MAKE_LIST`, `MAKE_MAP`, `MAKE_REC`, `CALL_BUILTIN`, `EQ`/`NEQ` deep comparisons) additionally charge `1` step per 64 elements/code-points processed.
 - **Logical memory accounting:** Deterministic size formula:
   - `null`, `bool`, `int`, `float`: `8` bytes
   - `string`: `16 + utf8_byte_length` bytes
@@ -793,7 +800,7 @@ Every VM run produces a canonical trace document:
 
 ```json
 {
-  "spec_version": "5",
+  "spec_version": "6",
   "bytecode_sha256": "<hex>",
   "catalog_sha256": "<hex>",
   "inputs": { "...": "..." },
@@ -877,15 +884,15 @@ fn main() -> string {
 }
 ```
 
-### 10.2 Corresponding Canonical Bytecode (`SPLB 5`)
+### 10.2 Corresponding Canonical Bytecode (`SPLB 6`)
 ```text
-SPLB 5
+SPLB 6
 CATALOG e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 CAPS ["decision:classifier_default","model:default"]
 INPUTS
-  ticket {id:int,text:string} NONE
+  ticket t0 NONE
 STATE
-  approved_count int c0
+  approved_count t1 c0
 CONSTS
   c0 I 0
   c1 S "classifier_default"
@@ -901,11 +908,16 @@ CONSTS
   c11 I 1
   c12 S "default"
   c13 S "Write brief approval reply for #"
-  c14 S "reject"
-  c15 S "rejected"
+  c14 S "rejected"
+TYPES
+  t0 {id:int,text:string}
+  t1 int
+  t2 string
+  t3 ("approve"|"reject")?
+  t4 {min_confidence:float}
 SCHEMAS
   s0 {"type":"string"}
-FN main () -> string locals=1
+FN main () -> t2 locals=[t3]
   0000: PUSH_CONST c2
   0001: LOAD_INPUT 0
   0002: GET_FIELD c3
@@ -917,8 +929,8 @@ FN main () -> string locals=1
   0008: STR_CONCAT 4
   0009: PUSH_CONST c7
   0010: PUSH_CONST c8
-  0011: MAKE_REC 1
-  0012: EFF_DECIDE c1 c6 1
+  0011: MAKE_REC 1 t4
+  0012: EFF_DECIDE c1 c6 t3 1
   0013: STORE_LOCAL 0
   0014: LOAD_LOCAL 0
   0015: IS_NULL
@@ -938,33 +950,28 @@ FN main () -> string locals=1
   0029: GET_FIELD c3
   0030: FMT_VAL
   0031: STR_CONCAT 2
-  0032: EFF_ASK c12 s0 0
+  0032: EFF_ASK c12 s0 t2 0
   0033: RET
-  0034: LOAD_LOCAL 0
-  0035: PUSH_CONST c14
-  0036: EQ
-  0037: JMP_IF_FALSE 0040
-  0038: PUSH_CONST c15
-  0039: RET
-  0040: PUSH_NULL
-  0041: RET
+  0034: PUSH_CONST c14
+  0035: RET
 END
 ```
 
 ---
 
-## 11. Node.js + OpenAI SDK Reference Implementation Conformance
+## 11. Frontend and Runtime Conformance
 
-Any conforming Node.js reference implementation MUST satisfy:
+Conforming SPL v5 frontend (`src/`, TypeScript) and normative VM runtime (`./vm`, Rust `spl-vm` per [VM-SPEC.md](VM-SPEC.md)) implementations MUST satisfy:
 
-1. **Explicit SDK configuration:** Every call via `openai` (`responses.create` or the Decision API adapter) MUST explicitly pass `model`, `temperature`, `max_output_tokens`, `store: false` (unless overridden by host profile), and explicit timeout/retry policy from the catalog profile. Relying on implicit SDK defaults is non-conforming.
-2. **Exact integer arithmetic:** All `int` values MUST use JavaScript `BigInt` clamped and range-checked to signed 64-bit (`[-2n**63n, 2n**63n - 1n]`) rather than IEEE-754 `number`.
-3. **Code-point strings:** `len(s)` and `s[i]` / `str.slice` MUST operate on Unicode scalar values (e.g., `[...s]` / code-point iteration), NOT UTF-16 `String.prototype.length`.
-4. **Canonical JSON:** Implementation MUST provide a dedicated canonical JSON serializer/parser rather than raw `JSON.stringify` (which preserves insertion order and cannot serialize `BigInt`).
-5. **Required Conformance Test Suites:**
+1. **Explicit model & HTTP configuration:** Every OpenAI call (Lark CFG translation via `openai` SDK in the frontend; `model.ask`, `model.decide`, and `web.search` via the Rust HTTP client in `spl-vm`) MUST explicitly pass `model`, `temperature` (when configured), `max_output_tokens`, `store: false` (unless overridden by host profile), and explicit timeout/retry policy from the catalog profile. Relying on implicit SDK/client defaults is non-conforming.
+2. **Exact integer arithmetic:** All `int` values MUST use signed 64-bit checked arithmetic (`i64` in Rust; `BigInt` clamped to `[-2n**63n, 2n**63n - 1n]` in TypeScript) rather than IEEE-754 `number`.
+3. **Code-point strings:** `len(s)` and `s[i]` / `str.slice` MUST operate on Unicode scalar values (`str::chars()` in Rust; `[...s]` in TypeScript), NOT UTF-8 byte offsets or UTF-16 code units.
+4. **Canonical JSON:** Implementations MUST provide a dedicated canonical JSON serializer/parser with sorted Unicode code-point keys and ECMAScript shortest round-trip float formatting (`ryu-js` or equivalent in Rust).
+5. **Mandatory Static Bytecode Verification (`SPLB 6`):** Before executing instruction `0000`, `spl-vm` MUST verify `SPLB 6` structure, `CATALOG` SHA-256, bijective `CAPS` authorization, and CFG/stack/type soundness per [VM-SPEC.md](VM-SPEC.md) §3 (rejecting `SPLB 5` with `VERIFY_UNSUPPORTED_VERSION`).
+6. **Required Conformance Test Suites:**
    - **Grammar & Parser:** Positive/negative Lark CFG conformance and precedence tests.
    - **Type & Catalog Checker:** Exhaustive checks for strict `int`/`float`, nullability narrowing, recursive type rejection, schema strictness, and unknown/unauthorized capabilities.
-   - **Canonical Bytecode Golden Tests:** Byte-for-byte identity across repeated compilations and across different catalog key orderings (after canonicalization).
+   - **Canonical Bytecode (`SPLB 6`) Golden & Verifier Tests:** Byte-for-byte identity across repeated compilations and catalog key orderings, plus adversarial bytecode verification failure tests in `spl-vm`.
    - **VM Determinism & Traps:** Checked overflow, finite floats, shift bounds, value semantics isolation, logical limit traps, and `try`/`catch` unwinding.
-   - **Durable State & Replay:** Atomic rollback on trap, crash recovery mid-run, and mandatory `REPLAY_DIVERGENCE` trap on mutated effect args or order.
-   - **Effect Boundary Security:** Path traversal / symlink escape rejection on `fs.*`, SSRF / domain denial on `web.fetch`, no-shell-interpolation verification on `shell.run`, and invalid-JSON/schema rejection on `model.ask`, `tool.*`, and `mcp.*`.
+   - **Durable State & Replay:** Atomic commit/rollback on trap, crash recovery mid-run via WAL, and mandatory `REPLAY_DIVERGENCE` trap on mutated effect args or order.
+   - **Effect Boundary Security:** Capability-based FS traversal / symlink / junction / Windows ADS / reserved-name rejection on `fs.*`, SSRF / DNS-pinning / domain denial on `web.fetch`, no-shell-interpolation and timeout process-tree kill on `shell.run`, standard MCP 2025 stdio & Streamable HTTP conformance, external JSON-RPC `tool.*` worker isolation, and invalid-JSON/schema rejection on `model.ask`, `tool.*`, and `mcp.*`.

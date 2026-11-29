@@ -17,6 +17,7 @@ import {
   ProgramAst,
   SplType,
   Stmt,
+  T_JSON,
   canonicalTypeString,
   parseCanonicalTypeString,
 } from "./types.js";
@@ -49,16 +50,18 @@ export interface BytecodeFunction {
   paramTypes: SplType[];
   retType: SplType;
   locals: number;
+  localTypes: SplType[];
   code: Instruction[];
 }
 
 export interface BytecodeProgram {
-  specVersion: "5";
+  specVersion: "6";
   catalogSha256: string;
   capabilities: string[];
   inputs: BytecodeInputDecl[];
   states: BytecodeStateDecl[];
   consts: ConstEntry[];
+  types: SplType[];
   schemas: JsonSchema[];
   functions: BytecodeFunction[];
 }
@@ -94,6 +97,9 @@ class BytecodeCompiler {
   private consts: ConstEntry[] = [];
   private constIndex = new Map<string, number>();
 
+  private types: SplType[] = [];
+  private typeIndex = new Map<string, number>();
+
   private schemas: JsonSchema[] = [];
   private schemaIndex = new Map<string, number>();
 
@@ -128,6 +134,16 @@ class BytecodeCompiler {
     return `c${idx}`;
   }
 
+  private addType(type: SplType): string {
+    const key = canonicalTypeString(type);
+    const existing = this.typeIndex.get(key);
+    if (existing !== undefined) return `t${existing}`;
+    const idx = this.types.length;
+    this.types.push(type);
+    this.typeIndex.set(key, idx);
+    return `t${idx}`;
+  }
+
   private addSchema(schema: JsonSchema): string {
     const key = canonicalJsonStringify(schema);
     const existing = this.schemaIndex.get(key);
@@ -158,6 +174,7 @@ class BytecodeCompiler {
   compile(): BytecodeProgram {
     const inputs: BytecodeInputDecl[] = [];
     for (const inp of this.checked.inputs) {
+      this.addType(inp.type);
       let defaultRef = "NONE";
       if (inp.defaultExpr) {
         const ce = this.tryConstExpr(inp.defaultExpr);
@@ -174,6 +191,7 @@ class BytecodeCompiler {
 
     const states: BytecodeStateDecl[] = [];
     for (const st of this.checked.states) {
+      this.addType(st.type);
       let initRef: string;
       const ce = this.tryConstExpr(st.initExpr);
       if (ce) {
@@ -201,55 +219,67 @@ class BytecodeCompiler {
     }
 
     return {
-      specVersion: "5",
+      specVersion: "6",
       catalogSha256: computeCatalogSha256(this.catalog),
       capabilities: [...this.checked.capabilities],
       inputs,
       states,
       consts: this.consts,
+      types: this.types,
       schemas: this.schemas,
       functions: compiledFns,
     };
   }
 
   private compileExprInitFn(name: string, retType: SplType, expr: Expr): BytecodeFunction {
+    this.addType(retType);
     const fc = new FnCompiler(
       this.checked.exprMeta,
       this.checked.stmtMeta,
       (e) => this.addConst(e),
+      (t) => this.addType(t),
       (s) => this.addSchema(s),
-      0
+      []
     );
     fc.emitExpr(expr);
     fc.emit("RET");
+    for (const lt of fc.localTypes) this.addType(lt);
     return {
       name,
       paramTypes: [],
       retType,
-      locals: fc.totalLocals,
+      locals: fc.localTypes.length,
+      localTypes: fc.localTypes,
       code: fc.code,
     };
   }
 
   private compileFunction(fn: CheckedFunction): BytecodeFunction {
+    for (const p of fn.params) this.addType(p.type);
+    this.addType(fn.retType);
+    for (const lt of fn.localTypes) this.addType(lt);
+
     const fc = new FnCompiler(
       this.checked.exprMeta,
       this.checked.stmtMeta,
       (e) => this.addConst(e),
+      (t) => this.addType(t),
       (s) => this.addSchema(s),
-      fn.localsCount
+      [...fn.localTypes]
     );
-    fc.emitBlock(fn.body);
-    // Ensure trailing return for void functions or fallthrough safety
-    if (fc.code.length === 0 || fc.code[fc.code.length - 1].op !== "RET") {
+    const alwaysTerminates = fc.emitBlock(fn.body);
+    // Ensure trailing return for void functions or fallthrough paths
+    if (!alwaysTerminates) {
       fc.emit("PUSH_NULL");
       fc.emit("RET");
     }
+    for (const lt of fc.localTypes) this.addType(lt);
     return {
       name: fn.name,
       paramTypes: fn.params.map((p) => p.type),
       retType: fn.retType,
-      locals: fc.totalLocals,
+      locals: fc.localTypes.length,
+      localTypes: fc.localTypes,
       code: fc.code,
     };
   }
@@ -257,7 +287,7 @@ class BytecodeCompiler {
 
 class FnCompiler {
   readonly code: Instruction[] = [];
-  totalLocals: number;
+  readonly localTypes: SplType[];
   private loopStack: LoopContext[] = [];
   private activeTryDepth = 0;
 
@@ -265,14 +295,18 @@ class FnCompiler {
     private readonly exprMeta: Map<Expr, ExprMeta>,
     private readonly stmtMeta: Map<Stmt, StmtMeta>,
     private readonly addConst: (e: ConstEntry) => string,
+    private readonly addType: (t: SplType) => string,
     private readonly addSchema: (s: JsonSchema) => string,
-    initialLocals: number
+    initialLocalTypes: SplType[]
   ) {
-    this.totalLocals = initialLocals;
+    this.localTypes = initialLocalTypes;
   }
 
-  private allocTempSlot(): number {
-    return this.totalLocals++;
+  private allocTempSlot(type: SplType): number {
+    this.addType(type);
+    const slot = this.localTypes.length;
+    this.localTypes.push(type);
+    return slot;
   }
 
   emit(op: string, ...args: string[]): number {
@@ -285,29 +319,33 @@ class FnCompiler {
     this.code[instrIdx].args[0] = formatPc(targetPc);
   }
 
-  emitBlock(block: BlockStmt): void {
+  emitBlock(block: BlockStmt): boolean {
     for (const stmt of block.stmts) {
-      this.emitStmt(stmt);
+      if (this.emitStmt(stmt)) {
+        return true;
+      }
     }
+    return false;
   }
 
-  private emitStmt(stmt: Stmt): void {
+  private emitStmt(stmt: Stmt): boolean {
     const sm = this.stmtMeta.get(stmt);
     switch (stmt.kind) {
       case "let": {
         this.emitExpr(stmt.init);
         this.emit("STORE_LOCAL", String(sm!.localSlot!));
-        return;
+        return false;
       }
 
       case "assign": {
         const root = sm!.assignRoot!;
+        const stepTypes = sm!.assignStepTypes ?? [];
         const segs = stmt.target.segments;
         if (segs.length === 0) {
           this.emitExpr(stmt.value);
           if (root.kind === "local") this.emit("STORE_LOCAL", String(root.slot));
           else if (root.kind === "state") this.emit("STORE_STATE", String(root.index));
-          return;
+          return false;
         }
 
         // Load root container
@@ -323,7 +361,8 @@ class FnCompiler {
             this.emit("GET_FIELD", keyConst);
             indexTemps.push(null);
           } else {
-            const tIdx = this.allocTempSlot();
+            const idxType = this.exprMeta.get(seg.index)!.type;
+            const tIdx = this.allocTempSlot(idxType);
             this.emitExpr(seg.index);
             this.emit("STORE_LOCAL", String(tIdx));
             this.emit("DUP");
@@ -351,7 +390,8 @@ class FnCompiler {
             const keyConst = this.addConst({ kind: "S", value: seg.name });
             this.emit("SET_FIELD", keyConst);
           } else {
-            const tVal = this.allocTempSlot();
+            const valType = stepTypes[i] ?? T_JSON;
+            const tVal = this.allocTempSlot(valType);
             this.emit("STORE_LOCAL", String(tVal));
             this.emit("LOAD_LOCAL", String(indexTemps[i]!));
             this.emit("LOAD_LOCAL", String(tVal));
@@ -361,42 +401,56 @@ class FnCompiler {
 
         if (root.kind === "local") this.emit("STORE_LOCAL", String(root.slot));
         else if (root.kind === "state") this.emit("STORE_STATE", String(root.index));
-        return;
+        return false;
       }
 
       case "if": {
         this.emitExpr(stmt.cond);
         const jmpFalse = this.emit("JMP_IF_FALSE", "0000");
-        this.emitBlock(stmt.thenBlock);
+        const thenTerm = this.emitBlock(stmt.thenBlock);
         if (stmt.elseBranch) {
-          const jmpEnd = this.emit("JMP", "0000");
+          const jmpEnd = thenTerm ? -1 : this.emit("JMP", "0000");
           this.patchJump(jmpFalse, this.code.length);
-          if (stmt.elseBranch.kind === "if") {
-            this.emitStmt(stmt.elseBranch);
-          } else {
-            this.emitBlock(stmt.elseBranch);
-          }
-          this.patchJump(jmpEnd, this.code.length);
+          const elseTerm =
+            stmt.elseBranch.kind === "if"
+              ? this.emitStmt(stmt.elseBranch)
+              : this.emitBlock(stmt.elseBranch);
+          if (jmpEnd !== -1) this.patchJump(jmpEnd, this.code.length);
+          return thenTerm && elseTerm;
         } else {
           this.patchJump(jmpFalse, this.code.length);
+          return false;
         }
-        return;
       }
 
       case "switch": {
-        const discSlot = this.allocTempSlot();
+        const discType = this.exprMeta.get(stmt.discriminant)!.type;
+        const discSlot = this.allocTempSlot(discType);
         this.emitExpr(stmt.discriminant);
         this.emit("STORE_LOCAL", String(discSlot));
 
+        const exhaustiveNoDefault = Boolean(sm?.switchExhaustiveNoDefault);
         const endJumps: number[] = [];
-        for (const c of stmt.cases) {
+        let allCasesTerm = true;
+
+        for (let ci = 0; ci < stmt.cases.length; ci++) {
+          const c = stmt.cases[ci];
+          const isUnconditionalLast = exhaustiveNoDefault && ci === stmt.cases.length - 1;
+
+          if (isUnconditionalLast) {
+            const bodyTerm = this.emitBlock(c.body);
+            if (!bodyTerm) allCasesTerm = false;
+            continue;
+          }
+
           if (c.literals.length === 1) {
             this.emit("LOAD_LOCAL", String(discSlot));
             this.emitCaseLiteral(c.literals[0]);
             this.emit("EQ");
             const skipCase = this.emit("JMP_IF_FALSE", "0000");
-            this.emitBlock(c.body);
-            if (this.code.length === 0 || this.code[this.code.length - 1].op !== "RET") {
+            const bodyTerm = this.emitBlock(c.body);
+            if (!bodyTerm) {
+              allCasesTerm = false;
               endJumps.push(this.emit("JMP", "0000"));
             }
             this.patchJump(skipCase, this.code.length);
@@ -411,19 +465,26 @@ class FnCompiler {
             const skipCase = this.emit("JMP", "0000");
             const bodyPc = this.code.length;
             for (const mj of matchJumps) this.patchJump(mj, bodyPc);
-            this.emitBlock(c.body);
-            if (this.code.length === 0 || this.code[this.code.length - 1].op !== "RET") {
+            const bodyTerm = this.emitBlock(c.body);
+            if (!bodyTerm) {
+              allCasesTerm = false;
               endJumps.push(this.emit("JMP", "0000"));
             }
             this.patchJump(skipCase, this.code.length);
           }
         }
+
+        let defaultTerm = false;
         if (stmt.defaultBlock) {
-          this.emitBlock(stmt.defaultBlock);
+          defaultTerm = this.emitBlock(stmt.defaultBlock);
         }
+
         const endPc = this.code.length;
         for (const ej of endJumps) this.patchJump(ej, endPc);
-        return;
+
+        if (stmt.defaultBlock) return allCasesTerm && defaultTerm;
+        if (exhaustiveNoDefault) return allCasesTerm;
+        return false;
       }
 
       case "while": {
@@ -432,14 +493,16 @@ class FnCompiler {
         const jmpEnd = this.emit("JMP_IF_FALSE", "0000");
         const ctx: LoopContext = { breakPatches: [], continuePatches: [], tryDepth: this.activeTryDepth };
         this.loopStack.push(ctx);
-        this.emitBlock(stmt.body);
+        const bodyTerm = this.emitBlock(stmt.body);
         this.loopStack.pop();
         for (const cp of ctx.continuePatches) this.patchJump(cp, loopStart);
-        this.emit("JMP", formatPc(loopStart));
+        if (!bodyTerm) {
+          this.emit("JMP", formatPc(loopStart));
+        }
         const endPc = this.code.length;
         this.patchJump(jmpEnd, endPc);
         for (const bp of ctx.breakPatches) this.patchJump(bp, endPc);
-        return;
+        return false;
       }
 
       case "for": {
@@ -468,38 +531,45 @@ class FnCompiler {
 
         const ctx: LoopContext = { breakPatches: [], continuePatches: [], tryDepth: this.activeTryDepth };
         this.loopStack.push(ctx);
-        this.emitBlock(stmt.body);
+        const bodyTerm = this.emitBlock(stmt.body);
         this.loopStack.pop();
 
-        const stepPc = this.code.length;
-        for (const cp of ctx.continuePatches) this.patchJump(cp, stepPc);
-        this.emit("LOAD_LOCAL", String(idxSlot));
-        this.emit("PUSH_CONST", cOne);
-        this.emit("IADD");
-        this.emit("STORE_LOCAL", String(idxSlot));
-        this.emit("JMP", formatPc(loopStart));
+        if (!bodyTerm || ctx.continuePatches.length > 0) {
+          const stepPc = this.code.length;
+          for (const cp of ctx.continuePatches) this.patchJump(cp, stepPc);
+          this.emit("LOAD_LOCAL", String(idxSlot));
+          this.emit("PUSH_CONST", cOne);
+          this.emit("IADD");
+          this.emit("STORE_LOCAL", String(idxSlot));
+          this.emit("JMP", formatPc(loopStart));
+        }
 
         const endPc = this.code.length;
         this.patchJump(jmpEnd, endPc);
         for (const bp of ctx.breakPatches) this.patchJump(bp, endPc);
-        return;
+        return false;
       }
 
       case "try": {
         const pushIdx = this.emit("TRY_PUSH", "0000");
         this.activeTryDepth++;
-        this.emitBlock(stmt.tryBlock);
+        const tryTerm = this.emitBlock(stmt.tryBlock);
         this.activeTryDepth--;
-        this.emit("TRY_POP");
-        const jmpAfterCatch = this.emit("JMP", "0000");
+        let jmpAfterCatch = -1;
+        if (!tryTerm) {
+          this.emit("TRY_POP");
+          jmpAfterCatch = this.emit("JMP", "0000");
+        }
 
         const catchPc = this.code.length;
         this.patchJump(pushIdx, catchPc);
         this.emit("STORE_LOCAL", String(sm!.catchSlot!));
-        this.emitBlock(stmt.catchBlock);
+        const catchTerm = this.emitBlock(stmt.catchBlock);
 
-        this.patchJump(jmpAfterCatch, this.code.length);
-        return;
+        if (jmpAfterCatch !== -1) {
+          this.patchJump(jmpAfterCatch, this.code.length);
+        }
+        return tryTerm && catchTerm;
       }
 
       case "return": {
@@ -508,8 +578,11 @@ class FnCompiler {
         } else {
           this.emit("PUSH_NULL");
         }
+        for (let i = 0; i < this.activeTryDepth; i++) {
+          this.emit("TRY_POP");
+        }
         this.emit("RET");
-        return;
+        return true;
       }
 
       case "break": {
@@ -518,7 +591,7 @@ class FnCompiler {
           this.emit("TRY_POP");
         }
         ctx.breakPatches.push(this.emit("JMP", "0000"));
-        return;
+        return true;
       }
 
       case "continue": {
@@ -527,13 +600,13 @@ class FnCompiler {
           this.emit("TRY_POP");
         }
         ctx.continuePatches.push(this.emit("JMP", "0000"));
-        return;
+        return true;
       }
 
       case "expr_stmt": {
         this.emitExpr(stmt.expr);
         this.emit("POP");
-        return;
+        return false;
       }
     }
   }
@@ -590,7 +663,8 @@ class FnCompiler {
         for (const item of expr.items) {
           this.emitExpr(item);
         }
-        this.emit("MAKE_LIST", String(expr.items.length));
+        const tRef = this.addType(meta.type);
+        this.emit("MAKE_LIST", String(expr.items.length), tRef);
         return;
       }
 
@@ -600,7 +674,8 @@ class FnCompiler {
           this.emit("PUSH_CONST", this.addConst({ kind: "S", value: entry.key }));
           this.emitExpr(entry.value);
         }
-        this.emit(meta.isMapLiteral ? "MAKE_MAP" : "MAKE_REC", String(expr.entries.length));
+        const tRef = this.addType(meta.type);
+        this.emit(meta.isMapLiteral ? "MAKE_MAP" : "MAKE_REC", String(expr.entries.length), tRef);
         return;
       }
 
@@ -717,7 +792,8 @@ class FnCompiler {
         else if (meta.castKind === "f2i") this.emit("CAST_F2I");
         else if (meta.castKind === "json") {
           const sRef = this.addSchema(meta.schema!);
-          this.emit("CAST_JSON", sRef);
+          const tRef = this.addType(meta.type);
+          this.emit("CAST_JSON", sRef, tRef);
         }
         return;
       }
@@ -760,10 +836,11 @@ class FnCompiler {
         const prof = (expr.args[0] as Extract<Expr, { kind: "lit_string" }>).value;
         const cProf = this.addConst({ kind: "S", value: prof });
         const sRef = this.addSchema(meta.schema!);
+        const tRef = this.addType(meta.type);
         this.emitExpr(expr.args[1]);
         const hasOpts = expr.args.length === 3 ? "1" : "0";
         if (expr.args[2]) this.emitExpr(expr.args[2]);
-        this.emit("EFF_ASK", cProf, sRef, hasOpts);
+        this.emit("EFF_ASK", cProf, sRef, tRef, hasOpts);
         return;
       }
 
@@ -772,9 +849,10 @@ class FnCompiler {
         const cProf = this.addConst({ kind: "S", value: prof });
         this.emitExpr(expr.args[1]);
         const cOpts = this.addConst({ kind: "J", value: meta.decideOptions! });
+        const tRef = this.addType(meta.type);
         const hasCfg = expr.args.length === 4 ? "1" : "0";
         if (expr.args[3]) this.emitExpr(expr.args[3]);
-        this.emit("EFF_DECIDE", cProf, cOpts, hasCfg);
+        this.emit("EFF_DECIDE", cProf, cOpts, tRef, hasCfg);
         return;
       }
 
@@ -815,8 +893,9 @@ class FnCompiler {
       case "eff_js_tool": {
         const cName = this.addConst({ kind: "S", value: expr.name });
         const sRef = this.addSchema(meta.schema!);
+        const tRef = this.addType(meta.type);
         this.emitExpr(expr.arg);
-        this.emit("EFF_JS_TOOL", cName, sRef);
+        this.emit("EFF_JS_TOOL", cName, sRef, tRef);
         return;
       }
 
@@ -824,8 +903,9 @@ class FnCompiler {
         const cSrv = this.addConst({ kind: "S", value: expr.server });
         const cTool = this.addConst({ kind: "S", value: expr.tool });
         const sRef = this.addSchema(meta.schema!);
+        const tRef = this.addType(meta.type);
         this.emitExpr(expr.arg);
-        this.emit("EFF_MCP_TOOL", cSrv, cTool, sRef);
+        this.emit("EFF_MCP_TOOL", cSrv, cTool, sRef, tRef);
         return;
       }
     }
@@ -838,23 +918,48 @@ function formatPc(pc: number): string {
 }
 
 /**
- * §8.1 Canonical UTF-8 textual bytecode serializer.
+ * §8.1 Canonical UTF-8 textual bytecode serializer (SPLB 6).
  */
 export function serializeBytecode(prog: BytecodeProgram): string {
+  const types: SplType[] = [...prog.types];
+  const typeIndex = new Map<string, number>();
+  for (let i = 0; i < types.length; i++) {
+    typeIndex.set(canonicalTypeString(types[i]), i);
+  }
+  const typeRef = (t: SplType): string => {
+    const key = canonicalTypeString(t);
+    const existing = typeIndex.get(key);
+    if (existing !== undefined) return `t${existing}`;
+    const idx = types.length;
+    types.push(t);
+    typeIndex.set(key, idx);
+    return `t${idx}`;
+  };
+
+  // Pre-resolve type indices so TYPES pool includes all header types
+  const inputLines = prog.inputs.map((inp) => `  ${inp.name} ${typeRef(inp.type)} ${inp.defaultRef}`);
+  const stateLines = prog.states.map((st) => `  ${st.name} ${typeRef(st.type)} ${st.initRef}`);
+  const fnBlocks = prog.functions.map((fn) => {
+    const paramsStr = fn.paramTypes.map(typeRef).join(",");
+    const retStr = typeRef(fn.retType);
+    const localsStr = fn.localTypes.map(typeRef).join(",");
+    const bodyLines = fn.code.map((ins, pc) => {
+      const argStr = ins.args.length > 0 ? " " + ins.args.join(" ") : "";
+      return `  ${formatPc(pc)}: ${ins.op}${argStr}`;
+    });
+    return [`FN ${fn.name} (${paramsStr}) -> ${retStr} locals=[${localsStr}]`, ...bodyLines, "END"];
+  });
+
   const lines: string[] = [];
-  lines.push("SPLB 5");
+  lines.push("SPLB 6");
   lines.push(`CATALOG ${prog.catalogSha256}`);
   lines.push(`CAPS ${canonicalJsonStringify(prog.capabilities)}`);
 
   lines.push("INPUTS");
-  for (const inp of prog.inputs) {
-    lines.push(`  ${inp.name} ${canonicalTypeString(inp.type)} ${inp.defaultRef}`);
-  }
+  lines.push(...inputLines);
 
   lines.push("STATE");
-  for (const st of prog.states) {
-    lines.push(`  ${st.name} ${canonicalTypeString(st.type)} ${st.initRef}`);
-  }
+  lines.push(...stateLines);
 
   lines.push("CONSTS");
   for (let i = 0; i < prog.consts.length; i++) {
@@ -867,42 +972,40 @@ export function serializeBytecode(prog: BytecodeProgram): string {
     lines.push(`  c${i} ${c.kind} ${lit}`);
   }
 
+  lines.push("TYPES");
+  for (let i = 0; i < types.length; i++) {
+    lines.push(`  t${i} ${canonicalTypeString(types[i])}`);
+  }
+
   lines.push("SCHEMAS");
   for (let i = 0; i < prog.schemas.length; i++) {
     lines.push(`  s${i} ${canonicalJsonStringify(prog.schemas[i])}`);
   }
 
-  for (const fn of prog.functions) {
-    const paramsStr = fn.paramTypes.map(canonicalTypeString).join(",");
-    lines.push(`FN ${fn.name} (${paramsStr}) -> ${canonicalTypeString(fn.retType)} locals=${fn.locals}`);
-    for (let pc = 0; pc < fn.code.length; pc++) {
-      const ins = fn.code[pc];
-      const argStr = ins.args.length > 0 ? " " + ins.args.join(" ") : "";
-      lines.push(`  ${formatPc(pc)}: ${ins.op}${argStr}`);
-    }
-    lines.push("END");
+  for (const blk of fnBlocks) {
+    lines.push(...blk);
   }
 
   return lines.join("\n") + "\n";
 }
 
 /**
- * Lossless parser for canonical `SPLB 5` textual bytecode.
+ * Lossless parser for canonical `SPLB 6` textual bytecode.
  */
 export function parseBytecode(text: string): BytecodeProgram {
   const normalized = text.replace(/\r\n/g, "\n");
   if (!normalized.endsWith("\n")) {
-    throw new Error("SPLB 5 bytecode must end with a trailing LF newline");
+    throw new Error("SPLB 6 bytecode must end with a trailing LF newline");
   }
   const lines = normalized.slice(0, -1).split("\n");
   let i = 0;
 
   const expectLine = (): string => {
-    if (i >= lines.length) throw new Error("Unexpected end of SPLB 5 bytecode");
+    if (i >= lines.length) throw new Error("Unexpected end of SPLB 6 bytecode");
     return lines[i++];
   };
 
-  if (expectLine() !== "SPLB 5") throw new Error("Invalid SPLB header; expected 'SPLB 5'");
+  if (expectLine() !== "SPLB 6") throw new Error("Invalid SPLB header; expected 'SPLB 6'");
 
   const catLine = expectLine();
   if (!catLine.startsWith("CATALOG ")) throw new Error("Expected CATALOG header");
@@ -913,19 +1016,19 @@ export function parseBytecode(text: string): BytecodeProgram {
   const capabilities = canonicalJsonParse(capsLine.slice("CAPS ".length)) as string[];
 
   if (expectLine() !== "INPUTS") throw new Error("Expected INPUTS section");
-  const inputs: BytecodeInputDecl[] = [];
+  const rawInputs: Array<{ name: string; typeRef: string; defaultRef: string }> = [];
   while (i < lines.length && lines[i].startsWith("  ")) {
     const parts = lines[i++].trim().split(" ");
     if (parts.length !== 3) throw new Error(`Invalid INPUTS entry: ${lines[i - 1]}`);
-    inputs.push({ name: parts[0], type: parseCanonicalTypeString(parts[1]), defaultRef: parts[2] });
+    rawInputs.push({ name: parts[0], typeRef: parts[1], defaultRef: parts[2] });
   }
 
   if (expectLine() !== "STATE") throw new Error("Expected STATE section");
-  const states: BytecodeStateDecl[] = [];
+  const rawStates: Array<{ name: string; typeRef: string; initRef: string }> = [];
   while (i < lines.length && lines[i].startsWith("  ")) {
     const parts = lines[i++].trim().split(" ");
     if (parts.length !== 3) throw new Error(`Invalid STATE entry: ${lines[i - 1]}`);
-    states.push({ name: parts[0], type: parseCanonicalTypeString(parts[1]), initRef: parts[2] });
+    rawStates.push({ name: parts[0], typeRef: parts[1], initRef: parts[2] });
   }
 
   if (expectLine() !== "CONSTS") throw new Error("Expected CONSTS section");
@@ -944,6 +1047,37 @@ export function parseBytecode(text: string): BytecodeProgram {
     else consts.push({ kind: "J", value: canonicalJsonParse(payload) });
   }
 
+  if (expectLine() !== "TYPES") throw new Error("Expected TYPES section");
+  const types: SplType[] = [];
+  while (i < lines.length && lines[i].startsWith("  ")) {
+    const trimmed = lines[i++].trim();
+    const m = /^t(\d+) (.*)$/.exec(trimmed);
+    if (!m || Number(m[1]) !== types.length) {
+      throw new Error(`Invalid TYPES entry: ${trimmed}`);
+    }
+    types.push(parseCanonicalTypeString(m[2]));
+  }
+
+  const resolveTypeRef = (ref: string): SplType => {
+    const m = /^t(\d+)$/.exec(ref);
+    if (!m) throw new Error(`Invalid type reference: ${ref}`);
+    const idx = Number(m[1]);
+    if (idx < 0 || idx >= types.length) throw new Error(`Type index out of bounds: ${ref}`);
+    return types[idx];
+  };
+
+  const inputs: BytecodeInputDecl[] = rawInputs.map((r) => ({
+    name: r.name,
+    type: resolveTypeRef(r.typeRef),
+    defaultRef: r.defaultRef,
+  }));
+
+  const states: BytecodeStateDecl[] = rawStates.map((r) => ({
+    name: r.name,
+    type: resolveTypeRef(r.typeRef),
+    initRef: r.initRef,
+  }));
+
   if (expectLine() !== "SCHEMAS") throw new Error("Expected SCHEMAS section");
   const schemas: JsonSchema[] = [];
   while (i < lines.length && lines[i].startsWith("  ")) {
@@ -958,12 +1092,12 @@ export function parseBytecode(text: string): BytecodeProgram {
   const functions: BytecodeFunction[] = [];
   while (i < lines.length) {
     const header = expectLine();
-    const fm = /^FN ([A-Za-z_][A-Za-z0-9_]*) \((.*)\) -> ([^ ]+) locals=(\d+)$/.exec(header);
+    const fm = /^FN ([A-Za-z_][A-Za-z0-9_]*) \((.*)\) -> (t\d+) locals=\[(.*)\]$/.exec(header);
     if (!fm) throw new Error(`Invalid FN header: ${header}`);
     const name = fm[1];
-    const paramTypes = fm[2].length === 0 ? [] : splitTopLevelComma(fm[2]).map(parseCanonicalTypeString);
-    const retType = parseCanonicalTypeString(fm[3]);
-    const locals = Number(fm[4]);
+    const paramTypes = fm[2].length === 0 ? [] : fm[2].split(",").map(resolveTypeRef);
+    const retType = resolveTypeRef(fm[3]);
+    const localTypes = fm[4].length === 0 ? [] : fm[4].split(",").map(resolveTypeRef);
     const code: Instruction[] = [];
     while (i < lines.length && lines[i] !== "END") {
       const insLine = lines[i++].trim();
@@ -976,50 +1110,18 @@ export function parseBytecode(text: string): BytecodeProgram {
       code.push({ op, args });
     }
     if (expectLine() !== "END") throw new Error(`Expected END for FN ${name}`);
-    functions.push({ name, paramTypes, retType, locals, code });
+    functions.push({ name, paramTypes, retType, locals: localTypes.length, localTypes, code });
   }
 
   return {
-    specVersion: "5",
+    specVersion: "6",
     catalogSha256,
     capabilities,
     inputs,
     states,
     consts,
+    types,
     schemas,
     functions,
   };
-}
-
-function splitTopLevelComma(s: string): string[] {
-  const out: string[] = [];
-  let depthAngle = 0;
-  let depthBrace = 0;
-  let depthParen = 0;
-  let inStr = false;
-  let start = 0;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (inStr) {
-      if (ch === "\\") {
-        i++;
-      } else if (ch === '"') {
-        inStr = false;
-      }
-      continue;
-    }
-    if (ch === '"') inStr = true;
-    else if (ch === "<") depthAngle++;
-    else if (ch === ">") depthAngle--;
-    else if (ch === "{") depthBrace++;
-    else if (ch === "}") depthBrace--;
-    else if (ch === "(") depthParen++;
-    else if (ch === ")") depthParen--;
-    else if (ch === "," && depthAngle === 0 && depthBrace === 0 && depthParen === 0) {
-      out.push(s.slice(start, i));
-      start = i + 1;
-    }
-  }
-  out.push(s.slice(start));
-  return out;
 }

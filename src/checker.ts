@@ -61,6 +61,8 @@ export interface StmtMeta {
   catchSlot?: number;
   assignRoot?: BindingKind;
   assignStepKinds?: Array<"field" | "list_index" | "map_index">;
+  assignStepTypes?: SplType[];
+  switchExhaustiveNoDefault?: boolean;
 }
 
 export interface CheckedInput {
@@ -83,6 +85,7 @@ export interface CheckedFunction {
   retType: SplType;
   body: BlockStmt;
   localsCount: number;
+  localTypes: SplType[];
 }
 
 export interface CheckedProgram {
@@ -136,9 +139,15 @@ class Checker {
   private stmtMeta = new Map<Stmt, StmtMeta>();
 
   private currentFnRetType: SplType = T_VOID;
-  private currentNextSlot = 0;
+  private currentLocalTypes: SplType[] = [];
   private loopDepth = 0;
   private pureMode = false;
+
+  private allocLocalSlot(type: SplType): number {
+    const slot = this.currentLocalTypes.length;
+    this.currentLocalTypes.push(type);
+    return slot;
+  }
 
   constructor(
     private readonly ast: ProgramAst,
@@ -434,7 +443,7 @@ class Checker {
   private checkFunction(fn: FnDecl, paramTypes: SplType[], retType: SplType): CheckedFunction {
     const modScope = this.createModuleScope();
     const fnScope = new Scope(modScope);
-    this.currentNextSlot = 0;
+    this.currentLocalTypes = [];
     this.currentFnRetType = retType;
     this.loopDepth = 0;
 
@@ -445,7 +454,7 @@ class Checker {
         this.err("E_DUPLICATE_BINDING", `Duplicate parameter '${p.name}'`, p.span);
         continue;
       }
-      const slot = this.currentNextSlot++;
+      const slot = this.allocLocalSlot(paramTypes[i]);
       fnScope.vars.set(p.name, { kind: "local", slot, mutable: false, type: paramTypes[i] });
       checkedParams.push({ name: p.name, type: paramTypes[i], slot });
     }
@@ -464,14 +473,15 @@ class Checker {
       params: checkedParams,
       retType,
       body: fn.body,
-      localsCount: this.currentNextSlot,
+      localsCount: this.currentLocalTypes.length,
+      localTypes: [...this.currentLocalTypes],
     };
   }
 
   private checkSyntheticMain(body: BlockStmt): CheckedFunction {
     const modScope = this.createModuleScope();
     const fnScope = new Scope(modScope);
-    this.currentNextSlot = 0;
+    this.currentLocalTypes = [];
     this.loopDepth = 0;
 
     // Infer unified return type from top-level return statements
@@ -513,7 +523,8 @@ class Checker {
       params: [],
       retType,
       body,
-      localsCount: this.currentNextSlot,
+      localsCount: this.currentLocalTypes.length,
+      localTypes: [...this.currentLocalTypes],
     };
   }
 
@@ -553,7 +564,7 @@ class Checker {
             canonicalTypeString(initType)
           );
         }
-        const slot = this.currentNextSlot++;
+        const slot = this.allocLocalSlot(finalType);
         scope.vars.set(stmt.name, { kind: "local", slot, mutable: stmt.mutable, type: finalType });
         this.stmtMeta.set(stmt, { localSlot: slot });
         return false;
@@ -574,6 +585,7 @@ class Checker {
 
         let curType = binding.type;
         const stepKinds: Array<"field" | "list_index" | "map_index"> = [];
+        const stepTypes: SplType[] = [];
         for (const seg of stmt.target.segments) {
           if (seg.kind === "field") {
             stepKinds.push("field");
@@ -591,6 +603,7 @@ class Checker {
               break;
             }
             curType = field.type;
+            stepTypes.push(curType);
           } else {
             const idxType = this.checkExpr(seg.index, scope);
             if (curType.kind === "nullable") {
@@ -604,12 +617,14 @@ class Checker {
                 this.err("E_TYPE_MISMATCH", "List index must be int", seg.index.span, "int", canonicalTypeString(idxType));
               }
               curType = curType.elem;
+              stepTypes.push(curType);
             } else if (curType.kind === "map") {
               stepKinds.push("map_index");
               if (idxType.kind !== "string" && idxType.kind !== "str_union") {
                 this.err("E_TYPE_MISMATCH", "Map index must be string", seg.index.span, "string", canonicalTypeString(idxType));
               }
               curType = curType.value;
+              stepTypes.push(curType);
             } else {
               stepKinds.push("list_index");
               this.err("E_TYPE_MISMATCH", `Type '${canonicalTypeString(curType)}' is not index-assignable`, seg.span);
@@ -628,7 +643,7 @@ class Checker {
             canonicalTypeString(valType)
           );
         }
-        this.stmtMeta.set(stmt, { assignRoot: binding, assignStepKinds: stepKinds });
+        this.stmtMeta.set(stmt, { assignRoot: binding, assignStepKinds: stepKinds, assignStepTypes: stepTypes });
         return false;
       }
 
@@ -735,6 +750,7 @@ class Checker {
           }
         }
 
+        this.stmtMeta.set(stmt, { switchExhaustiveNoDefault: exhaustive && !stmt.defaultBlock });
         return exhaustive && allCasesTerminate && (stmt.defaultBlock ? defaultTerm : true);
       }
 
@@ -757,9 +773,9 @@ class Checker {
         } else {
           elemType = iterType.elem;
         }
-        const forListSlot = this.currentNextSlot++;
-        const forIndexSlot = this.currentNextSlot++;
-        const forItemSlot = this.currentNextSlot++;
+        const forListSlot = this.allocLocalSlot(iterType.kind === "list" ? iterType : makeList(elemType));
+        const forIndexSlot = this.allocLocalSlot(T_INT);
+        const forItemSlot = this.allocLocalSlot(elemType);
         this.stmtMeta.set(stmt, { forListSlot, forIndexSlot, forItemSlot });
 
         const bodyScope = new Scope(scope);
@@ -772,7 +788,7 @@ class Checker {
 
       case "try": {
         const tryTerm = this.checkBlock(stmt.tryBlock, scope, true);
-        const catchSlot = this.currentNextSlot++;
+        const catchSlot = this.allocLocalSlot(T_ERROR);
         this.stmtMeta.set(stmt, { catchSlot });
         const catchScope = new Scope(scope);
         catchScope.vars.set(stmt.errName, { kind: "local", slot: catchSlot, mutable: false, type: T_ERROR });
