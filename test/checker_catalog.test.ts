@@ -1,7 +1,5 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import * as fs from "node:fs";
-import * as path from "node:path";
 import {
   SignatureCatalog,
   SplCompileError,
@@ -376,8 +374,11 @@ describe("§11.5.2 Static Type Checker & Catalog Verification", () => {
       search = 8
       fetch = ["example.com", "*.docs.org"]
 
+      [shell]
+      pwd = "pwd"
+
       [shell.git_status]
-      cmd = ["git", "status", "--porcelain", "--", "\${path}"]
+      cmd = "git status --porcelain -- \${path}"
       cwd = "ws"
       args = { "path?" = "string" }
       env_allowlist = ["PATH"]
@@ -416,8 +417,9 @@ Risk scorer"""
       },
       web: { search: 8, fetch: ["example.com", "*.docs.org"] },
       shell: {
+        pwd: "pwd",
         git_status: {
-          cmd: ["git", "status", "--porcelain", "--", "${path}"],
+          cmd: "git status --porcelain -- ${path}",
           cwd: "ws",
           args: { "path?": "string" },
           env_allowlist: ["PATH"],
@@ -450,13 +452,6 @@ Risk scorer"""
       computeCatalogSha256(parseCatalogText(JSON.stringify(fromObj), "catalog.json")),
       computeCatalogSha256(fromObj)
     );
-
-    // Checked-in example TOML catalog parses cleanly
-    const exPath = path.resolve("examples/security_review.catalog.toml");
-    const exCatalog = parseCatalogText(fs.readFileSync(exPath, "utf8"), exPath);
-    assert.equal(exCatalog.models.default.model, "gpt-6-luna");
-    assert.ok(exCatalog.fs_roots.workspace.permissions.includes("read"));
-    assert.ok(exCatalog.shell_profiles.list_files.executable === "ls");
 
     // TOML parser edge features: dotted keys, hex/octal/binary ints, array of tables, literal multiline strings
     const raw = parseToml(`

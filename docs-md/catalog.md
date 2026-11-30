@@ -123,12 +123,15 @@ block_private_ips = true
 max_redirects = 3
 max_response_bytes = 524_288 # 512 KB
 
-# 5. Argv-only shell profiles (shell.run)
+# 5. Named shell commands (shell.run)
+[shell]
+pwd = "pwd"
+
 [shell.git_status]
-cmd = ["git", "status", "--porcelain", "--", "${path}"]
+cmd = "git status --porcelain -- ${path}"
 cwd = "workspace"
 args = { "path?" = "string" }
-env_allowlist = ["PATH"]
+env_allowlist = ["GIT_AUTHOR_NAME"]
 timeout_ms = 10_000
 max_stdout_bytes = 65_536
 max_stderr_bytes = 65_536
@@ -298,7 +301,10 @@ timeout_ms = 30_000
 
 Declares logical root names callable via `fs.read`, `fs.write`, `fs.append`, `fs.exists`, `fs.list`, `fs.stat`, and `fs.walk`.
 
-SPL programs **never** reference host paths—each root must be bound to a host directory at runtime via `--mount <root>=<dir>` (or `fsRootMounts` in `HostRuntime`).
+SPL programs **never** reference host paths—each root must be bound to a host directory at runtime from the CLI (or via `fsRootMounts` in `HostRuntime`):
+- `--mount <root>=<dir>` (repeatable — maps any named root, e.g. `--mount artifacts=./build`)
+- `-w, --workspace <dir>` (shorthand for `--mount workspace=<dir>`)
+- `--output <dir>` / `--out-dir <dir>` / `--out <dir>` (shorthand for `--mount output=<dir>`, or `out=<dir>` if the catalog declares `out`)
 
 ### Configuration Forms
 
@@ -392,62 +398,45 @@ max_response_bytes = 524_288               # 512 KB
 
 ## 9. Shell Profiles (`[shell]` / `[shell_profiles]`)
 
-Declares named, **argv-only** command templates callable via `shell.run("profile", args)`.
+Declares named shell commands callable via `shell.run("profile", args)`.
 
-Every shell profile executes directly via Node's `execFile(..., { shell: false })`. No shell interpreter (`/bin/sh`, `cmd.exe`, PowerShell) is ever invoked, so metacharacters like `;`, `|`, `&&`, or `$(...)` inside arguments are passed strictly as literal strings.
+Each profile runs inside the platform shell (`powershell.exe -NoProfile -NonInteractive -Command ...` on Windows, `/bin/sh -c ...` on macOS/Linux, or any custom shell via `shell = "bash"` / `"pwsh"` / `"cmd"`). Any `${param}` placeholder in the command is automatically shell-quoted for the active shell so untrusted arguments cannot break out or inject commands, and optional omitted/`null` arguments are cleanly dropped.
 
-### Shorthand Form (`cmd` + `cwd` + `args`)
+### String Shorthand (`[shell]`)
+
+For zero-arg commands running in `workspace`:
+
+```toml
+[shell]
+pwd = "pwd"
+git_status = "git status --porcelain"
+```
+
+### Table Form (`[shell.<name>]`)
 
 ```toml
 [shell.git_status]
-cmd = ["git", "status", "--porcelain", "--", "${path}"]
+cmd = "git status --porcelain -- ${path}"   # or `command = "..."`
 cwd = "workspace"
+# shell = "powershell"                      # optional override: "powershell", "pwsh", "cmd", "bash", "/bin/sh"
 args = { "path?" = "string" }
-env_allowlist = ["PATH"]
+env_allowlist = ["GIT_AUTHOR_NAME"]
 timeout_ms = 10_000
 max_stdout_bytes = 65_536
 max_stderr_bytes = 65_536
 ```
 
-How `cmd` splits automatically:
-- `cmd[0]` becomes `executable`.
-- Tokens before the first `${...}` become `base_argv`.
-- Tokens from the first `${...}` onward become `argv_template`.
-- At runtime, if an optional argument (like `"path?"`) is omitted or `null`, any template token containing `${path}` is skipped cleanly.
-
-### Canonical Form (`executable` + `base_argv` + `argv_template`)
-
-```toml
-[shell_profiles.git_show]
-executable = "git"
-base_argv = ["show", "--stat"]
-argv_template = ["${rev}"]
-cwd_root = "workspace"
-env_allowlist = ["PATH"]
-timeout_ms = 10_000
-max_stdout_bytes = 65_536
-max_stderr_bytes = 65_536
-
-[shell_profiles.git_show.params_schema]
-type = "object"
-required = ["rev"]
-additionalProperties = false
-
-[shell_profiles.git_show.params_schema.properties.rev]
-type = "string"
-```
+*(Legacy array syntax `cmd = ["git", "status", "--", "${path}"]` is still accepted and normalized into a command string.)*
 
 ### Field Reference
 
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `cmd` | `string[]` | Either `cmd` or `executable`+`base_argv`+`argv_template` | — | Shorthand command array `[executable, ...args]`. |
-| `executable` | string | Canonical form | — | Binary name or path passed to `execFile`. |
-| `base_argv` | `string[]` | Canonical form | — | Fixed leading argv elements. |
-| `argv_template` | `string[]` | Canonical form | — | Trailing argv elements with `${param}` placeholders. |
-| `cwd` / `cwd_root` | string | No | `"workspace"` | Name of a virtual FS root mounted via `--mount` to use as the process working directory. |
+| `cmd` / `command` | string (or `string[]`) | Yes (or string shorthand under `[shell]`) | — | Shell command template executed in the profile's shell. Supports `${param}` placeholders. |
+| `shell` | string | No | `powershell.exe` (Windows) / `/bin/sh` (Unix) | Explicit shell executable (`"powershell"`, `"pwsh"`, `"cmd"`, `"bash"`, `"/bin/zsh"`, etc.). |
+| `cwd` / `cwd_root` | string | No | `"workspace"` | Name of a virtual FS root mounted via `--workspace` / `--mount` to use as the working directory. |
 | `args` / `params_schema` | table | No | `{}` (empty closed object) | Parameter contract validated at compile time, locked in the Lark CFG, and checked at runtime. |
-| `env_allowlist` | `string[]` | No | `[]` | Environment variable names copied from `process.env` into the child process. All other env vars (including `OPENAI_API_KEY`) are stripped! |
+| `env_allowlist` | `string[]` | No | `[]` | Additional environment variable names copied from `process.env` into the child process. Minimal OS vars (`PATH`, plus `PATHEXT`/`SystemRoot`/`ComSpec`/`TEMP`/`TMP` on Windows) are provided automatically; secrets like `OPENAI_API_KEY` are never exposed unless allowlisted. |
 | `timeout_ms` | int | No | `10000` | Maximum execution time in milliseconds before the process is killed. |
 | `max_stdout_bytes` | int | No | `65536` (64 KB) | Maximum stdout bytes captured (excess sets `truncated: true`). |
 | `max_stderr_bytes` | int | No | `65536` (64 KB) | Maximum stderr bytes captured (excess sets `truncated: true`). |

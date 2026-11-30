@@ -1,32 +1,104 @@
 import { execFile } from "node:child_process";
+import * as path from "node:path";
 import { SignatureCatalog } from "../catalog.js";
 import { SplObject, SplRecoverableError, makeSplObject } from "../canonical.js";
 import { EffectDispatchResult } from "../interpreter.js";
 
-function renderArgvTemplate(template: string[], args: SplObject): string[] {
-  const out: string[] = [];
-  for (const token of template) {
-    const exactMatch = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(token);
-    if (exactMatch) {
-      const val = args[exactMatch[1]];
-      if (val === undefined || val === null) {
-        continue; // skip optional absent parameter
-      }
-      out.push(String(val));
-      continue;
-    }
-    let skip = false;
-    const rendered = token.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_m, key: string) => {
-      const val = args[key];
-      if (val === undefined || val === null) {
-        skip = true;
-        return "";
-      }
-      return String(val);
-    });
-    if (!skip) out.push(rendered);
+type ShellKind = "powershell" | "cmd" | "posix";
+
+function detectShell(explicitShell?: string): { bin: string; kind: ShellKind } {
+  const bin = explicitShell ?? (process.platform === "win32" ? "powershell.exe" : "/bin/sh");
+  const base = path.basename(bin).toLowerCase().replace(/\.exe$/, "");
+  if (base === "powershell" || base === "pwsh") {
+    return { bin, kind: "powershell" };
   }
-  return out;
+  if (base === "cmd") {
+    return { bin, kind: "cmd" };
+  }
+  return { bin, kind: "posix" };
+}
+
+function quoteShellArg(val: string, kind: ShellKind): string {
+  switch (kind) {
+    case "powershell":
+      return `'${val.replace(/'/g, "''")}'`;
+    case "posix":
+      return `'${val.replace(/'/g, "'\\''")}'`;
+    case "cmd":
+      return `"${val.replace(/"/g, '""')}"`;
+  }
+}
+
+function escapeInsideSingleQuotes(val: string, kind: ShellKind): string {
+  if (kind === "powershell") return val.replace(/'/g, "''");
+  if (kind === "posix") return val.replace(/'/g, "'\\''");
+  return val;
+}
+
+function escapeInsideDoubleQuotes(val: string, kind: ShellKind): string {
+  if (kind === "powershell") return val.replace(/`/g, "``").replace(/"/g, '`"').replace(/\$/g, "`$");
+  if (kind === "posix") return val.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\$/g, "\\$").replace(/`/g, "\\`");
+  return val.replace(/"/g, '""');
+}
+
+function renderShellCommand(template: string, args: SplObject, kind: ShellKind): string {
+  return template.replace(
+    /(['"]?)\$\{([A-Za-z_][A-Za-z0-9_]*)\}(['"]?)/g,
+    (full, pre: string, key: string, post: string) => {
+      const val = args[key];
+      const wrappedSingle = pre === "'" && post === "'";
+      const wrappedDouble = pre === '"' && post === '"';
+
+      if (val === undefined || val === null) {
+        if (wrappedSingle || wrappedDouble) return "";
+        return `${pre}${post}`;
+      }
+
+      const str = String(val);
+      if (wrappedSingle) {
+        return `'${escapeInsideSingleQuotes(str, kind)}'`;
+      }
+      if (wrappedDouble) {
+        return `"${escapeInsideDoubleQuotes(str, kind)}"`;
+      }
+      return `${pre}${quoteShellArg(str, kind)}${post}`;
+    }
+  );
+}
+
+function buildShellArgs(renderedCommand: string, kind: ShellKind): string[] {
+  switch (kind) {
+    case "powershell":
+      return [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `${renderedCommand}\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }`,
+      ];
+    case "cmd":
+      return ["/d", "/s", "/c", renderedCommand];
+    case "posix":
+      return ["-c", renderedCommand];
+  }
+}
+
+function buildShellEnv(allowlist: string[]): Record<string, string> {
+  const env: Record<string, string> = {};
+  const pathVal = process.env.PATH ?? process.env.Path;
+  if (pathVal !== undefined) env.PATH = pathVal;
+
+  if (process.platform === "win32") {
+    for (const k of ["PATHEXT", "SystemRoot", "ComSpec", "TEMP", "TMP"]) {
+      if (process.env[k] !== undefined) env[k] = process.env[k]!;
+    }
+  }
+
+  for (const k of allowlist) {
+    if (process.env[k] !== undefined) {
+      env[k] = process.env[k]!;
+    }
+  }
+  return env;
 }
 
 function truncateUtf8(buf: Buffer, maxBytes: number): { text: string; truncated: boolean } {
@@ -67,21 +139,16 @@ export class ShellProfileAdapter {
       };
     }
 
-    // §6.4 Construct explicit argv array; NEVER invoke a shell interpreter
-    const argv = [...profile.base_argv, ...renderArgvTemplate(profile.argv_template, args)];
-
-    const env: Record<string, string> = {};
-    for (const k of profile.env_allowlist) {
-      if (process.env[k] !== undefined) {
-        env[k] = process.env[k]!;
-      }
-    }
+    const { bin, kind } = detectShell(profile.shell);
+    const renderedCommand = renderShellCommand(profile.command, args, kind);
+    const shellArgs = buildShellArgs(renderedCommand, kind);
+    const env = buildShellEnv(profile.env_allowlist);
 
     return new Promise<EffectDispatchResult>((resolve) => {
       const startMs = Date.now();
       const child = execFile(
-        profile.executable,
-        argv,
+        bin,
+        shellArgs,
         {
           cwd,
           env,
@@ -123,7 +190,7 @@ export class ShellProfileAdapter {
                 status: "error",
                 error: new SplRecoverableError(
                   "SHELL_ERROR",
-                  `Failed to spawn '${profile.executable}': ${err?.message ?? "unknown error"}`,
+                  `Failed to spawn shell '${bin}' for profile '${profileName}': ${err?.message ?? "unknown error"}`,
                   false
                 ).errObj,
               },

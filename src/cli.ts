@@ -222,7 +222,9 @@ function printCommandHelp(cmd: string): void {
       "  -s, --state <file.json>    Initial durable state JSON file",
       "      --commit-state         Atomically overwrite --state file on clean exit (rolled back on trap)",
       "      --save-state <file>    Atomically write final state to a specific file on clean exit",
-      "      --mount <root=dir>     Mount virtual FS / shell root (repeatable)",
+      "      --mount <root=dir>     Map any virtual FS / shell root to a host folder (repeatable)",
+      "  -w, --workspace <dir>      Shorthand for --mount workspace=<dir>",
+      "      --output <dir>         Shorthand for --mount output=<dir> (aliases: --out-dir, --out)",
       "      --js-tools <mod.mjs>   ESM module exporting host JS tool handlers",
       "      --mcp-config <file>    MCP servers JSON (stdio command/args & HTTP server url/headers)",
       "      --mcp-module <mod.mjs> Custom ESM module exporting default MCP handler(server, tool, args)",
@@ -252,7 +254,9 @@ function printCommandHelp(cmd: string): void {
       "  -c, --catalog <file>       Signature Catalog TOML (auto-uses ./catalog.toml if present)",
       "  -i, --inputs <file.json>   Override inputs (for WAL recovery without trace)",
       "  -s, --state <file.json>    Initial state (for WAL recovery without trace)",
-      "      --mount <root=dir>     Virtual FS mounts for live recovery (repeatable)",
+      "      --mount <root=dir>     Map virtual FS / shell root for live recovery (repeatable)",
+      "  -w, --workspace <dir>      Shorthand for --mount workspace=<dir>",
+      "      --output <dir>         Shorthand for --mount output=<dir> (aliases: --out-dir, --out)",
       "      --js-tools <mod.mjs>   Host JS tools for live recovery",
       "      --mcp-config <file>    MCP servers JSON for live recovery",
       "      --mcp-module <mod.mjs> MCP handler for live recovery",
@@ -326,9 +330,28 @@ function resolveCatalog(flagPath: string | undefined, quiet: boolean): { catalog
   return { catalog: createEmptyCatalog() };
 }
 
-function parseMounts(specs: string[]): Record<string, string> {
+function resolveCliMounts(
+  parsed: ParsedArgs,
+  catalog: ReturnType<typeof createEmptyCatalog>
+): Record<string, string> {
   const mounts: Record<string, string> = {};
-  for (const spec of specs) {
+  if (parsed.values.workspace) {
+    mounts.workspace = path.resolve(parsed.values.workspace);
+  }
+  if (parsed.values.output) {
+    const outDir = path.resolve(parsed.values.output);
+    const hasOut = Object.prototype.hasOwnProperty.call(catalog.fs_roots, "out");
+    const hasOutput = Object.prototype.hasOwnProperty.call(catalog.fs_roots, "output");
+    if (hasOut && !hasOutput) {
+      mounts.out = outDir;
+    } else if (hasOut && hasOutput) {
+      mounts.output = outDir;
+      mounts.out = outDir;
+    } else {
+      mounts.output = outDir;
+    }
+  }
+  for (const spec of parsed.multi.mount ?? []) {
     const m = /^([A-Za-z_][A-Za-z0-9_]*)[=:](.+)$/.exec(spec);
     if (!m) {
       throw new Error(`Invalid --mount '${spec}'; expected <root>=<host_directory> or <root>:<host_directory>`);
@@ -336,6 +359,35 @@ function parseMounts(specs: string[]): Record<string, string> {
     mounts[m[1]] = path.resolve(m[2]);
   }
   return mounts;
+}
+
+function getRequiredMountRoots(
+  capabilities: string[],
+  catalog: ReturnType<typeof createEmptyCatalog>
+): Map<string, string[]> {
+  const required = new Map<string, string[]>();
+  const add = (root: string, cap: string) => {
+    const list = required.get(root) ?? [];
+    if (!list.includes(cap)) list.push(cap);
+    required.set(root, list);
+  };
+  for (const cap of capabilities) {
+    if (cap.startsWith("fs:")) {
+      const parts = cap.split(":");
+      if (parts[1]) add(parts[1], cap);
+    } else if (cap.startsWith("shell:")) {
+      const profileName = cap.slice("shell:".length);
+      const profile = catalog.shell_profiles[profileName];
+      if (profile?.cwd_root) add(profile.cwd_root, cap);
+    }
+  }
+  return required;
+}
+
+function formatMountFlagHint(root: string): string {
+  if (root === "workspace") return "--workspace .";
+  if (root === "output" || root === "out") return "--output ./out";
+  return `--mount ${root}=<dir>`;
 }
 
 function writeFileEnsuringDir(filePath: string, content: string): void {
@@ -785,9 +837,13 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
         )
       );
       const reqInputs = res.checked.checked.inputs.filter((i) => !i.defaultExpr);
-      if (reqInputs.length > 0) {
-        const argHint = reqInputs.map((i) => `--arg ${i.name}=<${canonicalTypeString(i.type)}>`).join(" ");
-        console.error(c.dim(`  Run: spl run ${parsed.values.out} ${argHint}`, true));
+      const reqMounts = [...getRequiredMountRoots(res.checked.capabilities, catalog).keys()];
+      if (reqInputs.length > 0 || reqMounts.length > 0) {
+        const hintParts = [
+          ...reqInputs.map((i) => `--arg ${i.name}=<${canonicalTypeString(i.type)}>`),
+          ...reqMounts.map(formatMountFlagHint),
+        ];
+        console.error(c.dim(`  Run: spl run ${parsed.values.out} ${hintParts.join(" ")}`, true));
       }
     }
   } else {
@@ -805,6 +861,8 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
     { name: "commit-state", takesValue: false },
     { name: "save-state", takesValue: true },
     { name: "mount", takesValue: true, multi: true },
+    { name: "workspace", short: "w", takesValue: true },
+    { name: "output", aliases: ["out-dir", "out"], takesValue: true },
     { name: "js-tools", takesValue: true },
     { name: "mcp-config", takesValue: true },
     { name: "mcp-module", takesValue: true },
@@ -934,7 +992,20 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
     console.error(c.yellow(`↻ Resuming from WAL '${walPath}' (${existingWal.length} recorded effect(s))`, true));
   }
 
-  const fsRootMounts = parseMounts(parsed.multi.mount ?? []);
+  const fsRootMounts = resolveCliMounts(parsed, catalog);
+
+  // Friendly pre-flight check for unmounted FS / shell roots required by the program
+  const reqMountMap = getRequiredMountRoots(checkedRes.capabilities, catalog);
+  const missingMounts = [...reqMountMap.entries()].filter(
+    ([root]) => !Object.prototype.hasOwnProperty.call(fsRootMounts, root)
+  );
+  if (missingMounts.length > 0) {
+    const list = missingMounts.map(([root, caps]) => `  - ${root} (required by ${caps.join(", ")})`).join("\n");
+    const example = missingMounts.map(([root]) => formatMountFlagHint(root)).join(" ");
+    throw new Error(
+      `Missing virtual FS mount(s) for ${filePath}:\n${list}\n\nMap each root from the CLI using --workspace, --output, or --mount <root>=<dir>:\n  spl run ${filePath} ${example}`
+    );
+  }
   const jsTools = await loadJsTools(parsed.values["js-tools"]);
   let mcpManager: McpClientManager | undefined;
   let mcpHandler = await loadMcpHandler(parsed.values["mcp-module"]);
@@ -1008,6 +1079,8 @@ async function cmdReplay(rawArgs: string[]): Promise<void> {
     { name: "inputs", short: "i", aliases: ["input"], takesValue: true },
     { name: "state", short: "s", takesValue: true },
     { name: "mount", takesValue: true, multi: true },
+    { name: "workspace", short: "w", takesValue: true },
+    { name: "output", aliases: ["out-dir", "out"], takesValue: true },
     { name: "js-tools", takesValue: true },
     { name: "mcp-config", takesValue: true },
     { name: "mcp-module", takesValue: true },
@@ -1065,7 +1138,7 @@ async function cmdReplay(rawArgs: string[]): Promise<void> {
     : new HostRuntime({
         catalog,
         openaiClient: process.env.OPENAI_API_KEY ? createOfficialOpenAiClient() : undefined,
-        fsRootMounts: parseMounts(parsed.multi.mount ?? []),
+        fsRootMounts: resolveCliMounts(parsed, catalog),
         jsTools: await loadJsTools(parsed.values["js-tools"]),
         mcpHandler: replayMcpHandler,
       });

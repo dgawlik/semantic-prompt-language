@@ -43,11 +43,10 @@ export interface DecisionProfile {
 }
 
 export interface ShellProfile {
-  executable: string;
-  base_argv: string[];
+  command: string;
   cwd_root: string;
   params_schema: JsonSchema;
-  argv_template: string[];
+  shell?: string;
   env_allowlist: string[];
   timeout_ms: number;
   max_stdout_bytes: number;
@@ -321,39 +320,54 @@ function normalizeFsRoot(name: string, raw: unknown): FsRootConfig {
   };
 }
 
+function joinLegacyArgvToCommand(tokens: string[]): string {
+  return tokens
+    .map((tok) => {
+      if (/^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(tok)) return tok;
+      if (/^[A-Za-z0-9_./:=+-]+$/.test(tok)) return tok;
+      if (!tok.includes("'")) return `'${tok}'`;
+      return `"${tok.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+    })
+    .join(" ");
+}
+
 function normalizeShellProfile(name: string, raw: unknown): ShellProfile {
+  if (typeof raw === "string") {
+    const command = raw.trim();
+    if (!command) throw new Error(`shell.${name}: command string cannot be empty`);
+    return {
+      command,
+      cwd_root: "workspace",
+      params_schema: shorthandToJsonSchema(undefined),
+      env_allowlist: [],
+      timeout_ms: DEFAULT_SHELL_TIMEOUT_MS,
+      max_stdout_bytes: DEFAULT_SHELL_OUTPUT_BYTES,
+      max_stderr_bytes: DEFAULT_SHELL_OUTPUT_BYTES,
+    };
+  }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error(`shell.${name}: must be an object`);
+    throw new Error(`shell.${name}: must be a command string or table`);
   }
   const o = raw as Record<string, unknown>;
 
-  let executable: string;
-  let base_argv: string[];
-  let argv_template: string[];
-
-  if (Array.isArray(o.cmd)) {
+  let command: string;
+  if (typeof o.command === "string") {
+    command = o.command.trim();
+  } else if (typeof o.cmd === "string") {
+    command = o.cmd.trim();
+  } else if (Array.isArray(o.cmd)) {
     const cmd = o.cmd.map(String);
     if (cmd.length === 0) throw new Error(`shell.${name}: cmd array cannot be empty`);
-    executable = cmd[0];
-    const rest = cmd.slice(1);
-    const firstSlot = rest.findIndex((tok) => tok.includes("${"));
-    if (firstSlot === -1) {
-      base_argv = rest;
-      argv_template = [];
-    } else {
-      base_argv = rest.slice(0, firstSlot);
-      argv_template = rest.slice(firstSlot);
-    }
+    command = joinLegacyArgvToCommand(cmd);
+  } else if (typeof o.executable === "string") {
+    const base = Array.isArray(o.base_argv) ? o.base_argv.map(String) : [];
+    const tmpl = Array.isArray(o.argv_template) ? o.argv_template.map(String) : [];
+    command = joinLegacyArgvToCommand([o.executable, ...base, ...tmpl]);
   } else {
-    if (!o.executable || typeof o.executable !== "string") {
-      throw new Error(`shell_profiles.${name}: missing executable or cmd`);
-    }
-    if (!Array.isArray(o.base_argv) || !Array.isArray(o.argv_template)) {
-      throw new Error(`shell_profiles.${name}: base_argv and argv_template must be arrays`);
-    }
-    executable = o.executable;
-    base_argv = o.base_argv as string[];
-    argv_template = o.argv_template as string[];
+    throw new Error(`shell.${name}: missing 'cmd' or 'command' string`);
+  }
+  if (!command) {
+    throw new Error(`shell.${name}: command cannot be empty`);
   }
 
   const params_schema =
@@ -361,17 +375,19 @@ function normalizeShellProfile(name: string, raw: unknown): ShellProfile {
       ? (o.params_schema as JsonSchema)
       : shorthandToJsonSchema(o.args);
 
-  return {
-    executable,
-    base_argv,
+  const out: ShellProfile = {
+    command,
     cwd_root: typeof o.cwd_root === "string" ? o.cwd_root : typeof o.cwd === "string" ? o.cwd : "workspace",
     params_schema,
-    argv_template,
     env_allowlist: Array.isArray(o.env_allowlist) ? (o.env_allowlist as string[]) : [],
     timeout_ms: typeof o.timeout_ms === "number" ? o.timeout_ms : DEFAULT_SHELL_TIMEOUT_MS,
     max_stdout_bytes: typeof o.max_stdout_bytes === "number" ? o.max_stdout_bytes : DEFAULT_SHELL_OUTPUT_BYTES,
     max_stderr_bytes: typeof o.max_stderr_bytes === "number" ? o.max_stderr_bytes : DEFAULT_SHELL_OUTPUT_BYTES,
   };
+  if (typeof o.shell === "string" && o.shell.trim()) {
+    out.shell = o.shell.trim();
+  }
+  return out;
 }
 
 function normalizeWebPolicy(raw: unknown): SignatureCatalog["web"] {

@@ -1,0 +1,20 @@
+fn main() -> int? {
+  let result = shell.run("pwd", {});
+  if (result.exit_code != 0 || result.truncated) {
+    log("Could not determine the workspace path", result.stderr);
+    return null;
+  }
+  let mut path = result.stdout;
+  if (str.ends_with(path, "\n")) {
+    path = str.slice(path, 0, len(path) - 1);
+  }
+  log(path);
+  let parts = str.split(path, "/");
+  let mut count = 0;
+  for (part in parts) {
+    if (part != "") {
+      count = count + 1;
+    }
+  }
+  return count;
+}

@@ -48,8 +48,7 @@ function makeFullCatalog(): SignatureCatalog {
     max_response_bytes: 16,
   };
   cat.shell_profiles.node_echo = {
-    executable: process.execPath,
-    base_argv: ["-e", "process.stdout.write(JSON.stringify(process.argv.slice(1))); process.exit(Number(process.argv[2] || 0));"],
+    command: `node -e 'process.stdout.write(JSON.stringify(process.argv.slice(1))); process.exit(Number(process.argv[2] || 0));' \${msg} \${code}`,
     cwd_root: "ws",
     params_schema: {
       type: "object",
@@ -60,7 +59,6 @@ function makeFullCatalog(): SignatureCatalog {
       required: ["msg", "code"],
       additionalProperties: false,
     },
-    argv_template: ["${msg}", "${code}"],
     env_allowlist: [],
     timeout_ms: 5000,
     max_stdout_bytes: 28,
@@ -273,24 +271,37 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
     });
   });
 
-  it("runs shell.run via argv-only execFile without shell interpolation, returning non-zero exit code & truncation", async () => {
+  it("runs shell.run via normal shell with safely quoted args, returning non-zero exit code & truncation", async () => {
     const tmpWs = await fs.mkdtemp(path.join(os.tmpdir(), "spl-shell-test-"));
     try {
       const catalog = makeFullCatalog();
+      // Also test direct string shorthand shell command (e.g. `pwd`)
+      catalog.shell_profiles.show_pwd = {
+        command: "pwd",
+        cwd_root: "ws",
+        params_schema: { type: "object", properties: {}, required: [], additionalProperties: false },
+        env_allowlist: [],
+        timeout_ms: 5000,
+        max_stdout_bytes: 4096,
+        max_stderr_bytes: 4096,
+      };
       const src = `
-        fn main() -> { code: int, out: string, trunc: bool } {
+        fn main() -> { code: int, out: string, trunc: bool, pwd_code: int, pwd_nonempty: bool } {
           let r = shell.run("node_echo", { msg: "safe; echo INJECTED && rm -rf /", code: 3 });
-          return { code: r.exit_code, out: r.stdout, trunc: r.truncated };
+          let p = shell.run("show_pwd", {});
+          return { code: r.exit_code, out: r.stdout, trunc: r.truncated, pwd_code: p.exit_code, pwd_nonempty: len(str.trim(p.stdout)) > 0 };
         }
       `;
       const host = new HostRuntime({ catalog, fsRootMounts: { ws: tmpWs } });
       const trace = await runProgram({ source: src, catalog, dispatcher: host });
 
       assert.equal(trace.result.status, "ok");
-      const v = trace.result.value as { code: bigint; out: string; trunc: boolean };
+      const v = trace.result.value as { code: bigint; out: string; trunc: boolean; pwd_code: bigint; pwd_nonempty: boolean };
       assert.equal(v.code, 3n);
       assert.equal(v.trunc, true);
       assert.ok(v.out.includes('["safe; echo INJECTED'));
+      assert.equal(v.pwd_code, 0n);
+      assert.equal(v.pwd_nonempty, true);
     } finally {
       await fs.rm(tmpWs, { recursive: true, force: true });
     }

@@ -1,0 +1,13 @@
+[models]
+default = "gpt-6.1-terra"
+
+[decisions]
+classifier_default = "gpt-6-luna"
+
+[web]
+search = false
+fetch = []
+
+[shell.pwd]
+cmd = "pwd"
+cwd = "workspace"

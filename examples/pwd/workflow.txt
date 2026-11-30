@@ -1,0 +1,3 @@
+
+Answer how many directories are along absolute path to workspace.
+Log workspace absolute path.
