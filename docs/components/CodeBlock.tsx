@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import { Check, Copy } from "lucide-react";
 
-type Language = "spl" | "splb" | "bash" | "json" | "text";
+type Language = "spl" | "bash" | "json" | "text";
 
 interface Token {
   text: string;
@@ -83,49 +83,8 @@ function tokenizeSplLine(line: string): Token[] {
   return tokens;
 }
 
-function tokenizeSplbLine(line: string): Token[] {
-  const tokens: Token[] = [];
-  const dirMatch = /^(SPLB|CATALOG|CAPS|INPUTS|STATE|CONSTS|TYPES|SCHEMAS|FN|END)(\b.*)$/.exec(line);
-  if (dirMatch) {
-    tokens.push({ text: dirMatch[1], className: "font-bold text-red-600" });
-    if (dirMatch[2]) tokens.push({ text: dirMatch[2], className: "text-neutral-800" });
-    return tokens;
-  }
-
-  const insMatch = /^(\s*)(\d{4,}:)(\s+)([A-Z0-9_]+)(.*)$/.exec(line);
-  if (insMatch) {
-    tokens.push({ text: insMatch[1] });
-    tokens.push({ text: insMatch[2], className: "text-neutral-400" });
-    tokens.push({ text: insMatch[3] });
-    const op = insMatch[4];
-    const opClass = op.startsWith("EFF_")
-      ? "bg-red-50 px-1 font-bold text-red-700"
-      : op.startsWith("JMP") || op.startsWith("CALL") || op === "RET" || op.startsWith("TRY_")
-        ? "font-bold text-neutral-950"
-        : "font-medium text-neutral-800";
-    tokens.push({ text: op, className: opClass });
-    if (insMatch[5]) {
-      tokens.push({ text: insMatch[5], className: "text-neutral-600" });
-    }
-    return tokens;
-  }
-
-  const poolMatch = /^(\s*)(c\d+|t\d+|s\d+)(\s+)([IFSJ]\s+)?(.*)$/.exec(line);
-  if (poolMatch) {
-    tokens.push({ text: poolMatch[1] });
-    tokens.push({ text: poolMatch[2], className: "font-bold text-neutral-950" });
-    tokens.push({ text: poolMatch[3] });
-    if (poolMatch[4]) tokens.push({ text: poolMatch[4], className: "font-bold text-red-600" });
-    tokens.push({ text: poolMatch[5], className: "text-neutral-600" });
-    return tokens;
-  }
-
-  return [{ text: line, className: "text-neutral-800" }];
-}
-
 function tokenizeLine(line: string, lang: Language): Token[] {
   if (lang === "spl") return tokenizeSplLine(line);
-  if (lang === "splb") return tokenizeSplbLine(line);
   if (lang === "bash") {
     if (line.trimStart().startsWith("#")) return [{ text: line, className: "text-neutral-400 italic" }];
     return [{ text: line, className: "text-neutral-950" }];

@@ -91,7 +91,7 @@ export function InteractiveTranslator() {
   const [runResult, setRunResult] = useState<RunResponse | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Compile starter example immediately on mount so SPL Source + Bytecode are ready to inspect & run
+  // Check starter example immediately on mount so SPL Source + Audit are ready to inspect & run
   useEffect(() => {
     void compileSourceText(BASIC_EXAMPLE.starterSpl);
   }, []);
@@ -305,7 +305,7 @@ export function InteractiveTranslator() {
               className="inline-flex items-center justify-center gap-2 border border-neutral-950 bg-neutral-950 px-4 py-3 font-mono text-xs font-bold uppercase tracking-wider text-white transition hover:bg-white hover:text-neutral-950 disabled:opacity-50"
             >
               {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-3.5 w-3.5 fill-current" />}
-              {running ? "Running VM..." : "Run on VM"}
+              {running ? "Running..." : "Run Live"}
             </button>
           </div>
 
@@ -317,7 +317,7 @@ export function InteractiveTranslator() {
           </p>
         </div>
 
-        {/* Right Pane: SPL Source / Bytecode / Run Results */}
+        {/* Right Pane: SPL Source / Capabilities & AST / Run Results */}
         <div className="flex flex-col p-5 lg:col-span-7">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 pb-3">
             <div className="flex items-center gap-1">

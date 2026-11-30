@@ -1,10 +1,10 @@
 # Semantic Prompt Language (SPL) v5
 
-**SPL v5** is a CLI compiler and deterministic stack VM that turns **natural-language instructions** into verifiable, replayable bytecode where **the VM—not the LLM—owns control flow**.
+**SPL v5** is a CLI translator, static checker, and direct Node.js AST interpreter that turns **natural-language instructions** into readable, verifiable, replayable `.spl` programs where **the deterministic runtime—not the LLM—owns control flow**.
 
-You write plain-English workflow instructions + a compact `catalog.json` declaring what models, folders, web domains, commands, or tools the workflow may use. The `spl` CLI compiles your prose via **OpenAI Lark CFG constrained decoding** and a **bounded compile-repair loop** (streamed live with ANSI syntax coloring) into canonical UTF-8 stack bytecode (`SPLB 5`), pushing model calls down to typed leaf effects (`model.decide` and `model.ask<T>`).
+You write plain-English workflow instructions + a compact `catalog.json` declaring what models, folders, web domains, commands, or tools the workflow may use. The `spl` CLI translates your prose via **catalog-specialized OpenAI Lark CFG constrained decoding** and a **bounded check-repair loop** (streamed live with ANSI syntax coloring) into statically verified `.spl` source, then interprets its checked AST directly in Node.js while pushing model calls down to typed leaf effects (`model.decide` and `model.ask<T>`).
 
-See [SPEC.md](./SPEC.md) for the full normative specification.
+See [SPEC.md](./SPEC.md) for the language specification.
 
 ---
 
@@ -12,12 +12,12 @@ See [SPEC.md](./SPEC.md) for the full normative specification.
 
 ```text
 Natural-language prose (.txt) + catalog.json
-   │  spl translate: OpenAI Lark CFG constrained decoding + live syntax-colored stream
-   │                 + static type/capability checker + bounded compile-repair loop
+   │  spl translate: Catalog-specialized OpenAI Lark CFG decoding + live syntax-colored stream
+   │                 + static type/capability checker + bounded check-repair loop
    ▼
-Canonical UTF-8 Textual Stack Bytecode (.splb / SPLB 5)
+Verified SPL v5 Source (.spl)
    │  ═══════════════ DETERMINISM BOUNDARY ═══════════════
-   │  spl run: Deterministic Stack VM + sandboxed effects + WAL + transactional state
+   │  spl run: Direct Node.js AST Interpreter + sandboxed effects + WAL + transactional state
    ▼
 Result + Atomic Durable State Commit + Normative Trace (.json)
    │  spl replay --strict: 0-API-call offline verification
@@ -25,49 +25,47 @@ Result + Atomic Durable State Commit + Normative Trace (.json)
 Byte-identical Normative Trace (or REPLAY_DIVERGENCE trap)
 ```
 
-- **VM owns control flow:** Branching, exhaustive `switch`, `while`/`for` loops, recursion, `try`/`catch`, checked 64-bit `int`, finite `float`, and data transforms run deterministically inside the VM.
+- **Runtime owns control flow:** Branching, exhaustive `switch`, `while`/`for` loops, recursion, `try`/`catch`, `try?`, checked 64-bit `int`, finite `float`, and data transforms execute deterministically inside the AST interpreter.
 - **Models are typed leaf data effects:**
   - `model.decide`: Closed-set judgment via OpenAI logprob-scored softmax classifier with optional `min_confidence` thresholds and full probability vectors in the trace.
   - `model.ask<T>`: Plain text or strict JSON-Schema-constrained generation via OpenAI Responses API, runtime-validated against `T`.
-- **Byte-identical bytecode & strict offline replay:** Once compiled to `.splb`, identical `(bytecode, inputs, initial_state, limits, effect_log)` always reproduces the identical output, state commit, and normative trace.
+- **Auditable `.spl` artifacts & strict offline replay:** Once translated to `.spl`, identical `(source, catalog, inputs, initial_state, limits, effect_log)` always reproduces the identical output, state commit, and normative trace.
 - **Transactional durable state:** `state` variables commit atomically only on clean exit and roll back on any trap.
 
 ---
 
-## Under the Hood: Code Generation, Typechecking & VM Restrictions
+## Under the Hood: Code Generation, Typechecking & Runtime Restrictions
 
 ### How Code Generation Creates & Typechecks Translated SPL
 
-Translating natural language into verified bytecode is a **5-stage pipeline** that separates probabilistic synthesis (Stages 1–4) from deterministic compilation (Stage 5):
+Translating natural language into verified SPL is a **4-stage pipeline** that separates probabilistic synthesis from deterministic checking and AST execution:
 
-1. **Lark CFG Constrained Decoding (`grammar/spl_v5.lark`):**
-   `translateProseToSpl` sends your prose, an exact SPL v5 API/effect cheat-sheet, and a summary of allowed `catalog.json` entries to OpenAI's Responses API with a `custom` grammar tool (`syntax: "lark"`). OpenAI's `llguidance` Earley/DFA engine masks token logits at every generation step so the model **cannot** emit syntax errors, unclosed blocks, arbitrary JavaScript, or dynamic code execution.
+1. **Catalog-Specialized Lark CFG Constrained Decoding (`src/lark_grammar.ts`, `grammar/spl_v5.lark`):**
+   `translateProseToSpl` dynamically specializes SPL's Lark Context-Free Grammar to your `catalog.json`—locking allowed model/decision/shell profile literals, per-root read/write `fs.*` permissions and arities, `tool.*`/`mcp.*.*` names, and valid option keys—then sends it to OpenAI's Responses API (`syntax: "lark"`). OpenAI's `llguidance` engine masks token logits at every generation step so the model **cannot** emit syntax errors, invalid profiles/roots, arbitrary JavaScript, or dynamic code execution.
 2. **Deterministic Lexing & Parsing (`src/lexer.ts`, `src/parser.ts`):**
    The emitted code is lexed (UTF-8 without BOM, CRLF normalized, 64-bit signed integer literal bounds checked, finite float literals verified) and parsed into a typed AST. Entry points are normalized to `fn main()` (either explicit `fn main` or script-shorthand top-level statements lowered to `main`, never both).
 3. **Static Type Checking & Capability Verification (`src/checker.ts`):**
-   A Context-Free Grammar guarantees *syntax*, not *semantics*—so the static checker enforces every language and security invariant before any bytecode is emitted:
-   - **Strict types & numerics:** No implicit `int`/`float` coercion (must cast explicitly via `as float` / `as int`), bitwise ops and `%` restricted to `int`, recursive type aliases forbidden (`E_RECURSIVE_TYPE`), and general unions forbidden (only closed string literal unions `"a" | "b"` and `T?`).
-   - **Nullability & flow-sensitive narrowing:** Direct `.field` or `[i]` access on `T?` fails with `E_NULLABLE_ACCESS` unless narrowed via `if (x != null)` or early-exit `if (x == null) { return ...; }` (immutable bindings only), coalesced with `??`, or optional-chained with `?.`.
+   A Context-Free Grammar guarantees *syntax*, not *semantics*—so the static checker enforces every language and security invariant before anything runs:
+   - **Strict types & numerics:** No implicit `int`/`float` coercion (must cast explicitly via `as float` / `as int`), bitwise ops and `%` restricted to `int`, recursive type aliases forbidden (`E_RECURSIVE_TYPE`), and general unions forbidden (only closed string literal unions `"a" | "b"` and `T?`). Any non-void value widens directly into `json` fields such as `model.ask`'s `input` and `model.decide`'s `context`.
+   - **Nullability & flow-sensitive narrowing:** Direct `.field` or `[i]` access on `T?` fails with `E_NULLABLE_ACCESS` unless narrowed via `if (x != null)` or early-exit `if (x == null) { return ...; }` (immutable bindings only), coalesced with `??`, optional-chained with `?.`, or produced via `try? <expr>`.
    - **Control flow & purity:** `switch` over `bool` or string literal unions must be exhaustive (`E_NON_EXHAUSTIVE_SWITCH`); `let` bindings and `input`s are immutable unless declared `let mut`; non-void functions must return on every path (`E_MISSING_RETURN`); `state` initializers must be pure (no effects or input/state reads).
    - **Catalog & schema compliance:** Every profile/root name passed to `model.ask`, `model.decide`, `fs.*`, and `shell.run` MUST be a compile-time string literal present in `catalog.json` (with required `fs` permissions verified statically). Tool/shell args and returns are type-checked against catalog schemas, and `model.ask<T>` verifies `T` maps to OpenAI strict JSON Schema (`E_SCHEMA_NOT_STRICT`).
-4. **Bounded Compile-Repair Loop (`src/host/openai_adapter.ts`):**
-   If Stage 2 or 3 fails with `SplCompileError`, the translator feeds the structured compiler diagnostics (`code`, `span`, `message`, `expected`, `found`—including allowed option keys) back to the model and retries up to `--max-attempts` (default `3`), still constrained by the Lark CFG.
-5. **Deterministic Canonical Bytecode Emission (`src/compiler.ts`):**
-   Once static checks pass, **determinism starts**: the AST and canonical Signature Catalog compile into byte-identical UTF-8 `SPLB 5` bytecode containing `CATALOG <sha256>`, a sorted `CAPS [...]` capability manifest, first-encounter `CONSTS`/`SCHEMAS` pools, and zero algebraic rewrites (`x + 1` is never rewritten to `1 + x`).
+4. **Bounded Check-Repair Loop (`src/host/openai_adapter.ts`):**
+   If Stage 2 or 3 fails with `SplCompileError`, the translator feeds the structured diagnostics (`code`, `span`, `message`, `expected`, `found`—including allowed option keys) back to the model and retries up to `--max-attempts` (default `3`), still constrained by the catalog-specialized Lark CFG.
 
-### How the Stack VM Enforces Restrictions
+### How the Node.js AST Interpreter Enforces Restrictions
 
-The VM (`src/vm.ts`) treats compiled bytecode and external effect responses as **mutually untrusted** and enforces 5 concentric restriction layers:
+The AST interpreter (`src/interpreter.ts`) treats `.spl` programs and external effect responses as **mutually untrusted** and enforces 5 concentric restriction layers:
 
 | Layer | Enforcement Point | What Happens on Violation |
 |---|---|---|
-| **1. Load-Time Gate** | Before PC `0000` | Verifies `CATALOG <sha256>` matches the host catalog, every entry in `CAPS [...]` is authorized, and all `inputs` + `initial_state` pass runtime type validation. Rejects load on any mismatch. |
-| **2. Deterministic Logical Limits** | Every opcode & allocation | Charges deterministic integer counters for `max_steps` (+1 per 64 items/code-points on deep ops), `max_call_depth`, `max_operand_stack`, `max_memory_bytes` (GC-independent formula: `8B` primitives, `16B + utf8` strings, `24B + sum` containers), `max_state_bytes`, `max_effects_total`, and `max_effects_by_kind`. Traps immediately with **uncatchable** `LIMIT_EXCEEDED`. |
-| **3. Numeric & Memory Safety** | Arithmetic, bitwise, indexing | Checked signed 64-bit `BigInt` traps `NUM_OVERFLOW` / `DIV_BY_ZERO`; shifts outside `0..63` trap `SHIFT_OUT_OF_RANGE`; `NaN`/`±Infinity` trap `FLOAT_NON_FINITE` (`-0.0 → 0.0`); OOB list/string access traps `INDEX_OUT_OF_BOUNDS`. All containers use pure value semantics (copy-on-mutation, zero aliasing). |
-| **4. Sandboxed Effects & Boundary Validation** | `EFF_*` instructions | Host adapters enforce virtual FS roots + `realpath` symlink/traversal blocking, argv-only `execFile` (`shell: false`), SSRF private-IP + domain/redirect/byte limits on `web.fetch`, and tool timeouts. Every returned payload is runtime-validated against its declared SPL schema *before* pushing onto the VM stack. Failures raise a **catchable** `Error` (`MODEL_SCHEMA_ERROR`, `POLICY_DENIED`, `TOOL_ERROR`, etc.). |
-| **5. Transactional State & Strict Replay** | Run commit & replay | `state` writes stage in memory and commit atomically **only** on clean return from `main`; any trap rolls back (`final_state: null`). During replay, any byte difference in `(seq, kind, target, canonical_args)` hard-traps with **uncatchable** `REPLAY_DIVERGENCE`. |
+| **1. Pre-Run Static Gate** | Before `main()` starts | Parses and runs `checkSource(source, catalog)` verifying types, catalog permissions, optional host capability allowlist, and closed-schema validation of all `inputs` + `initial_state`. Rejects execution on any mismatch. |
+| **2. Deterministic Logical Limits** | Every statement, expression & allocation | Charges deterministic integer counters for `max_steps` (+1 per 64 items/code-points on deep ops), `max_call_depth`, `max_memory_bytes` (GC-independent formula: `8B` primitives, `16B + utf8` strings, `24B + sum` containers), `max_state_bytes`, `max_effects_total`, and `max_effects_by_kind`. Traps immediately with **uncatchable** `LIMIT_EXCEEDED`. |
+| **3. Numeric & Value Safety** | Arithmetic, bitwise, indexing, mutation | Checked signed 64-bit `BigInt` traps `NUM_OVERFLOW` / `DIV_BY_ZERO`; shifts outside `0..63` trap `SHIFT_OUT_OF_RANGE`; `NaN`/`±Infinity` trap `FLOAT_NON_FINITE` (`-0.0 → 0.0`); OOB list/string access traps `INDEX_OUT_OF_BOUNDS`. All containers use pure value semantics (copy-on-mutation, zero aliasing). |
+| **4. Sandboxed Effects & Boundary Validation** | Every effect expression | Host adapters enforce virtual FS roots + `realpath` symlink/traversal blocking, argv-only `execFile` (`shell: false`), SSRF private-IP + domain/redirect/byte limits on `web.fetch`, and tool timeouts. Every returned payload is runtime-validated against its declared SPL schema *before* entering program state. Failures raise a **catchable** `Error` (`MODEL_SCHEMA_ERROR`, `POLICY_DENIED`, `TOOL_ERROR`, etc.). |
+| **5. Transactional State & Strict Replay** | Run commit & replay | `state` writes stage in memory and commit atomically **only** on clean return from `main`; any trap rolls back (`final_state: null`) and reports the exact `trap_fn` and 1-based `trap_line`. During replay, any byte difference in `(seq, kind, target, canonical_args)` hard-traps with **uncatchable** `REPLAY_DIVERGENCE`. |
 
-> **Catchable `Error` vs. Uncatchable VM Trap:** `try { ... } catch (err) { ... }` can catch recoverable external/effect failures (`MODEL_SCHEMA_ERROR`, `MODEL_OUTPUT_TRUNCATED`, `POLICY_DENIED`, `FS_NOT_FOUND`, `TOOL_ERROR`, `JSON_PARSE_ERROR`, `CAST_ERROR`) so workflows can retry or fall back gracefully. VM security and resource traps (`LIMIT_EXCEEDED`, `NUM_OVERFLOW`, `DIV_BY_ZERO`, `FLOAT_NON_FINITE`, `SHIFT_OUT_OF_RANGE`, `INDEX_OUT_OF_BOUNDS`, `REPLAY_DIVERGENCE`) **can never be caught**—generated code can never bypass budgets or replay integrity.
+> **Catchable `Error` vs. Uncatchable Runtime Trap:** `try { ... } catch (err) { ... }` and `try? <expr>` can catch recoverable external/effect failures (`MODEL_SCHEMA_ERROR`, `MODEL_OUTPUT_TRUNCATED`, `POLICY_DENIED`, `FS_NOT_FOUND`, `TOOL_ERROR`, `JSON_PARSE_ERROR`, `CAST_ERROR`) so workflows can retry or fall back gracefully. Runtime security and resource traps (`LIMIT_EXCEEDED`, `NUM_OVERFLOW`, `DIV_BY_ZERO`, `FLOAT_NON_FINITE`, `SHIFT_OUT_OF_RANGE`, `INDEX_OUT_OF_BOUNDS`, `REPLAY_DIVERGENCE`) **can never be caught**—generated code can never bypass budgets or replay integrity.
 
 ---
 
@@ -238,8 +236,8 @@ Run the git_status shell profile with no path filter. If exit_code is 0 and stdo
 
 **Step 3 — Run with `--mount` so the profile's `cwd` resolves safely:**
 ```bash
-spl translate check_repo.txt -c catalog.json -o check_repo.splb
-spl run check_repo.splb -c catalog.json --mount workspace=.
+spl translate check_repo.txt -c catalog.json -o check_repo.spl
+spl run check_repo.spl -c catalog.json --mount workspace=.
 ```
 
 ---
@@ -287,9 +285,9 @@ export async function lookup_sku({ sku }) {
 
 **Step 3 — Pass `--js-tools` when running:**
 ```bash
-spl run workflow.splb -c catalog.json --js-tools ./my_tools.mjs --inputs inputs.json
+spl run workflow.spl -c catalog.json --js-tools ./my_tools.mjs --inputs inputs.json
 ```
-- Arguments are deep-cloned before calling your handler so tools cannot mutate VM state.
+- Arguments are deep-cloned before calling your handler so tools cannot mutate interpreter state.
 - Return values are strictly validated against `returns`; invalid outputs raise a catchable `TOOL_SCHEMA_ERROR`, and thrown errors raise `TOOL_ERROR`.
 - Outcomes are recorded in the effect log, so `spl replay --strict` replays your workflow offline without re-running the JS tool.
 
@@ -297,7 +295,7 @@ spl run workflow.splb -c catalog.json --js-tools ./my_tools.mjs --inputs inputs.
 
 ### 3. External Stdio & HTTP Server MCPs (`mcp.<server>.<tool>`)
 
-SPL separates **tool type signatures** (in `catalog.json`, hashed into `catalog_sha256` for deterministic compilation) from **server transport & credentials** (in `mcp_servers.json`, passed at runtime via `--mcp-config` so swapping dev/prod endpoints or tokens never invalidates compiled `.splb` bytecode!).
+SPL separates **tool type signatures** (in `catalog.json`, hashed into `catalog_sha256` for deterministic checking and replay) from **server transport & credentials** (in `mcp_servers.json`, passed at runtime via `--mcp-config` so swapping dev/prod endpoints or tokens never invalidates verified `.spl` programs!).
 
 **Step 1 — Declare the MCP tool signatures in `catalog.json`:**
 ```json
@@ -349,8 +347,8 @@ Uses the standard `"mcpServers"` format (compatible with Claude Desktop, Cursor,
 
 **Step 3 — Run with `--mcp-config`:**
 ```bash
-spl translate triage.txt -c catalog.json -o triage.splb
-spl run triage.splb -c catalog.json --mcp-config examples/mcp_servers.json --inputs inputs.json
+spl translate triage.txt -c catalog.json -o triage.spl
+spl run triage.spl -c catalog.json --mcp-config examples/mcp_servers.json --inputs inputs.json
 ```
 
 *(For local mocks or custom programmatic MCP bridges, you can also pass `--mcp-module ./my_mcp_bridge.mjs` exporting `export default async function(server, tool, args) { ... }`.)*
@@ -367,39 +365,38 @@ spl init
 
 Creates a minimal 10-line `catalog.json` and starter `workflow.txt` in the current directory. When `./catalog.json` exists, `-c` is optional—the CLI detects it automatically.
 
-### 2. Compile Natural Language to Bytecode (`spl translate`)
+### 2. Translate Natural Language to Verified SPL (`spl translate`)
 
 ```bash
 spl translate examples/02_invoice_extraction.txt \
   -c examples/catalog.json \
   -m gpt-6-luna \
-  --emit-source invoice.spl \
-  -o invoice.splb
+  -o invoice.spl
 ```
 
 - **Live colorized streaming:** Generated SPL code streams live to `stderr` with line numbers, pretty indentation, and ANSI syntax coloring (disable with `--no-stream` or `-q`).
-- **Bounded compile-repair loop:** If the static checker catches any type, nullability, or capability error, structured diagnostics are automatically fed back to the model up to `--max-attempts` (default `3`).
+- **Bounded check-repair loop:** If the static checker catches any type, nullability, or capability error, structured diagnostics are automatically fed back to the model up to `--max-attempts` (default `3`).
 - **Stdin support:** Pipe prose directly with `-`:
   ```bash
-  echo "Take integer n and return n * 2." | spl translate - -o double.splb
+  echo "Take integer n and return n * 2." | spl translate - -o double.spl
   ```
 
-### 3. Audit Compiled Bytecode (`spl inspect`)
+### 3. Audit Verified SPL (`spl inspect` & `spl check`)
 
-Inspect the exact `bytecode_sha256`, `catalog_sha256`, required capabilities (`CAPS`), declared inputs, durable state, and functions before running anything:
+Inspect the exact `source_sha256`, `catalog_sha256`, required capabilities, declared inputs, durable state, and functions before running anything:
 
 ```bash
-spl inspect invoice.splb
-spl inspect invoice.splb --disasm   # include full SPLB 5 disassembly
-spl inspect invoice.splb --json     # machine-readable JSON report
+spl inspect invoice.spl -c examples/catalog.json
+spl inspect invoice.spl -c examples/catalog.json --json   # machine-readable JSON report
+spl check invoice.spl -c examples/catalog.json            # static type & capability check only
 ```
 
 ### 4. Passing Inputs (`-i`, `--arg`, `--input-json`)
 
-Before running a compiled `.splb`, check what inputs it expects with `spl inspect`:
+Before running a `.spl` program, check what inputs it expects with `spl inspect`:
 
 ```bash
-spl inspect ticket.splb
+spl inspect ticket.spl -c examples/catalog.json
 # Inputs (1):
 #   ticket: {id:int,text:string}  [required]
 ```
@@ -420,22 +417,22 @@ Create a JSON object whose top-level keys match the declared `input` names (see 
 ```
 
 ```bash
-spl run ticket.splb -c examples/catalog.json -i examples/01_ticket_inputs.json
+spl run ticket.spl -c examples/catalog.json -i examples/01_ticket_inputs.json
 ```
 
 #### Option B: Typed `--arg key=value` Flags (Repeatable) — *Best for primitives & quick overrides*
 
-Values are **automatically coerced** using the bytecode's declared `INPUTS` types (no JSON quoting needed for strings, ints, floats, bools, or `null`):
+Values are **automatically coerced** using the program's declared `input` types (no JSON quoting needed for strings, ints, floats, bools, or `null`):
 
 ```bash
 # Strings, integers, floats, booleans, and null
-spl run routing.splb -c examples/catalog.json \
+spl run routing.spl -c examples/catalog.json \
   --arg customer_id="cust_pro_42" \
   --arg refund_cents=4500 \
   --arg reason="Duplicate invoice"
 
 # Override a single field from a base JSON fixture
-spl run research.splb -c examples/catalog.json \
+spl run research.spl -c examples/catalog.json \
   -i examples/03_research_inputs.json \
   --arg out_file="custom_report.md"
 ```
@@ -444,7 +441,7 @@ spl run research.splb -c examples/catalog.json \
 
 ```bash
 # bash / zsh
-spl run ticket.splb -c examples/catalog.json --input-json '{"ticket":{"id":42,"text":"Charged twice"}}'
+spl run ticket.spl -c examples/catalog.json --input-json '{"ticket":{"id":42,"text":"Charged twice"}}'
 ```
 
 > **Windows PowerShell tip:** PowerShell 5.1 strips unescaped inner double quotes in native argv strings—use `-i inputs.json` for nested JSON objects, or `--arg key="value"` for strings/numbers/booleans.
@@ -455,13 +452,13 @@ spl run ticket.splb -c examples/catalog.json --input-json '{"ticket":{"id":42,"t
 - All inputs are strictly validated against their SPL types before execution starts (closed records reject unknown fields, `int` enforces signed 64-bit bounds, `float` must be finite).
 - **Inputs vs. Durable State:** Inputs (`-i` / `--arg`) are immutable per-run parameters; durable state (`-s state.json --commit-state`) persists across runs and commits atomically on clean completion.
 
-### 5. Execute Bytecode (`spl run`)
+### 5. Run SPL Directly (`spl run`)
 
-Pass inputs from a JSON file (`-i` / `--inputs`), inline JSON (`--input-json`), or typed `--arg key=value` flags (auto-coerced to the bytecode's declared `INPUTS` types—no shell JSON quoting headaches):
+Pass inputs from a JSON file (`-i` / `--inputs`), inline JSON (`--input-json`), or typed `--arg key=value` flags (auto-coerced to the program's declared `input` types—no shell JSON quoting headaches):
 
 ```bash
 # Using an inputs file + durable transactional state + WAL + trace output
-spl run ticket.splb \
+spl run ticket.spl \
   -c examples/catalog.json \
   -i examples/01_ticket_inputs.json \
   -s state.json --commit-state \
@@ -469,12 +466,12 @@ spl run ticket.splb \
   --trace-out trace.json
 
 # Using typed --arg flags directly
-spl run invoice.splb \
+spl run invoice.spl \
   -c examples/catalog.json \
   --arg raw_document="Invoice from Acme Corp: $155 USD"
 
 # Mount virtual FS roots and load JS / MCP tool modules
-spl run routing.splb \
+spl run routing.spl \
   -c examples/catalog.json \
   -i examples/04_refund_inputs.json \
   --mount workspace=. \
@@ -492,10 +489,10 @@ Output is colorized and human-readable on a TTY, and switches automatically to p
 
 ```bash
 # Verify byte-identical normative trace offline (0 API calls; traps on REPLAY_DIVERGENCE)
-spl replay ticket.splb --trace trace.json --strict
+spl replay ticket.spl -c examples/catalog.json --trace trace.json --strict
 
 # Resume a crashed run from its append-only WAL
-spl replay ticket.splb \
+spl replay ticket.spl \
   --wal run.wal.jsonl \
   -c examples/catalog.json \
   -i examples/01_ticket_inputs.json \
@@ -519,12 +516,12 @@ All examples in `examples/` are plain natural-language `.txt` workflows paired w
 
 ## VS Code Extension & Docs Website
 
-- **VS Code Syntax Highlighting (`.spl` & `.splb`):**
+- **VS Code Syntax Highlighting (`.spl`):**
   ```bash
   npm run install:vscode      # auto-detects VS Code, Cursor, Antigravity, Windsurf
   npm run uninstall:vscode
   ```
-- **Interactive Documentation & Translator Website (`docs/` — Next.js + Vercel):**
+- **Interactive Documentation & Playground Website (`docs/` — Next.js + Vercel):**
   ```bash
   npm --prefix docs run dev   # http://localhost:3000
   ```
@@ -539,8 +536,8 @@ Run `spl <command> --help` for detailed flags and examples.
 | Command | Summary |
 |---|---|
 | `spl init [dir] [--force]` | Scaffold starter `catalog.json` and `workflow.txt` |
-| `spl translate <prose.txt\|-> [-c cat.json] [-m model] [--temperature n] [--max-attempts 3] [-o out.splb] [--emit-source out.spl] [--no-stream]` | Compile natural language to `SPLB 5` bytecode via OpenAI Lark CFG + live syntax-colored streaming |
-| `spl inspect <file.splb> [--disasm] [--json]` | Audit bytecode SHA-256, catalog digest, capabilities, inputs, state, and disassembly |
-| `spl compile <file.spl\|-> [-c cat.json] [-o out.splb]` | Compile existing `.spl` source directly to `SPLB 5` bytecode |
-| `spl run <file.splb\|.spl\|.txt> [-c cat] [-i inputs.json] [--arg k=v]... [-s state.json] [--commit-state] [--mount root=dir]... [--js-tools mod.mjs] [--mcp-module mod.mjs] [--wal wal.jsonl] [--trace-out trace.json] [--json\|--result-only]` | Execute bytecode (or auto-translate `.txt`) on the deterministic VM |
-| `spl replay <file.splb> -t <trace.json> [--strict] [--wal wal.jsonl]` | Strictly verify a trace offline or resume from a WAL |
+| `spl translate <prose.txt\|-> [-c cat.json] [-m model] [--temperature n] [--max-attempts 3] [-o out.spl] [--no-stream]` | Translate natural language to verified `.spl` source via catalog-specialized OpenAI Lark CFG + live syntax-colored streaming |
+| `spl inspect <file.spl> [-c cat.json] [--json]` | Audit source SHA-256, catalog digest, capabilities, inputs, state, and functions |
+| `spl check <file.spl\|-> [-c cat.json]` | Parse and statically type/capability-check an `.spl` file without executing |
+| `spl run <file.spl\|.txt> [-c cat] [-i inputs.json] [--arg k=v]... [-s state.json] [--commit-state] [--mount root=dir]... [--js-tools mod.mjs] [--mcp-config file.json] [--mcp-module mod.mjs] [--wal wal.jsonl] [--trace-out trace.json] [--json\|--result-only]` | Directly interpret `.spl` AST (or auto-translate `.txt`) in Node.js |
+| `spl replay <file.spl> [-c cat.json] -t <trace.json> [--strict] [--wal wal.jsonl]` | Strictly verify a trace offline or resume from a WAL |

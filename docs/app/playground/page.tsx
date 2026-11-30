@@ -3,9 +3,9 @@ import { ArrowLeft } from "lucide-react";
 import { InteractiveTranslator } from "@/components/InteractiveTranslator";
 
 export const metadata = {
-  title: "SPL v5 Playground — Translate Natural Language to Bytecode",
+  title: "SPL v5 Playground — Translate Natural Language to Verified SPL",
   description:
-    "Interactive SPL v5 playground powered by gpt-6-luna Lark CFG, live web search & fetch, canonical SPLB 5 bytecode, and deterministic VM strict replay.",
+    "Interactive SPL v5 playground powered by gpt-6-luna Lark CFG, live web search & fetch, direct Node.js AST interpretation, and deterministic strict replay.",
 };
 
 export default function PlaygroundPage() {
@@ -26,10 +26,10 @@ export default function PlaygroundPage() {
             </h1>
             <p className="mt-2 max-w-2xl text-sm text-neutral-600">
               Write plain-English workflow instructions, translate live via{" "}
-              <code className="font-semibold text-neutral-950">gpt-6-luna</code> Lark CFG, inspect generated{" "}
-              <code className="font-semibold text-neutral-950">.spl</code> and canonical{" "}
-              <code className="font-semibold text-neutral-950">SPLB 5</code> bytecode, and execute on the deterministic
-              stack VM with live <code className="font-semibold text-neutral-950">web.search</code> &amp;{" "}
+              <code className="font-semibold text-neutral-950">gpt-6-luna</code> catalog-specialized Lark CFG, inspect
+              the statically verified <code className="font-semibold text-neutral-950">.spl</code> source &amp;
+              capabilities, and interpret the AST directly in Node.js with live{" "}
+              <code className="font-semibold text-neutral-950">web.search</code> &amp;{" "}
               <code className="font-semibold text-neutral-950">web.fetch</code>.
             </p>
           </div>

@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { ArrowRight, Github, Play } from "lucide-react";
 import { CodeBlock } from "@/components/CodeBlock";
-import { PipelineDiagram, VmSecurityDiagram } from "@/components/Diagrams";
+import { PipelineDiagram, RuntimeSecurityDiagram } from "@/components/Diagrams";
 
 const PROSE_WALKTHROUGH = `Take a refund ticket input (id: int, text: string) and keep a persistent counter approved_count starting at 0.
 Use classifier_default to classify the ticket as "approve" or "reject" with min_confidence 0.8.
@@ -14,17 +14,17 @@ const CATALOG_WALKTHROUGH = `{
   "decisions": { "classifier_default": "gpt-4.1-mini" }
 }`;
 
-const CLI_WALKTHROUGH = `# Compile natural language -> checksummed SPLB 5 bytecode (streams live colorized SPL)
-spl translate ticket.txt -c catalog.json -o ticket.splb
+const CLI_WALKTHROUGH = `# Translate natural language -> verified SPL source (streams live colorized SPL)
+spl translate ticket.txt -c catalog.json -o ticket.spl
 
-# Audit SHA-256, exact capabilities (CAPS), inputs, and durable state before running
-spl inspect ticket.splb
+# Audit source SHA-256, exact capabilities, inputs, and durable state before running
+spl inspect ticket.spl -c catalog.json
 
-# Execute on the deterministic VM with transactional state & trace recording
-spl run ticket.splb -c catalog.json -i ticket_inputs.json -s state.json --commit-state --trace-out trace.json
+# Interpret the checked AST directly in Node.js with transactional state & trace recording
+spl run ticket.spl -c catalog.json -i ticket_inputs.json -s state.json --commit-state --trace-out trace.json
 
 # Verify byte-identical execution offline (0 API calls; traps on REPLAY_DIVERGENCE)
-spl replay ticket.splb --trace trace.json --strict`;
+spl replay ticket.spl -c catalog.json --trace trace.json --strict`;
 
 const QUICKSTART_CLI = `git clone https://github.com/dgawlik/semantic-prompt-language.git
 cd semantic-prompt-language
@@ -34,14 +34,14 @@ npm link
 # Scaffold a starter catalog.json and workflow.txt
 spl init
 
-# Optional: install VS Code syntax highlighting for .spl & .splb
+# Optional: install VS Code syntax highlighting for .spl
 npm run install:vscode`;
 
 const COMPARISON_ROWS = [
   {
     dim: "Control flow",
     agent: "Model decides next step at runtime",
-    spl: "Stack VM executes compiled bytecode deterministically",
+    spl: "Node.js AST interpreter executes statically verified SPL deterministically",
   },
   {
     dim: "Model outputs",
@@ -51,12 +51,12 @@ const COMPARISON_ROWS = [
   {
     dim: "Permissions",
     agent: "Ambient access to all registered tools",
-    spl: "Static CAPS manifest + SHA-256 CATALOG hash verified before PC 0000",
+    spl: "Static capability audit + SHA-256 catalog hash verified before execution starts",
   },
   {
     dim: "Reproducibility",
     agent: "Non-deterministic; hard to debug",
-    spl: "Byte-identical SPLB 5 compilation & strict offline trace replay",
+    spl: "SHA-256-addressed .spl source & strict offline trace replay",
   },
   {
     dim: "Failure & state",
@@ -74,12 +74,12 @@ const FEATURES = [
   {
     num: "02",
     title: "Leaf Decision & Generation APIs",
-    body: "model.decide runs logprob-scored softmax classification with min_confidence thresholds; model.ask<T> enforces plain text or strict JSON Schema validation at the VM boundary.",
+    body: "model.decide runs logprob-scored softmax classification with min_confidence thresholds; model.ask<T> enforces plain text or strict JSON Schema validation at the runtime boundary.",
   },
   {
     num: "03",
-    title: "Multi-Step Checksummed Compilation",
-    body: "Compile once into human-readable, canonical SPLB 5 bytecode (CATALOG sha256, CAPS manifest) and run repeatedly across environments with content-addressed SHA-256 verification.",
+    title: "Direct Verified AST Execution",
+    body: "Translate once into readable, statically verified .spl source (with catalog-specialized Lark CFG) and interpret the checked AST directly in Node.js with SHA-256 integrity.",
   },
   {
     num: "04",
@@ -105,7 +105,7 @@ const USE_CASES = [
   },
   {
     title: "Strict Document Extraction",
-    body: "Extract typed records with bounded try/catch retries and compute totals with checked 64-bit integer arithmetic inside the VM.",
+    body: "Extract typed records with bounded try/catch or try? retries and compute totals with checked 64-bit integer arithmetic inside the interpreter.",
   },
   {
     title: "Auditable Code & Security Reviews",
@@ -135,13 +135,14 @@ export default function LandingPage() {
           <h1 className="max-w-4xl text-4xl font-black tracking-tight text-neutral-950 sm:text-6xl sm:leading-[1.03]">
             Semantic Prompt Language.
             <br />
-            <span className="text-red-600">The VM owns control flow.</span>
+            <span className="text-red-600">The runtime owns control flow.</span>
           </h1>
 
           <p className="mt-6 max-w-2xl text-base leading-relaxed text-neutral-700 sm:text-lg">
-            SPL converts plain-English workflows into minimal, human-readable bytecode executed on a deterministic
-            stack VM. Model calls are pushed down to explicit, schema-validated leaf effects, so every compiled
-            workflow is <strong className="font-semibold text-neutral-950">auditable, sandboxed, and strictly replayable.</strong>
+            SPL converts plain-English workflows into readable, statically verified{" "}
+            <code className="font-semibold text-neutral-950">.spl</code> programs interpreted directly in Node.js.
+            Model calls are pushed down to explicit, schema-validated leaf effects, so every workflow is{" "}
+            <strong className="font-semibold text-neutral-950">auditable, sandboxed, and strictly replayable.</strong>
           </p>
 
           <div className="mt-9 flex flex-wrap items-center gap-3">
@@ -182,7 +183,7 @@ export default function LandingPage() {
             <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950 sm:text-3xl">How It Works</h2>
           </div>
           <p className="font-mono text-xs text-neutral-500">
-            Natural Language → Lark CFG → Static Check → SPLB 5 → Stack VM
+            Natural Language → Lark CFG → Static Check → Verified .spl → Node.js AST Interpreter
           </p>
         </div>
 
@@ -197,18 +198,18 @@ export default function LandingPage() {
             },
             {
               n: "2",
-              t: "Constrained Lark CFG",
-              d: "OpenAI llguidance masks token logits with SPL's Context-Free Grammar, guaranteeing syntactically valid code—never arbitrary JS or eval().",
+              t: "Catalog-Specialized Lark CFG",
+              d: "OpenAI llguidance masks token logits with SPL's Context-Free Grammar specialized to your catalog—locking profiles, FS roots, and option keys at decode time.",
             },
             {
               n: "3",
-              t: "Static Check & SPLB 5",
-              d: "Typechecker verifies strict types, nullability, exhaustiveness, and catalog permissions (with a bounded compile-repair loop), emitting byte-identical bytecode.",
+              t: "Static Type & Caps Check",
+              d: "Typechecker verifies strict types, nullability, exhaustiveness, and catalog permissions (with a bounded check-repair loop), producing a readable .spl artifact.",
             },
             {
               n: "4",
-              t: "Stack VM & Strict Replay",
-              d: "Verifies catalog SHA-256 & CAPS at load time, enforces logical limits, validates every effect payload, commits state atomically, and records replay traces.",
+              t: "AST Interpreter & Replay",
+              d: "Interprets the checked AST directly in Node.js with logical limits, runtime schema checks, atomic state commits, and zero-API-call strict offline replay.",
             },
           ].map((step) => (
             <div key={step.n} className="border border-neutral-950 bg-white p-5">
@@ -269,7 +270,7 @@ export default function LandingPage() {
               03 / 30-Second Walkthrough
             </div>
             <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950 sm:text-3xl">
-              From Prose to Bytecode
+              From Prose to Verified SPL
             </h2>
           </div>
           <Link
@@ -287,7 +288,7 @@ export default function LandingPage() {
             <CodeBlock code={CATALOG_WALKTHROUGH} language="json" title="2. catalog.json (Minimal Permissions)" />
           </div>
           <div className="lg:col-span-7">
-            <CodeBlock code={CLI_WALKTHROUGH} language="bash" title="3. Compile, Inspect, Run & Strict Replay" />
+            <CodeBlock code={CLI_WALKTHROUGH} language="bash" title="3. Translate, Inspect, Run & Strict Replay" />
           </div>
         </div>
       </section>
@@ -300,16 +301,16 @@ export default function LandingPage() {
               04 / Security &amp; Trust Model
             </div>
             <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950 sm:text-3xl">
-              Catchable External Errors vs. Uncatchable VM Traps
+              Catchable External Errors vs. Uncatchable Runtime Traps
             </h2>
           </div>
 
-          <VmSecurityDiagram />
+          <RuntimeSecurityDiagram />
 
           <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2">
             <div className="border border-neutral-950 bg-white p-5">
               <div className="font-mono text-xs font-bold uppercase tracking-wider text-neutral-950">
-                Catchable Inside SPL (try / catch)
+                Catchable Inside SPL (try / catch &amp; try?)
               </div>
               <p className="mt-2 text-xs leading-relaxed text-neutral-600">
                 Network errors, <code className="font-semibold text-neutral-950">POLICY_DENIED</code>,{" "}
@@ -322,7 +323,7 @@ export default function LandingPage() {
             </div>
             <div className="border border-red-600 bg-red-50 p-5">
               <div className="font-mono text-xs font-bold uppercase tracking-wider text-red-700">
-                Uncatchable VM Traps (Immediate Halt + Rollback)
+                Uncatchable Runtime Traps (Immediate Halt + Rollback)
               </div>
               <p className="mt-2 text-xs leading-relaxed text-red-950">
                 <code className="font-semibold">LIMIT_EXCEEDED</code>, <code className="font-semibold">NUM_OVERFLOW</code>,{" "}
