@@ -945,13 +945,18 @@ class Checker {
           );
           return finish(makeList(T_JSON));
         }
-        const elemExpected = unwrapExp?.kind === "list" ? unwrapExp.elem : undefined;
+        const elemExpected =
+          unwrapExp?.kind === "list"
+            ? unwrapExp.elem
+            : unwrapExp?.kind === "json"
+              ? T_JSON
+              : undefined;
         let elemType = this.checkExpr(expr.items[0], scope, elemExpected);
-        if (elemExpected && this.isExprAssignable(expr.items[0], elemType, elemExpected)) {
+        if (unwrapExp?.kind === "list" && elemExpected && this.isExprAssignable(expr.items[0], elemType, elemExpected)) {
           elemType = elemExpected;
         }
         for (let i = 1; i < expr.items.length; i++) {
-          const it = this.checkExpr(expr.items[i], scope, elemType);
+          const it = this.checkExpr(expr.items[i], scope, unwrapExp?.kind === "json" ? T_JSON : elemType);
           if (!this.isExprAssignable(expr.items[i], it, elemType)) {
             if (elemType.kind === "null" && it.kind !== "void") {
               elemType = makeNullable(it);
@@ -959,6 +964,8 @@ class Checker {
               elemType = makeNullable(elemType);
             } else if (isAssignable(elemType, it)) {
               elemType = it;
+            } else if (unwrapExp?.kind === "json" && elemType.kind !== "void" && it.kind !== "void") {
+              elemType = T_JSON;
             } else {
               this.err(
                 "E_TYPE_MISMATCH",
@@ -1019,7 +1026,8 @@ class Checker {
         const fields: Array<{ name: string; type: SplType }> = [];
         for (const e of expr.entries) {
           const ef = expectedFieldMap.get(e.key);
-          const vt = this.checkExpr(e.value, scope, ef);
+          const fieldExpected = ef ?? (unwrapExp?.kind === "json" ? T_JSON : undefined);
+          const vt = this.checkExpr(e.value, scope, fieldExpected);
           if (vt.kind === "void") {
             this.err("E_INVALID_TYPE", `Record field '${e.key}' cannot have void value`, e.value.span);
           }
@@ -1200,6 +1208,16 @@ class Checker {
           expr.span
         );
         return finish(target, { castKind: "noop" });
+      }
+
+      case "try_opt": {
+        const innerExpected = expected?.kind === "nullable" ? expected.inner : expected;
+        const innerT = this.checkExpr(expr.expr, scope, innerExpected);
+        if (innerT.kind === "void") {
+          this.err("E_INVALID_TYPE", "try? cannot wrap a void expression", expr.span);
+          return finish(T_NULL);
+        }
+        return finish(makeNullable(innerT));
       }
 
       case "prop_access": {

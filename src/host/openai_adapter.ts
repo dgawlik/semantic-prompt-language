@@ -10,9 +10,9 @@ import {
   canonicalJsonStringify,
   normalizeFloat,
 } from "../canonical.js";
-import { CompileResult, compileSource } from "../compiler.js";
+import { CheckResult, EffectDispatchResult, checkSource } from "../interpreter.js";
+import { buildCatalogLarkGrammar } from "../lark_grammar.js";
 import { JsonSchema, SplCompileError, SplDiagnostic } from "../types.js";
-import { EffectDispatchResult } from "../vm.js";
 
 export interface ResponseStreamEventLike {
   type: string;
@@ -382,7 +382,7 @@ export type TranslateProgressEvent =
   | { type: "code_delta"; attempt: number; delta: string }
   | { type: "attempt_end"; attempt: number; source: string }
   | { type: "repair"; attempt: number; maxAttempts: number; diagnostics: SplDiagnostic[] }
-  | { type: "compiled"; attempt: number; sha256: string; capabilities: string[] };
+  | { type: "checked"; attempt: number; sha256: string; capabilities: string[] };
 
 export interface TranslateOptions {
   prose: string;
@@ -400,7 +400,7 @@ export interface TranslateOptions {
 
 export interface TranslateResult {
   source: string;
-  compiled: CompileResult;
+  checked: CheckResult;
   attempts: number;
   diagnosticsHistory: SplDiagnostic[][];
 }
@@ -411,7 +411,7 @@ export interface TranslateResult {
  */
 export async function translateProseToSpl(opts: TranslateOptions): Promise<TranslateResult> {
   const maxAttempts = opts.maxAttempts ?? 3;
-  const grammar = opts.larkGrammar ?? loadSplV5LarkGrammar();
+  const grammar = opts.larkGrammar ?? buildCatalogLarkGrammar(opts.catalog);
   const diagnosticsHistory: SplDiagnostic[][] = [];
 
   const catalogSummary = canonicalJsonStringify({
@@ -437,9 +437,9 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
         "- Module header: `type Name = ...;`, `input name: Type;`, `state name: Type = pure_init;`, `fn helper(...) -> Ret { ... }`, `fn main() -> Ret { ... }` (0 params on main; do NOT mix `fn main` with top-level statements).",
         "- Types: `null`, `bool`, `int`, `float`, `string`, `json`, `void`, `Error`, `T?`, `list<T>`, `map<string, T>`, `{ field: T, ... }`, `\"a\" | \"b\"` (>=2 distinct string literals). No recursive types, no `int | string` unions, no implicit int/float coercion (use `as float` / `as int`).",
         "- Mutability & Nullability: `let` is immutable, `let mut` is mutable. Access `T?` via `?.`, `??`, or narrow immutable bindings with `if (x == null) { return ...; }` / `if (x != null) { ... }`.",
-        "- Error handling: `try { ... } catch (err) { ... }` binds `err: Error` with fields `{ code: string, message: string, retryable: bool, details: json? }`. Check `err.code` and `err.retryable` directly in VM logic.",
-        "- model.ask<T>(profile_lit, prompt: string, opts?: { system?: string, input?: json }) -> T  [ONLY `system` and `input` are valid keys in opts! Pass extra data inside `input` or interpolate into `prompt`.]",
-        "- model.decide(profile_lit, prompt: string, [\"opt1\", \"opt2\", ...], opts?: { min_confidence?: float, system?: string, context?: json }) -> (\"opt1\" | \"opt2\" | ...) or nullable if `min_confidence` is set  [ONLY `min_confidence`, `system`, `context` are valid keys in opts!]",
+        "- Error handling: Use `try? <expr>` (returns `T?`, turning any recoverable Error into `null`; pairs cleanly with `??` or `if (x == null) { continue; }`) for simple skip/fallback error handling without dummy sentinel values. Use `try { ... } catch (err) { ... }` when you need `err: Error` (`{ code: string, message: string, retryable: bool, details: json? }`).",
+        "- model.ask<T>(profile_lit, prompt: string, opts?: { system?: string, input?: json }) -> T  [ONLY `system` and `input` are valid keys in opts! Any non-void SPL value (records, lists, primitives) widens directly to `json` — pass `{ input: findings }` directly without `json.parse(json.stringify(...))`.]",
+        "- model.decide(profile_lit, prompt: string, [\"opt1\", \"opt2\", ...], opts?: { min_confidence?: float, system?: string, context?: json }) -> (\"opt1\" | \"opt2\" | ...) or nullable if `min_confidence` is set  [ONLY `min_confidence`, `system`, `context` are valid keys in opts! Any non-void SPL value widens directly to `json`.]",
         "- web.search(query: string, opts?: { max_results?: int, domain?: string }) -> list<{ title: string, url: string, snippet: string }>",
         "- web.fetch(url: string, opts?: { method?: \"GET\" | \"HEAD\" | \"POST\", headers?: map<string, string>, body?: string }) -> { status: int, url: string, content_type: string, headers: map<string, string>, body: string, truncated: bool }",
         "- fs.read/exists/list/stat(root_lit, path) and fs.write/append(root_lit, path, content). IMPORTANT: fs.list(root, dir) returns bare entry basenames (NOT prefixed with dir) and includes subdirectories; when dir is not \".\", build child paths as `${dir}/${entry}` and check `fs.stat(root, fullPath).is_file` before calling `fs.read`.",
@@ -548,14 +548,14 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
     opts.onProgress?.({ type: "attempt_end", attempt, source: code });
 
     try {
-      const compiled = compileSource(code, opts.catalog);
+      const checked = checkSource(code, opts.catalog);
       opts.onProgress?.({
-        type: "compiled",
+        type: "checked",
         attempt,
-        sha256: compiled.sha256,
-        capabilities: compiled.program.capabilities,
+        sha256: checked.sha256,
+        capabilities: checked.capabilities,
       });
-      return { source: code, compiled, attempts: attempt, diagnosticsHistory };
+      return { source: code, checked, attempts: attempt, diagnosticsHistory };
     } catch (err) {
       if (err instanceof SplCompileError) {
         lastError = err;

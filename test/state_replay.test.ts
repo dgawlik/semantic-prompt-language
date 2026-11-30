@@ -4,9 +4,8 @@ import {
   EffectRecord,
   SignatureCatalog,
   canonicalTraceJson,
-  compileSource,
   createEmptyCatalog,
-  runVm,
+  runProgram,
 } from "../src/index.js";
 
 function makeCatalog(): SignatureCatalog {
@@ -35,11 +34,9 @@ describe("§11.5.5 Durable Transactional State & Deterministic Replay", () => {
         return counter;
       }
     `;
-    const compiled = compileSource(src, createEmptyCatalog());
-
     let persistedState: Record<string, unknown> = {};
-    const okRun = await runVm({
-      bytecode: compiled.text,
+    const okRun = await runProgram({
+      source: src,
       inputs: { shouldFail: false },
       initialState: persistedState,
       onCommitState(finalState) {
@@ -52,8 +49,8 @@ describe("§11.5.5 Durable Transactional State & Deterministic Replay", () => {
 
     // Next run traps after mutating counter: state MUST roll back and onCommitState MUST NOT fire
     let commitCalled = false;
-    const trapRun = await runVm({
-      bytecode: compiled.text,
+    const trapRun = await runProgram({
+      source: src,
       inputs: { shouldFail: true },
       initialState: persistedState,
       onCommitState() {
@@ -77,13 +74,11 @@ describe("§11.5.5 Durable Transactional State & Deterministic Replay", () => {
         return a + "|" + b;
       }
     `;
-    const compiled = compileSource(src, catalog);
-
     // Run 1: record live effects
     const wal: EffectRecord[] = [];
     let liveCalls = 0;
-    const liveTrace = await runVm({
-      bytecode: compiled.text,
+    const liveTrace = await runProgram({
+      source: src,
       catalog,
       dispatcher: {
         async dispatch(req) {
@@ -104,8 +99,8 @@ describe("§11.5.5 Durable Transactional State & Deterministic Replay", () => {
 
     // Simulate crash after effect 0: recover from partial WAL [wal[0]], only effect 1 executes live
     let recoveryLiveCalls = 0;
-    const recoveredTrace = await runVm({
-      bytecode: compiled.text,
+    const recoveredTrace = await runProgram({
+      source: src,
       catalog,
       replayLog: [wal[0]],
       replayMode: "recovery",
@@ -126,8 +121,8 @@ describe("§11.5.5 Durable Transactional State & Deterministic Replay", () => {
     assert.equal(canonicalTraceJson(recoveredTrace), canonicalTraceJson(liveTrace));
 
     // Strict replay requires ZERO dispatcher and reproduces byte-identical normative trace
-    const strictTrace = await runVm({
-      bytecode: compiled.text,
+    const strictTrace = await runProgram({
+      source: src,
       catalog,
       replayLog: wal,
       replayMode: "strict_replay",
@@ -147,8 +142,6 @@ describe("§11.5.5 Durable Transactional State & Deterministic Replay", () => {
         }
       }
     `;
-    const compiled = compileSource(src, catalog);
-
     // Mutated args in replay log
     const badLog: EffectRecord[] = [
       {
@@ -159,8 +152,9 @@ describe("§11.5.5 Durable Transactional State & Deterministic Replay", () => {
         outcome: { status: "ok", value: "hi" },
       },
     ];
-    const divTrace = await runVm({
-      bytecode: compiled.text,
+    const divTrace = await runProgram({
+      source: src,
+      catalog,
       replayLog: badLog,
       replayMode: "strict_replay",
     });
@@ -168,8 +162,9 @@ describe("§11.5.5 Durable Transactional State & Deterministic Replay", () => {
     assert.equal(divTrace.result.trap_code, "REPLAY_DIVERGENCE");
 
     // Exhausted strict replay log
-    const emptyStrict = await runVm({
-      bytecode: compiled.text,
+    const emptyStrict = await runProgram({
+      source: src,
+      catalog,
       replayLog: [],
       replayMode: "strict_replay",
     });

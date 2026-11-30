@@ -9,7 +9,7 @@ import {
   makeSplObject,
 } from "../canonical.js";
 import { FsOp } from "../types.js";
-import { EffectDispatchResult } from "../vm.js";
+import { EffectDispatchResult } from "../interpreter.js";
 
 export function validateVirtualPath(relPath: string): string[] {
   if (typeof relPath !== "string") {

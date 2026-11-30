@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import {
   SignatureCatalog,
   SplCompileError,
-  compileSource,
+  checkSource,
   createEmptyCatalog,
-  runVm,
+  runProgram,
   validateSignatureCatalog,
 } from "../src/index.js";
 
@@ -33,7 +33,7 @@ function makeCatalog(): SignatureCatalog {
 
 function expectCompileError(src: string, code: string, catalog = makeCatalog()): void {
   assert.throws(
-    () => compileSource(src, catalog),
+    () => checkSource(src, catalog),
     (err: unknown) => {
       assert.ok(err instanceof SplCompileError, `Expected SplCompileError, got ${String(err)}`);
       assert.ok(
@@ -51,8 +51,10 @@ describe("§11.5.2 Static Type Checker & Catalog Verification", () => {
     expectCompileError("fn main() -> float { return 1.0 % 2.0; }", "E_TYPE_MISMATCH");
     expectCompileError("fn main() -> int { return 1.0 & 2.0; }", "E_TYPE_MISMATCH");
 
-    const ok = compileSource("fn main() -> float { return (1 as float) + 2.5; }", makeCatalog());
-    const trace = await runVm({ bytecode: ok.text });
+    const trace = await runProgram({
+      source: "fn main() -> float { return (1 as float) + 2.5; }",
+      catalog: makeCatalog(),
+    });
     assert.equal(trace.result.status, "ok");
     assert.equal(trace.result.value, 3.5);
   });
@@ -93,12 +95,11 @@ describe("§11.5.2 Static Type Checker & Catalog Verification", () => {
         return sum + viaOpt + b.v;
       }
     `;
-    const compiled = compileSource(src, makeCatalog());
-    const t1 = await runVm({ bytecode: compiled.text, inputs: { a: null, b: { v: 7 } } });
+    const t1 = await runProgram({ source: src, catalog: makeCatalog(), inputs: { a: null, b: { v: 7 } } });
     assert.equal(t1.result.status, "ok");
     assert.equal(t1.result.value, 107n);
 
-    const t2 = await runVm({ bytecode: compiled.text, inputs: { a: { v: 5 }, b: null } });
+    const t2 = await runProgram({ source: src, catalog: makeCatalog(), inputs: { a: { v: 5 }, b: null } });
     assert.equal(t2.result.status, "ok");
     assert.equal(t2.result.value, 10n);
   });
@@ -208,19 +209,19 @@ describe("§11.5.2 Static Type Checker & Catalog Verification", () => {
       }
     `.replace('(r.ok && g.exit_code == 0 ? "" : "")', '""');
 
-    const compiled = compileSource(src, shortCat);
-    assert.ok(compiled.program.capabilities.includes("model:default") === false);
-    assert.ok(compiled.program.capabilities.includes("decision:cls"));
-    assert.ok(compiled.program.capabilities.includes("tool:score"));
-    assert.ok(compiled.program.capabilities.includes("mcp:crm.get_tier"));
-    assert.ok(compiled.program.capabilities.includes("shell:git_status"));
-    assert.ok(compiled.program.capabilities.includes("fs:ws:read"));
-    assert.ok(compiled.program.capabilities.includes("fs:out:write"));
-    assert.ok(compiled.program.capabilities.includes("web:fetch"));
+    const checked = checkSource(src, shortCat);
+    assert.ok(checked.capabilities.includes("model:default") === false);
+    assert.ok(checked.capabilities.includes("decision:cls"));
+    assert.ok(checked.capabilities.includes("tool:score"));
+    assert.ok(checked.capabilities.includes("mcp:crm.get_tier"));
+    assert.ok(checked.capabilities.includes("shell:git_status"));
+    assert.ok(checked.capabilities.includes("fs:ws:read"));
+    assert.ok(checked.capabilities.includes("fs:out:write"));
+    assert.ok(checked.capabilities.includes("web:fetch"));
   });
 
   it("type-checks the log(...) built-in and rejects invalid usages", () => {
-    const valid = compileSource(
+    const valid = checkSource(
       `
       fn main() -> int {
         log("starting");
@@ -230,9 +231,7 @@ describe("§11.5.2 Static Type Checker & Catalog Verification", () => {
       `,
       createEmptyCatalog()
     );
-    assert.deepStrictEqual(valid.program.capabilities, []);
-    assert.ok(valid.text.includes("CALL_BUILTIN log 1"));
-    assert.ok(valid.text.includes("CALL_BUILTIN log 6"));
+    assert.deepStrictEqual(valid.capabilities, []);
 
     expectCompileError("fn main() -> void { log(); }", "E_ARITY");
     expectCompileError('fn helper() -> void {} fn main() -> void { log(helper()); }', "E_TYPE_MISMATCH");

@@ -1,19 +1,19 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
-  compileSource,
+  SplCompileError,
+  checkSource,
   createEmptyCatalog,
   formatEffectArgsForDisplay,
-  runVm,
+  runProgram,
   validateSignatureCatalog,
 } from "../src/index.js";
 
 async function evalSpl(src: string, inputs: Record<string, unknown> = {}, limits?: Record<string, unknown>) {
-  const compiled = compileSource(src, createEmptyCatalog());
-  return runVm({ bytecode: compiled.text, inputs, limits });
+  return runProgram({ source: src, inputs, limits });
 }
 
-describe("§11.5.4 VM Semantics, Value Isolation, Built-ins, Traps & Limits", () => {
+describe("§11.5.4 AST Interpreter Semantics, Value Isolation, Built-ins, Traps & Limits", () => {
   it("traps on checked int64 overflow, div-by-zero, non-finite float, and shift bounds", async () => {
     const ovf = await evalSpl("fn main() -> int { return 9223372036854775807 + 1; }");
     assert.equal(ovf.result.status, "trap");
@@ -194,20 +194,17 @@ describe("§11.5.4 VM Semantics, Value Isolation, Built-ins, Traps & Limits", ()
   });
 
   it("executes log(...) built-in via onLog hook without adding trace effects", async () => {
-    const compiled = compileSource(
-      `
+    const src = `
       fn main() -> string {
         let j = json.parse("{\\"k\\":1}");
         log("hello world");
         log("step", 2, 3.5, false, null, [1, 2], j);
         return "done";
       }
-      `,
-      createEmptyCatalog()
-    );
+      `;
     const logs: string[] = [];
-    const trace = await runVm({
-      bytecode: compiled.text,
+    const trace = await runProgram({
+      source: src,
       onLog: (msg) => logs.push(msg),
     });
     assert.equal(trace.result.status, "ok");
@@ -223,21 +220,18 @@ describe("§11.5.4 VM Semantics, Value Isolation, Built-ins, Traps & Limits", ()
     const catalog = validateSignatureCatalog({
       models: { default: "gpt-4.1" },
     });
-    const compiled = compileSource(
-      `
+    const src = `
       fn main() -> string {
         log("before ask");
         let r = model.ask<string>("default", "Summarize", { input: { file: "a.ts" } });
         log("after ask", r);
         return r;
       }
-      `,
-      catalog
-    );
+      `;
 
     const events: string[] = [];
-    const trace = await runVm({
-      bytecode: compiled.text,
+    const trace = await runProgram({
+      source: src,
       catalog,
       onLog: (msg) => events.push(`log:${msg}`),
       onEffectStart: (ev) => {
@@ -267,5 +261,81 @@ describe("§11.5.4 VM Semantics, Value Isolation, Built-ins, Traps & Limits", ()
     const formatted = formatEffectArgsForDisplay({ path: "src/vm.ts", source: huge }, 20, 200);
     assert.ok(formatted.includes('"path":"src/vm.ts"'));
     assert.ok(formatted.includes("... (+280 chars)"));
+  });
+
+  it("supports try? expression for recoverable errors, ?? chaining, and rejects traps/void", async () => {
+    const src = `
+      type Pair = { x: int };
+      fn main() -> { ok_val: int?, bad_json: int?, bad_cast: Pair?, map_miss: int, chained: string } {
+        let m: map<string, int> = { a: 10 };
+        let ok_val = try? json.parse("42") as int;
+        let bad_json = try? json.parse("{broken") as int;
+        let bad_cast = try? json.parse("{\\"y\\": 1}") as Pair;
+        let map_miss = try? m["missing"] ?? -1;
+        let chained = try? json.parse("bad") as string ?? "fallback";
+        return {
+          ok_val: ok_val,
+          bad_json: bad_json,
+          bad_cast: bad_cast,
+          map_miss: map_miss,
+          chained: chained
+        };
+      }
+    `;
+    const trace = await evalSpl(src);
+    assert.equal(trace.result.status, "ok");
+    assert.deepStrictEqual(trace.result.value, {
+      bad_cast: null,
+      bad_json: null,
+      chained: "fallback",
+      map_miss: -1n,
+      ok_val: 42n,
+    });
+
+    // Uncatchable VM trap must NOT be swallowed by try?
+    const divZero = await evalSpl("fn main() -> int? { return try? (1 / 0); }");
+    assert.equal(divZero.result.status, "trap");
+    assert.equal(divZero.result.trap_code, "DIV_BY_ZERO");
+
+    // try? rejects void expressions at compile time
+    assert.throws(
+      () => checkSource('fn main() -> void { let x = try? log("hi"); }', createEmptyCatalog()),
+      (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_INVALID_TYPE")
+    );
+  });
+
+  it("widens structured values, nested empty lists, and heterogeneous arrays directly into json opts", async () => {
+    const catalog = validateSignatureCatalog({
+      models: { default: "gpt-5" },
+    });
+    const src = `
+      type Finding = { path: string, score: int };
+      fn main() -> string {
+        let mut findings: list<Finding> = [];
+        findings = list.push(findings, { path: "src/a.ts", score: 80 });
+        let r1 = model.ask<string>("default", "Report", { input: findings });
+        let r2 = model.ask<string>("default", "Meta", { input: { empty_files: [], mixed: [1, "two", { empty: [] }] } });
+        return \`\${r1}|\${r2}\`;
+      }
+      `;
+
+    const seenInputs: unknown[] = [];
+    const trace = await runProgram({
+      source: src,
+      catalog,
+      dispatcher: {
+        async dispatch(req) {
+          seenInputs.push(req.args.input);
+          return { outcome: { status: "ok", value: "ok" } };
+        },
+      },
+    });
+
+    assert.equal(trace.result.status, "ok");
+    assert.equal(trace.result.value, "ok|ok");
+    assert.deepStrictEqual(seenInputs, [
+      [{ path: "src/a.ts", score: 80n }],
+      { empty_files: [], mixed: [1n, "two", { empty: [] }] },
+    ]);
   });
 });

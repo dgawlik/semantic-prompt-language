@@ -10,9 +10,8 @@ import {
   OpenAiClientLike,
   SignatureCatalog,
   StreamingSplPrinter,
-  compileSource,
   createEmptyCatalog,
-  runVm,
+  runProgram,
   translateProseToSpl,
   validateSignatureCatalog,
 } from "../src/index.js";
@@ -160,9 +159,8 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
           };
         }
       `;
-      const compiled = compileSource(src, catalog);
       const host = new HostRuntime({ catalog, fsRootMounts: { ws: wsDir } });
-      const trace = await runVm({ bytecode: compiled.text, catalog, dispatcher: host });
+      const trace = await runProgram({ source: src, catalog, dispatcher: host });
 
       assert.equal(trace.result.status, "ok");
       const val = trace.result.value as Record<string, unknown>;
@@ -229,7 +227,6 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
     `;
     // Note: SPL v5 does not have ternary operator `?:`, remove unused tryFetch helper cleanly
     const cleanSrc = src.replace(/fn tryFetch[\s\S]*?fn main/, "fn main");
-    const compiled = compileSource(cleanSrc, catalog);
 
     const host = new HostRuntime({
       catalog,
@@ -254,7 +251,7 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
       ],
     });
 
-    const trace = await runVm({ bytecode: compiled.text, catalog, dispatcher: host });
+    const trace = await runProgram({ source: cleanSrc, catalog, dispatcher: host });
     assert.equal(trace.result.status, "ok");
     assert.deepStrictEqual(trace.result.value, {
       deniedDom: "POLICY_DENIED",
@@ -278,9 +275,8 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
           return { code: r.exit_code, out: r.stdout, trunc: r.truncated };
         }
       `;
-      const compiled = compileSource(src, catalog);
       const host = new HostRuntime({ catalog, fsRootMounts: { ws: tmpWs } });
-      const trace = await runVm({ bytecode: compiled.text, catalog, dispatcher: host });
+      const trace = await runProgram({ source: src, catalog, dispatcher: host });
 
       assert.equal(trace.result.status, "ok");
       const v = trace.result.value as { code: bigint; out: string; trunc: boolean };
@@ -397,7 +393,6 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
       }
     `;
 
-    const compiled = compileSource(src, catalog);
     const host = new HostRuntime({
       catalog,
       openaiClient: mockClient,
@@ -412,7 +407,7 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
       },
     });
 
-    const trace = await runVm({ bytecode: compiled.text, catalog, dispatcher: host });
+    const trace = await runProgram({ source: src, catalog, dispatcher: host });
     assert.equal(trace.result.status, "ok");
     assert.deepStrictEqual(trace.result.value, {
       badErr: "MODEL_SCHEMA_ERROR",
@@ -443,12 +438,15 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
       responses: {
         async create(params) {
           callNum++;
-          // Verify Lark CFG custom tool is explicitly passed
-          const tools = params.tools as Array<{ type: string; format: { syntax: string } }>;
+          // Verify catalog-specialized Lark CFG custom tool is explicitly passed
+          const tools = params.tools as Array<{ type: string; format: { syntax: string; definition: string } }>;
           assert.equal(tools[0].type, "custom");
           assert.equal(tools[0].format.syntax, "lark");
+          assert.ok(tools[0].format.definition.includes('"\\"default\\""'));
+          assert.ok(tools[0].format.definition.includes("try_expr:"));
           const sysInput = params.input as Array<{ role: string; content: string }>;
           assert.ok(sysInput[0].content.includes("log(value, ...)"));
+          assert.ok(sysInput[0].content.includes("try? <expr>"));
 
           if (callNum === 1) {
             // Syntactically valid SPL, but type error (int + float)
@@ -481,7 +479,7 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
     assert.equal(res.diagnosticsHistory.length, 1);
     assert.equal(res.diagnosticsHistory[0][0].code, "E_TYPE_MISMATCH");
 
-    const trace = await runVm({ bytecode: res.compiled.text, catalog });
+    const trace = await runProgram({ checked: res.checked.checked, sourceSha256: res.checked.sha256, catalog });
     assert.equal(trace.result.status, "ok");
     assert.equal(trace.result.value, 3.5);
   });
@@ -647,9 +645,8 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
           return { sum: c.sum, tier: t.tier };
         }
       `;
-      const compiled = compileSource(src, catalog);
       const host = new HostRuntime({ catalog, mcpHandler: manager.asHandler() });
-      const trace = await runVm({ bytecode: compiled.text, catalog, dispatcher: host });
+      const trace = await runProgram({ source: src, catalog, dispatcher: host });
 
       assert.equal(trace.result.status, "ok");
       assert.deepStrictEqual(trace.result.value, { sum: 42n, tier: "enterprise" });

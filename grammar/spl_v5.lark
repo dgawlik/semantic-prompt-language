@@ -1,11 +1,10 @@
 start: program
 
-program: top_decl+ stmt* | stmt+
+program: header_decl* (fn_decl+ | stmt+)
 
-top_decl: type_decl
-        | input_decl
-        | state_decl
-        | fn_decl
+header_decl: type_decl
+           | input_decl
+           | state_decl
 
 type_decl: "type" IDENT "=" type_expr ";"
 input_decl: "input" IDENT ":" type_expr ("=" expr)? ";"
@@ -34,7 +33,7 @@ base_type: "null"
          | IDENT
 
 field_type_list: field_type ("," field_type)* ","?
-field_type: IDENT ":" type_expr
+field_type: FIELD_IDENT ":" type_expr
 
 block: "{" stmt* "}"
 
@@ -54,7 +53,7 @@ let_stmt: "let" "mut"? IDENT (":" type_expr)? "=" expr ";"
 
 assign_stmt: lvalue "=" expr ";"
 lvalue: IDENT lvalue_seg*
-lvalue_seg: "." IDENT
+lvalue_seg: "." FIELD_IDENT
           | "[" expr "]"
 
 if_stmt: "if" "(" expr ")" block ("else" (if_stmt | block))?
@@ -85,23 +84,25 @@ eq_expr: rel_expr (EQ_OP rel_expr)*
 rel_expr: shift_expr (REL_OP shift_expr)*
 shift_expr: add_expr (SHIFT_OP add_expr)*
 add_expr: mul_expr (ADD_OP mul_expr)*
-mul_expr: cast_expr (MUL_OP cast_expr)*
-cast_expr: unary_expr ("as" type_expr)?
+mul_expr: try_expr (MUL_OP try_expr)*
+try_expr: "try" "?" try_expr
+        | cast_expr
+cast_expr: unary_expr ("as" nullable_type)?
 
 unary_expr: UNARY_OP unary_expr
           | postfix_expr
 
 postfix_expr: primary postfix_op*
-postfix_op: "." IDENT
-          | "?." IDENT
+postfix_op: "." FIELD_IDENT
+          | "?." FIELD_IDENT
           | "[" expr "]"
           | "?.[" expr "]"
           | "(" arg_list? ")"
 
 arg_list: expr ("," expr)* ","?
 
-primary: effect_expr
-       | literal
+primary: literal
+       | effect_expr
        | template_str
        | list_lit
        | record_lit
@@ -117,16 +118,31 @@ effect_expr: eff_ask
            | eff_js_tool
            | eff_mcp_tool
 
-eff_ask: "model" "." "ask" "<" type_expr ">" "(" arg_list ")"
-eff_decide: "model" "." "decide" "(" arg_list ")"
-eff_web_search: "web" "." "search" "(" arg_list ")"
-eff_web_fetch: "web" "." "fetch" "(" arg_list ")"
-eff_fs: "fs" "." FS_OP "(" arg_list ")"
-eff_shell: "shell" "." "run" "(" arg_list ")"
-eff_js_tool: "tool" "." IDENT "(" expr ")"
-eff_mcp_tool: "mcp" "." IDENT "." IDENT "(" expr ")"
+eff_ask: "model" "." "ask" "<" type_expr ">" "(" STRING "," expr ("," ask_opts)? ")"
+ask_opts: "{" (ask_opt_entry ("," ask_opt_entry)* ","?)? "}"
+ask_opt_entry: ("system" | "input") ":" expr
 
-FS_OP: "read" | "write" | "append" | "exists" | "list" | "stat"
+eff_decide: "model" "." "decide" "(" STRING "," expr "," decide_options ("," decide_opts)? ")"
+decide_options: "[" STRING ("," STRING)+ ","? "]"
+decide_opts: "{" (decide_opt_entry ("," decide_opt_entry)* ","?)? "}"
+decide_opt_entry: ("min_confidence" | "system" | "context") ":" expr
+
+eff_web_search: "web" "." "search" "(" expr ("," web_search_opts)? ")"
+web_search_opts: "{" (web_search_opt_entry ("," web_search_opt_entry)* ","?)? "}"
+web_search_opt_entry: ("max_results" | "domain") ":" expr
+
+eff_web_fetch: "web" "." "fetch" "(" expr ("," web_fetch_opts)? ")"
+web_fetch_opts: "{" (web_fetch_opt_entry ("," web_fetch_opt_entry)* ","?)? "}"
+web_fetch_opt_entry: ("method" | "headers" | "body") ":" expr
+
+eff_fs: "fs" "." FS_READ_OP "(" STRING "," expr ")"
+      | "fs" "." FS_WRITE_OP "(" STRING "," expr "," expr ")"
+FS_READ_OP: "read" | "exists" | "list" | "stat"
+FS_WRITE_OP: "write" | "append"
+
+eff_shell: "shell" "." "run" "(" STRING "," expr ")"
+eff_js_tool: "tool" "." FIELD_IDENT "(" expr ")"
+eff_mcp_tool: "mcp" "." FIELD_IDENT "." FIELD_IDENT "(" expr ")"
 
 literal: "null"
        | "true"
@@ -138,7 +154,7 @@ literal: "null"
 list_lit: "[" arg_list? "]"
 record_lit: "{" record_entry_list? "}"
 record_entry_list: record_entry ("," record_entry)* ","?
-record_entry: (IDENT | STRING) ":" expr
+record_entry: (FIELD_IDENT | STRING) ":" expr
 
 template_str: "`" template_part* "`"
 template_part: TEMPLATE_TEXT
@@ -151,10 +167,11 @@ ADD_OP: "+" | "-"
 MUL_OP: "*" | "/" | "%"
 UNARY_OP: "!" | "-" | "~"
 
-IDENT: /[A-Za-z_][A-Za-z0-9_]*/
+IDENT: /[A-Z_ghjko-quvx-z][0-9A-Za-z_]*|a([0-9A-Z_a-rt-z][0-9A-Za-z_]*|s[0-9A-Za-z_]+)?|b([0-9A-Z_a-qs-z][0-9A-Za-z_]*|r([0-9A-Z_a-df-z][0-9A-Za-z_]*|e([0-9A-Z_b-z][0-9A-Za-z_]*|a([0-9A-Z_a-jl-z][0-9A-Za-z_]*|k[0-9A-Za-z_]+)?)?)?)?|c([0-9A-Z_b-np-z][0-9A-Za-z_]*|a([0-9A-Z_a-ru-z][0-9A-Za-z_]*|s([0-9A-Z_a-df-z][0-9A-Za-z_]*|e[0-9A-Za-z_]+)?|t([0-9A-Z_abd-z][0-9A-Za-z_]*|c([0-9A-Z_a-gi-z][0-9A-Za-z_]*|h[0-9A-Za-z_]+)?)?)?|o([0-9A-Z_a-mo-z][0-9A-Za-z_]*|n([0-9A-Z_a-su-z][0-9A-Za-z_]*|t([0-9A-Z_a-hj-z][0-9A-Za-z_]*|i([0-9A-Z_a-mo-z][0-9A-Za-z_]*|n([0-9A-Z_a-tv-z][0-9A-Za-z_]*|u([0-9A-Z_a-df-z][0-9A-Za-z_]*|e[0-9A-Za-z_]+)?)?)?)?)?)?)?|d([0-9A-Z_a-df-z][0-9A-Za-z_]*|e([0-9A-Z_a-eg-z][0-9A-Za-z_]*|f([0-9A-Z_b-z][0-9A-Za-z_]*|a([0-9A-Z_a-tv-z][0-9A-Za-z_]*|u([0-9A-Z_a-km-z][0-9A-Za-z_]*|l([0-9A-Z_a-su-z][0-9A-Za-z_]*|t[0-9A-Za-z_]+)?)?)?)?)?)?|e([0-9A-Z_a-km-z][0-9A-Za-z_]*|l([0-9A-Z_a-rt-z][0-9A-Za-z_]*|s([0-9A-Z_a-df-z][0-9A-Za-z_]*|e[0-9A-Za-z_]+)?)?)?|f([0-9A-Z_b-mp-rt-z][0-9A-Za-z_]*|a([0-9A-Z_a-km-z][0-9A-Za-z_]*|l([0-9A-Z_a-rt-z][0-9A-Za-z_]*|s([0-9A-Z_a-df-z][0-9A-Za-z_]*|e[0-9A-Za-z_]+)?)?)?|n[0-9A-Za-z_]+|o([0-9A-Z_a-qs-z][0-9A-Za-z_]*|r[0-9A-Za-z_]+)?|s[0-9A-Za-z_]+)?|i([0-9A-Z_a-eg-mo-z][0-9A-Za-z_]*|f[0-9A-Za-z_]+|n([0-9A-Z_a-oq-z][0-9A-Za-z_]*|p([0-9A-Z_a-tv-z][0-9A-Za-z_]*|u([0-9A-Z_a-su-z][0-9A-Za-z_]*|t[0-9A-Za-z_]+)?)?))?|l([0-9A-Z_a-df-z][0-9A-Za-z_]*|e([0-9A-Z_a-su-z][0-9A-Za-z_]*|t[0-9A-Za-z_]+)?)?|m([0-9A-Z_abd-np-tv-z][0-9A-Za-z_]*|c([0-9A-Z_a-oq-z][0-9A-Za-z_]*|p[0-9A-Za-z_]+)?|o([0-9A-Z_a-ce-z][0-9A-Za-z_]*|d([0-9A-Z_a-df-z][0-9A-Za-z_]*|e([0-9A-Z_a-km-z][0-9A-Za-z_]*|l[0-9A-Za-z_]+)?)?)?|u([0-9A-Z_a-su-z][0-9A-Za-z_]*|t[0-9A-Za-z_]+)?)?|n([0-9A-Z_a-tv-z][0-9A-Za-z_]*|u([0-9A-Z_a-km-z][0-9A-Za-z_]*|l([0-9A-Z_a-km-z][0-9A-Za-z_]*|l[0-9A-Za-z_]+)?)?)?|r([0-9A-Z_a-df-z][0-9A-Za-z_]*|e([0-9A-Z_a-su-z][0-9A-Za-z_]*|t([0-9A-Z_a-tv-z][0-9A-Za-z_]*|u([0-9A-Z_a-qs-z][0-9A-Za-z_]*|r([0-9A-Z_a-mo-z][0-9A-Za-z_]*|n[0-9A-Za-z_]+)?)?)?)?)?|s([0-9A-Z_a-gi-suvx-z][0-9A-Za-z_]*|h([0-9A-Z_a-df-z][0-9A-Za-z_]*|e([0-9A-Z_a-km-z][0-9A-Za-z_]*|l([0-9A-Z_a-km-z][0-9A-Za-z_]*|l[0-9A-Za-z_]+)?)?)?|t([0-9A-Z_b-z][0-9A-Za-z_]*|a([0-9A-Z_a-su-z][0-9A-Za-z_]*|t([0-9A-Z_a-df-z][0-9A-Za-z_]*|e[0-9A-Za-z_]+)?)?)?|w([0-9A-Z_a-hj-z][0-9A-Za-z_]*|i([0-9A-Z_a-su-z][0-9A-Za-z_]*|t([0-9A-Z_abd-z][0-9A-Za-z_]*|c([0-9A-Z_a-gi-z][0-9A-Za-z_]*|h[0-9A-Za-z_]+)?)?)?)?)?|t([0-9A-Z_a-npqs-xz][0-9A-Za-z_]*|o([0-9A-Z_a-np-z][0-9A-Za-z_]*|o([0-9A-Z_a-km-z][0-9A-Za-z_]*|l[0-9A-Za-z_]+)?)?|r([0-9A-Z_a-tv-xz][0-9A-Za-z_]*|u([0-9A-Z_a-df-z][0-9A-Za-z_]*|e[0-9A-Za-z_]+)?|y[0-9A-Za-z_]+)?|y([0-9A-Z_a-oq-z][0-9A-Za-z_]*|p([0-9A-Z_a-df-z][0-9A-Za-z_]*|e[0-9A-Za-z_]+)?)?)?|w([0-9A-Z_a-dfgi-z][0-9A-Za-z_]*|e([0-9A-Z_ac-z][0-9A-Za-z_]*|b[0-9A-Za-z_]+)?|h([0-9A-Z_a-hj-z][0-9A-Za-z_]*|i([0-9A-Z_a-km-z][0-9A-Za-z_]*|l([0-9A-Z_a-df-z][0-9A-Za-z_]*|e[0-9A-Za-z_]+)?)?)?)?/
+FIELD_IDENT: /[A-Za-z_][A-Za-z0-9_]*/
 FLOAT: /[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9]+)?|[0-9][0-9_]*[eE][+-]?[0-9]+/
 INT: /0[xX][0-9a-fA-F][0-9a-fA-F_]*|[0-9][0-9_]*/
 STRING: /"([^"\\\r\n]|\\["\\nrt]|\\u\{[0-9a-fA-F]{1,6}\})*"/
-TEMPLATE_TEXT: /([^`\\$]|\\[`\\$nrt]|\\u\{[0-9a-fA-F]{1,6}\})+/
+TEMPLATE_TEXT: /([^`\\$]|\\[`\\$nrt]|\\u\{[0-9a-fA-F]{1,6}\}|\$+([^`\\${]|\\[`\\$nrt]|\\u\{[0-9a-fA-F]{1,6}\}))+/
 
 %ignore /[ \t\r\n]+/

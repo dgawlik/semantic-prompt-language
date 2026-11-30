@@ -1,6 +1,6 @@
 import { SignatureCatalog } from "../catalog.js";
 import { SplRecoverableError } from "../canonical.js";
-import { EffectDispatchResult, EffectDispatcher, EffectRequest } from "../vm.js";
+import { EffectDispatchResult, EffectDispatcher, EffectRequest } from "../interpreter.js";
 import { VirtualFsAdapter } from "./fs_adapter.js";
 import {
   DecisionAdapter,

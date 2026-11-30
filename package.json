@@ -1,7 +1,7 @@
 {
   "name": "spl-lang-v5",
   "version": "5.0.0",
-  "description": "Semantic Prompt Language (SPL) v5 reference compiler, canonical bytecode VM, and OpenAI SDK runtime",
+  "description": "Semantic Prompt Language (SPL) v5 parser, static checker, direct Node.js AST interpreter, and OpenAI SDK runtime",
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",

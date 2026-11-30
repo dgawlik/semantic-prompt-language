@@ -2,14 +2,19 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   INT64_MIN,
+  RESERVED_IDENT_WORDS,
   SplCompileError,
-  compileSource,
+  buildCatalogLarkGrammar,
+  buildIdentExcludingRegex,
+  buildSplV5LarkGrammar,
+  checkSource,
   createEmptyCatalog,
   formatSplSource,
   lex,
   loadSplV5LarkGrammar,
   parse,
-  runVm,
+  runProgram,
+  validateSignatureCatalog,
 } from "../src/index.js";
 
 describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
@@ -49,8 +54,7 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
         };
       }
     `;
-    const compiled = compileSource(src, createEmptyCatalog());
-    const trace = await runVm({ bytecode: compiled.text });
+    const trace = await runProgram({ source: src });
     assert.equal(trace.result.status, "ok");
     assert.deepStrictEqual(trace.result.value, {
       f: 100.05,
@@ -80,8 +84,7 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
         };
       }
     `;
-    const compiled = compileSource(src, createEmptyCatalog());
-    const trace = await runVm({ bytecode: compiled.text });
+    const trace = await runProgram({ source: src });
     assert.equal(trace.result.status, "ok");
     assert.deepStrictEqual(trace.result.value, {
       a: 5n,
@@ -101,8 +104,7 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
         return r;
       }
     `;
-    const compiled = compileSource(src, createEmptyCatalog());
-    const trace = await runVm({ bytecode: compiled.text });
+    const trace = await runProgram({ source: src });
     assert.equal(trace.result.status, "ok");
     assert.equal(trace.result.value, 'n=7, ok=true, f=2.5, obj={"a":1,"b":"x"}');
   });
@@ -113,31 +115,143 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
       let y = x * 2;
       return y + 1;
     `;
-    const compiled = compileSource(scriptSrc, createEmptyCatalog());
-    const trace = await runVm({ bytecode: compiled.text, inputs: { x: 20 } });
+    const trace = await runProgram({ source: scriptSrc, inputs: { x: 20 } });
     assert.equal(trace.result.status, "ok");
     assert.equal(trace.result.value, 41n);
 
     assert.throws(
-      () => compileSource("fn main() -> int { return 1; } let x = 2;", createEmptyCatalog()),
+      () => checkSource("fn main() -> int { return 1; } let x = 2;", createEmptyCatalog()),
       (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_DUPLICATE_ENTRY")
     );
 
     assert.throws(
-      () => compileSource("type A = int;", createEmptyCatalog()),
+      () => checkSource("type A = int;", createEmptyCatalog()),
       (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_MISSING_ENTRY")
     );
   });
 
-  it("formats compact single-line SPL into indented multi-line SPL with byte-identical compiled bytecode", () => {
+  it("formats compact single-line SPL into indented multi-line SPL with identical execution semantics", async () => {
     const oneLine =
       'type Pair = { a: int, b: int }; input p: Pair; fn add(x: int, y: int) -> int { return x + y; } fn main() -> int { let s = add(p.a, p.b); if (s > 10) { return s; } else { return 0; } }';
     const formatted = formatSplSource(oneLine);
     assert.ok(formatted.split("\n").length >= 10, `Expected multi-line output, got:\n${formatted}`);
     assert.ok(formatted.includes("  return x + y;\n"));
-    const c1 = compileSource(oneLine, createEmptyCatalog());
-    const c2 = compileSource(formatted, createEmptyCatalog());
-    assert.equal(c1.text, c2.text);
-    assert.equal(c1.sha256, c2.sha256);
+    const t1 = await runProgram({ source: oneLine, inputs: { p: { a: 7, b: 8 } } });
+    const t2 = await runProgram({ source: formatted, inputs: { p: { a: 7, b: 8 } } });
+    assert.equal(t1.result.status, "ok");
+    assert.equal(t2.result.status, "ok");
+    assert.equal(t1.result.value, 15n);
+    assert.equal(t2.result.value, 15n);
+  });
+
+  it("keeps grammar/spl_v5.lark synced, excludes reserved words from IDENT without lookarounds, and allows bare $ in templates", async () => {
+    const fileGrammar = loadSplV5LarkGrammar();
+    assert.equal(fileGrammar, buildSplV5LarkGrammar());
+
+    // Exact IDENT exclusion verification
+    const identRx = new RegExp(`^(${buildIdentExcludingRegex(RESERVED_IDENT_WORDS)})$`);
+    for (const kw of RESERVED_IDENT_WORDS) {
+      assert.equal(identRx.test(kw), false, `IDENT regex must reject reserved word '${kw}'`);
+    }
+    for (const valid of [
+      "i",
+      "in_x",
+      "inp",
+      "inputs",
+      "mod",
+      "mode",
+      "models",
+      "fs_root",
+      "web_url",
+      "for_each",
+      "try_count",
+      "type_name",
+      "str",
+      "list",
+      "map",
+      "math",
+      "json",
+      "len",
+      "log",
+      "Review",
+      "_tmp",
+    ]) {
+      assert.equal(identRx.test(valid), true, `IDENT regex must accept valid identifier '${valid}'`);
+    }
+
+    // Bare '$' inside TEMPLATE_TEXT regex (no lookarounds)
+    const tmplMatch = /TEMPLATE_TEXT: \/(.+)\//.exec(fileGrammar);
+    assert.ok(tmplMatch);
+    const tmplRx = new RegExp(`^(${tmplMatch[1]})$`);
+    assert.equal(tmplRx.test("Total: $100"), true);
+    assert.equal(tmplRx.test("Cost: $$50.00 and $HOME"), true);
+    assert.equal(tmplRx.test("hello ${x}"), false, "TEMPLATE_TEXT must stop before '${'");
+
+    // End-to-end compile & run with bare '$' in template and unambiguous `as` + bitwise `|`
+    const src = `
+      fn main() -> { msg: string, bits: int } {
+        let item = "widget";
+        let f = 1.9;
+        return {
+          msg: \`Price: $100 for \${item} ($$5 off)\`,
+          bits: f as int | 2
+        };
+      }
+    `;
+    const trace = await runProgram({ source: src });
+    assert.equal(trace.result.status, "ok");
+    assert.deepStrictEqual(trace.result.value, {
+      bits: 3n,
+      msg: "Price: $100 for widget ($$5 off)",
+    });
+  });
+
+  it("generates catalog-specialized llguidance-compatible Lark CFG locking profiles, FS roots/ops, and tools", () => {
+    const catalog = validateSignatureCatalog({
+      models: { default: "gpt-5", fast: "gpt-4.1-mini" },
+      decisions: { router: "gpt-4.1-mini" },
+      fs: { workspace: "read", output: "write" },
+      web: { search: false, fetch: ["docs.rs"] },
+      shell: {
+        git_status: {
+          cmd: ["git", "status"],
+          cwd: "workspace",
+        },
+      },
+      tools: {
+        parse_csv: { params: { raw: "string" }, returns: "int" },
+      },
+      mcp: {
+        github: {
+          list_issues: { params: { repo: "string" }, returns: "json" },
+        },
+      },
+    });
+
+    const specialized = buildCatalogLarkGrammar(catalog);
+    // Must stay 100% llguidance-compatible
+    assert.ok(!specialized.includes("(?!") && !specialized.includes("(?="));
+    assert.ok(!specialized.includes("*?") && !specialized.includes("+?"));
+    assert.ok(!/^\?/m.test(specialized));
+    assert.ok(!/\s->\s[a-z_]+$/m.test(specialized));
+
+    // Exact model & decision profiles locked
+    assert.ok(specialized.includes('"\\"default\\"" | "\\"fast\\""'));
+    assert.ok(specialized.includes('"\\"router\\""'));
+    // web.search disabled -> omitted; web.fetch enabled -> included
+    assert.ok(!specialized.includes("eff_web_search"));
+    assert.ok(specialized.includes("eff_web_fetch"));
+    // FS read-only workspace vs write-only output separated with exact arities
+    assert.ok(specialized.includes('"fs" "." ("exists" | "list" | "read" | "stat") "(" "\\"workspace\\"" "," expr ")"'));
+    assert.ok(specialized.includes('"fs" "." ("append" | "write") "(" "\\"output\\"" "," expr "," expr ")"'));
+    // Shell, tool, and MCP names locked
+    assert.ok(specialized.includes('"shell" "." "run" "(" ("\\"git_status\\"") "," expr ")"'));
+    assert.ok(specialized.includes('"tool" "." ("parse_csv") "(" expr ")"'));
+    assert.ok(specialized.includes('"mcp" "." "github" "." ("list_issues") "(" expr ")"'));
+
+    // Empty catalog produces clean grammar with no empty effect_expr rule
+    const emptyCfg = buildCatalogLarkGrammar(createEmptyCatalog());
+    assert.ok(!emptyCfg.includes("effect_expr:"));
+    assert.ok(emptyCfg.includes("try_expr:"));
   });
 });

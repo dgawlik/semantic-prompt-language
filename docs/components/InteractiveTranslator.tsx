@@ -26,15 +26,12 @@ interface DiagnosticItem {
 
 interface CompiledState {
   source: string;
-  bytecode: string;
   sha256: string;
   catalog_sha256: string;
   capabilities: string[];
   inputs: Array<{ name: string; type: string; required: boolean }>;
-  states: Array<{ name: string; type: string; init: string }>;
-  functions: Array<{ name: string; params: string[]; return_type: string; locals: number; instructions: number }>;
-  consts_count: number;
-  schemas_count: number;
+  states: Array<{ name: string; type: string }>;
+  functions: Array<{ name: string; params: string[]; return_type: string; locals: number }>;
   attempts?: number;
   diagnosticsHistory?: DiagnosticItem[][];
   model?: string;
@@ -42,7 +39,7 @@ interface CompiledState {
 
 interface RunResponse {
   trace: {
-    bytecode_sha256: string;
+    source_sha256: string;
     effects: Array<{
       seq: number;
       kind: string;
@@ -65,7 +62,6 @@ interface RunResponse {
       metrics: {
         steps: number;
         peak_call_depth: number;
-        peak_operand_stack: number;
         peak_memory_bytes: number;
         effects_count: number;
       };
@@ -76,7 +72,7 @@ interface RunResponse {
   error?: string;
 }
 
-type OutputTab = "spl" | "bytecode" | "run";
+type OutputTab = "spl" | "audit" | "run";
 
 export function InteractiveTranslator() {
   const [prose, setProse] = useState<string>(BASIC_EXAMPLE.prose);
@@ -117,15 +113,12 @@ export function InteractiveTranslator() {
       }
       setCompiled({
         source: data.source ?? src,
-        bytecode: data.bytecode,
         sha256: data.sha256,
         catalog_sha256: data.catalog_sha256,
         capabilities: data.capabilities,
         inputs: data.inputs,
         states: data.states,
         functions: data.functions,
-        consts_count: data.consts_count,
-        schemas_count: data.schemas_count,
       });
       setSplDraft(data.source ?? src);
       setEditingSpl(false);
@@ -193,7 +186,7 @@ export function InteractiveTranslator() {
   };
 
   const handleRun = async () => {
-    if (!compiled?.bytecode) return;
+    if (!compiled?.source) return;
     setRunning(true);
     setErrorMsg(null);
     try {
@@ -202,14 +195,14 @@ export function InteractiveTranslator() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          bytecode: compiled.bytecode,
+          source: compiled.source,
           inputs: parsedInputs,
           initialState: {},
         }),
       });
       const data = (await res.json()) as RunResponse;
       if (!res.ok || data.error) {
-        throw new Error(data.error || `VM execution failed (${res.status})`);
+        throw new Error(data.error || `Execution failed (${res.status})`);
       }
       setRunResult(data);
       setActiveTab("run");
@@ -331,7 +324,7 @@ export function InteractiveTranslator() {
               {(
                 [
                   { id: "spl", label: "SPL Source", icon: Code2 },
-                  { id: "bytecode", label: "Bytecode (SPLB 5)", icon: Cpu },
+                  { id: "audit", label: "Capabilities & AST", icon: Cpu },
                   { id: "run", label: "Run Results", icon: Play },
                 ] as const
               ).map(({ id, label, icon: Icon }) => (
@@ -456,15 +449,15 @@ export function InteractiveTranslator() {
             </div>
           )}
 
-          {/* TAB 2: Bytecode (SPLB 5) */}
-          {activeTab === "bytecode" && compiled && (
+          {/* TAB 2: Capabilities & AST Audit */}
+          {activeTab === "audit" && compiled && (
             <div className="flex flex-1 flex-col gap-3">
               <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
                 <span className="border border-neutral-950 bg-neutral-50 px-2.5 py-1 text-neutral-900">
                   SHA-256: <strong className="text-red-600">{compiled.sha256.slice(0, 16)}…</strong>
                 </span>
                 <span className="border border-neutral-300 bg-white px-2.5 py-1 text-neutral-700">
-                  Consts: {compiled.consts_count} · Schemas: {compiled.schemas_count}
+                  Functions: {compiled.functions.length} · Inputs: {compiled.inputs.length}
                 </span>
                 {compiled.capabilities.map((cap) => (
                   <span
@@ -476,7 +469,23 @@ export function InteractiveTranslator() {
                   </span>
                 ))}
               </div>
-              <CodeBlock code={compiled.bytecode} language="splb" title="workflow.splb — Canonical SPLB 5" maxHeight="390px" />
+              <CodeBlock
+                code={JSON.stringify(
+                  {
+                    source_sha256: compiled.sha256,
+                    catalog_sha256: compiled.catalog_sha256,
+                    capabilities: compiled.capabilities,
+                    inputs: compiled.inputs,
+                    states: compiled.states,
+                    functions: compiled.functions,
+                  },
+                  null,
+                  2
+                )}
+                language="json"
+                title="Static Capability & Signature Audit"
+                maxHeight="390px"
+              />
             </div>
           )}
 
@@ -486,9 +495,9 @@ export function InteractiveTranslator() {
               {!runResult ? (
                 <div className="flex flex-1 flex-col items-center justify-center border border-dashed border-neutral-400 bg-neutral-50 p-10 text-center">
                   <Cpu className="mb-3 h-7 w-7 text-neutral-400" />
-                  <div className="text-sm font-bold text-neutral-950">Ready to Execute on Deterministic Stack VM</div>
+                  <div className="text-sm font-bold text-neutral-950">Ready to Interpret Verified SPL AST</div>
                   <p className="mt-1 max-w-md text-xs text-neutral-600">
-                    Runs compiled <code className="font-semibold text-neutral-950">SPLB 5</code> bytecode live with{" "}
+                    Interprets the statically checked <code className="font-semibold text-neutral-950">.spl</code> AST directly in Node.js with{" "}
                     <code className="font-semibold text-neutral-950">{DEFAULT_TRANSLATE_MODEL}</code>,{" "}
                     <code className="font-semibold text-neutral-950">web.search</code>, and{" "}
                     <code className="font-semibold text-neutral-950">web.fetch</code>, then verifies strict offline

@@ -270,7 +270,7 @@ class Parser {
       const start = this.advance().span;
       const fields: Array<{ name: string; type: TypeAst; span: Span }> = [];
       while (!this.isPunct("}")) {
-        const fName = this.expectIdent();
+        const fName = this.expectIdent(true);
         this.expectPunct(":");
         const fType = this.parseTypeExpr();
         fields.push({ name: fName.value, type: fType, span: this.mergeSpan(fName.span, fType.span) });
@@ -336,7 +336,7 @@ class Parser {
     if (this.isKw("switch")) return this.parseSwitchStmt();
     if (this.isKw("while")) return this.parseWhileStmt();
     if (this.isKw("for")) return this.parseForStmt();
-    if (this.isKw("try")) return this.parseTryStmt();
+    if (this.isKw("try") && !this.isPunct("?", 1)) return this.parseTryStmt();
     if (this.isKw("return")) return this.parseReturnStmt();
     if (this.isKw("break")) {
       const s = this.advance().span;
@@ -583,14 +583,24 @@ class Parser {
     return this.parseLeftBinary(() => this.parseMul(), ["+", "-"]);
   }
   private parseMul(): Expr {
-    return this.parseLeftBinary(() => this.parseCast(), ["*", "/", "%"]);
+    return this.parseLeftBinary(() => this.parseTryOpt(), ["*", "/", "%"]);
+  }
+
+  private parseTryOpt(): Expr {
+    if (this.isKw("try") && this.isPunct("?", 1)) {
+      const tryTok = this.advance();
+      this.advance(); // '?'
+      const inner = this.parseTryOpt();
+      return { kind: "try_opt", expr: inner, span: this.mergeSpan(tryTok.span, inner.span) };
+    }
+    return this.parseCast();
   }
 
   private parseCast(): Expr {
     const expr = this.parseUnary();
     if (this.isKw("as")) {
       this.advance();
-      const targetTypeAst = this.parseTypeExpr();
+      const targetTypeAst = this.parseNullableType();
       return { kind: "cast", expr, targetTypeAst, span: this.mergeSpan(expr.span, targetTypeAst.span) };
     }
     return expr;
@@ -616,7 +626,7 @@ class Parser {
     while (true) {
       if (this.isPunct(".")) {
         this.advance();
-        const prop = this.expectIdent();
+        const prop = this.expectIdent(true);
         expr = {
           kind: "prop_access",
           object: expr,
@@ -626,7 +636,7 @@ class Parser {
         };
       } else if (this.isPunct("?.")) {
         this.advance();
-        const prop = this.expectIdent();
+        const prop = this.expectIdent(true);
         expr = {
           kind: "prop_access",
           object: expr,

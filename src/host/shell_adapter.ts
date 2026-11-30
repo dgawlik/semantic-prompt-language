@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { SignatureCatalog } from "../catalog.js";
 import { SplObject, SplRecoverableError, makeSplObject } from "../canonical.js";
-import { EffectDispatchResult } from "../vm.js";
+import { EffectDispatchResult } from "../interpreter.js";
 
 function renderArgvTemplate(template: string[], args: SplObject): string[] {
   const out: string[] = [];

@@ -2,7 +2,7 @@ import * as dns from "node:dns/promises";
 import * as net from "node:net";
 import { SignatureCatalog, WebMethod } from "../catalog.js";
 import { SplObject, SplRecoverableError, SplValue, makeSplObject } from "../canonical.js";
-import { EffectDispatchResult } from "../vm.js";
+import { EffectDispatchResult } from "../interpreter.js";
 
 export interface WebSearchResultItem {
   title: string;

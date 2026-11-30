@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { serverRunBytecode } from "@/lib/spl-server";
+import { serverRunSpl } from "@/lib/spl-server";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -7,15 +7,15 @@ export const maxDuration = 60;
 export async function POST(req: NextRequest) {
   try {
     const body = (await req.json()) as {
-      bytecode?: string;
+      source?: string;
       inputs?: Record<string, unknown>;
       initialState?: Record<string, unknown>;
     };
-    if (!body.bytecode || typeof body.bytecode !== "string") {
-      return NextResponse.json({ error: "Missing compiled SPLB 5 bytecode." }, { status: 400 });
+    if (!body.source || typeof body.source !== "string") {
+      return NextResponse.json({ error: "Missing SPL source code." }, { status: 400 });
     }
-    const result = await serverRunBytecode({
-      bytecode: body.bytecode,
+    const result = await serverRunSpl({
+      source: body.source,
       inputs: body.inputs,
       initialState: body.initialState,
     });

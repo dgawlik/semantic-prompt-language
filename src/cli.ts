@@ -13,17 +13,14 @@ import {
   canonicalJsonStringify,
   canonicalTraceJson,
   canonicalTypeString,
-  compileSource,
+  checkSource,
   createEmptyCatalog,
   createOfficialOpenAiClient,
-  parseBytecode,
-  runRustVm,
-  runVm,
-  sha256Hex,
+  runProgram,
   translateProseToSpl,
   validateSignatureCatalog,
 } from "./index.js";
-import { EffectRecord, EffectStartEvent, NormativeTrace, VmLimits, formatEffectArgsForDisplay } from "./vm.js";
+import { EffectRecord, EffectStartEvent, NormativeTrace, RuntimeLimits, formatEffectArgsForDisplay } from "./interpreter.js";
 import { StreamingSplPrinter, formatSplSource } from "./cli_highlight.js";
 
 const CLI_VERSION = "5.0.0";
@@ -160,32 +157,32 @@ function parseFlags(argv: string[], specs: FlagSpec[]): ParsedArgs {
 function printMainHelp(): void {
   console.log(
     [
-      `${c.bold("SPL v5")} ${c.dim(`(v${CLI_VERSION})`)} — Compile natural language into deterministic SPLB 6 bytecode`,
+      `${c.bold("SPL v5")} ${c.dim(`(v${CLI_VERSION})`)} — Translate natural language into statically verified SPL and interpret its AST directly in Node.js`,
       "",
       c.bold("USAGE"),
       "  spl <command> [options]",
       "",
       c.bold("COMMANDS"),
-      `  ${c.cyan("translate")}  Compile natural-language prose (.txt or -) into SPLB 6 bytecode`,
-      `  ${c.cyan("run")}        Execute .splb bytecode (or auto-compile .spl / .txt prose)`,
+      `  ${c.cyan("translate")}  Translate natural-language prose (.txt or -) into verified .spl source`,
+      `  ${c.cyan("run")}        Directly interpret .spl source (or auto-translate .txt prose) in Node.js`,
       `  ${c.cyan("replay")}     Strictly verify a trace offline (--strict) or recover from a WAL`,
-      `  ${c.cyan("inspect")}    Audit bytecode hash, capabilities, inputs, state, and disassembly`,
-      `  ${c.cyan("compile")}    Compile existing .spl source directly to .splb bytecode`,
+      `  ${c.cyan("inspect")}    Audit source SHA-256, catalog digest, capabilities, inputs, state, and functions`,
+      `  ${c.cyan("check")}      Parse and statically type/capability-check an .spl source file`,
       `  ${c.cyan("init")}       Scaffold a starter catalog.json and workflow.txt`,
       "",
       c.bold("QUICK EXAMPLES"),
-      `  ${c.dim("# 1. Compile prose -> bytecode")}`,
-      "  spl translate examples/02_invoice_extraction.txt -c examples/catalog.json -m gpt-4.1 -o invoice.splb",
+      `  ${c.dim("# 1. Translate prose -> verified .spl")}`,
+      "  spl translate examples/02_invoice_extraction.txt -c examples/catalog.json -m gpt-5 -o invoice.spl",
       "",
       `  ${c.dim("# 2. Inspect required capabilities & inputs")}`,
-      "  spl inspect invoice.splb",
+      "  spl inspect invoice.spl -c examples/catalog.json",
       "",
-      `  ${c.dim("# 3. Run bytecode with inputs file or --arg key=value")}`,
-      "  spl run invoice.splb -c examples/catalog.json -i examples/02_invoice_inputs.json --trace-out trace.json",
-      `  spl run invoice.splb -c examples/catalog.json --arg raw_document="Invoice #1: $50 USD"`,
+      `  ${c.dim("# 3. Run .spl directly with inputs file or --arg key=value")}`,
+      "  spl run invoice.spl -c examples/catalog.json -i examples/02_invoice_inputs.json --trace-out trace.json",
+      `  spl run invoice.spl -c examples/catalog.json --arg raw_document="Invoice #1: $50 USD"`,
       "",
       `  ${c.dim("# 4. Verify deterministic replay offline (0 API calls)")}`,
-      "  spl replay invoice.splb --trace trace.json --strict",
+      "  spl replay invoice.spl -c examples/catalog.json --trace trace.json --strict",
       "",
       `Run ${c.cyan("spl <command> --help")} for detailed options on any command.`,
     ].join("\n")
@@ -197,26 +194,25 @@ function printCommandHelp(cmd: string): void {
     translate: [
       `${c.bold("spl translate")} <prose.txt|-> [options]`,
       "",
-      "Compile natural-language instructions into canonical SPLB 6 bytecode via OpenAI Lark CFG.",
+      "Translate natural-language instructions into verified SPL v5 source via OpenAI Lark CFG.",
       "",
       c.bold("OPTIONS"),
       "  -c, --catalog <file>       Signature Catalog JSON (auto-uses ./catalog.json if present)",
       "  -m, --model <id>           OpenAI model ID (default: $SPL_MODEL, catalog default model, or gpt-5)",
-      "  -o, --out <file.splb>      Write compiled bytecode to file (prints to stdout if omitted)",
-      "      --emit-source <file>   Also save the generated SPL v5 source code (.spl)",
-      "      --max-attempts <n>     Max compile-repair attempts (default: 3)",
+      "  -o, --out <file.spl>       Write verified SPL source to file (prints to stdout if omitted)",
+      "      --max-attempts <n>     Max check-repair attempts (default: 3)",
       "      --temperature <n>      Explicit temperature (omitted by default for reasoning models)",
       "      --no-stream            Disable live colorized streaming of generated SPL code",
       "  -q, --quiet                Suppress progress logs and streamed preview on stderr",
-      "      --json                 Print machine-readable compilation summary JSON",
+      "      --json                 Print machine-readable check summary JSON",
       "",
       c.bold("EXAMPLE"),
-      "  spl translate examples/01_ticket_triage.txt -c examples/catalog.json -m gpt-6-luna --emit-source ticket.spl -o ticket.splb",
+      "  spl translate examples/01_ticket_triage.txt -c examples/catalog.json -m gpt-5 -o ticket.spl",
     ],
     run: [
-      `${c.bold("spl run")} <file.splb|file.spl|prose.txt|-> [options]`,
+      `${c.bold("spl run")} <file.spl|prose.txt|-> [options]`,
       "",
-      "Execute compiled SPLB 6 bytecode (or auto-compile .spl / .txt prose) on the deterministic VM.",
+      "Parse, statically check, and interpret an SPL v5 program (or auto-translate .txt prose) directly in Node.js.",
       "",
       c.bold("OPTIONS"),
       "  -c, --catalog <file>       Signature Catalog JSON (auto-uses ./catalog.json if present)",
@@ -230,23 +226,22 @@ function printCommandHelp(cmd: string): void {
       "      --js-tools <mod.mjs>   ESM module exporting host JS tool handlers",
       "      --mcp-config <file>    MCP servers JSON (stdio command/args & HTTP server url/headers)",
       "      --mcp-module <mod.mjs> Custom ESM module exporting default MCP handler(server, tool, args)",
-      "      --limits <file.json>   Override VM logical limits JSON",
+      "      --limits <file.json>   Override runtime logical limits JSON",
       "      --wal <wal.jsonl>      Append-only effect write-ahead log (also resumes if non-empty)",
-      "      --vm <rust|js>         Select VM runtime (default: js; 'rust' invokes ./vm spl-vm binary)",
       "      --trace-out <file>     Save full canonical trace JSON to file",
       "  -m, --model <id>           Translator model if running a .txt prose file directly",
-      "      --max-attempts <n>     Max compile-repair attempts for .txt files (default: 3)",
+      "      --max-attempts <n>     Max check-repair attempts for .txt files (default: 3)",
       "      --temperature <n>      Optional translator temperature for .txt files",
       "      --json                 Print full canonical trace JSON to stdout (default when piped)",
       "      --result-only          Print only the result JSON object to stdout",
       "  -q, --quiet                Suppress progress logs on stderr",
       "",
       c.bold("EXAMPLES"),
-      "  spl run ticket.splb -c examples/catalog.json -i examples/01_ticket_inputs.json -s state.json --commit-state",
-      '  spl run invoice.splb -c examples/catalog.json --arg raw_document="Acme Corp $50 USD"',
+      "  spl run ticket.spl -c examples/catalog.json -i examples/01_ticket_inputs.json -s state.json --commit-state",
+      '  spl run invoice.spl -c examples/catalog.json --arg raw_document="Acme Corp $50 USD"',
     ],
     replay: [
-      `${c.bold("spl replay")} <file.splb> [options]`,
+      `${c.bold("spl replay")} <file.spl> [options]`,
       "",
       "Strictly replay a recorded trace offline (0 API calls) or recover a crashed run from a WAL.",
       "",
@@ -254,35 +249,35 @@ function printCommandHelp(cmd: string): void {
       "  -t, --trace <file.json>    Recorded trace JSON file",
       "      --strict               Strict offline replay (traps with REPLAY_DIVERGENCE on any mismatch)",
       "      --wal <wal.jsonl>      Partial effect WAL for crash recovery",
-      "  -c, --catalog <file>       Signature Catalog JSON (needed for live recovery)",
+      "  -c, --catalog <file>       Signature Catalog JSON (auto-uses ./catalog.json if present)",
       "  -i, --inputs <file.json>   Override inputs (for WAL recovery without trace)",
       "  -s, --state <file.json>    Initial state (for WAL recovery without trace)",
       "      --mount <root=dir>     Virtual FS mounts for live recovery (repeatable)",
       "      --js-tools <mod.mjs>   Host JS tools for live recovery",
+      "      --mcp-config <file>    MCP servers JSON for live recovery",
       "      --mcp-module <mod.mjs> MCP handler for live recovery",
       "      --trace-out <file>     Write replayed trace JSON to file",
       "      --json                 Output raw canonical trace JSON",
       "",
       c.bold("EXAMPLE"),
-      "  spl replay ticket.splb --trace trace.json --strict",
+      "  spl replay ticket.spl -c examples/catalog.json --trace trace.json --strict",
     ],
     inspect: [
-      `${c.bold("spl inspect")} <file.splb> [options]`,
+      `${c.bold("spl inspect")} <file.spl> [options]`,
       "",
-      "Audit bytecode SHA-256, catalog digest, capabilities, inputs, durable state, and functions.",
-      "",
-      c.bold("OPTIONS"),
-      "      --disasm               Also print the full SPLB 6 bytecode disassembly",
-      "      --json                 Output inspection report as JSON",
-    ],
-    compile: [
-      `${c.bold("spl compile")} <source.spl|-> [options]`,
-      "",
-      "Compile an SPL v5 source file into canonical UTF-8 SPLB 6 bytecode.",
+      "Audit source SHA-256, catalog digest, capabilities, inputs, durable state, and functions.",
       "",
       c.bold("OPTIONS"),
       "  -c, --catalog <file>       Signature Catalog JSON (auto-uses ./catalog.json if present)",
-      "  -o, --out <file.splb>      Write bytecode to file (prints to stdout if omitted)",
+      "      --json                 Output inspection report as JSON",
+    ],
+    check: [
+      `${c.bold("spl check")} <source.spl|-> [options]`,
+      "",
+      "Parse and statically type/capability-check an SPL v5 source file without executing.",
+      "",
+      c.bold("OPTIONS"),
+      "  -c, --catalog <file>       Signature Catalog JSON (auto-uses ./catalog.json if present)",
       "  -q, --quiet                Suppress status message on stderr",
     ],
     init: [
@@ -460,7 +455,7 @@ function printPrettyTrace(trace: NormativeTrace, savedStatePath?: string, traceO
       console.log(formatPrettyJson(r.final_state));
     }
   } else {
-    console.log(`${c.red(c.bold(`✗ TRAP [${r.trap_code}]`))} ${c.dim(`at ${r.trap_fn}:${String(r.trap_pc).padStart(4, "0")}`)}`);
+    console.log(`${c.red(c.bold(`✗ TRAP [${r.trap_code}]`))} ${c.dim(`at ${r.trap_fn}:line ${r.trap_line}`)}`);
     console.log(`  ${r.trap_message}`);
     console.log(c.dim(`  (durable state rolled back; steps=${r.metrics.steps}, effects=${r.metrics.effects_count})`));
   }
@@ -545,14 +540,15 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
   console.log(`${c.green("✓")} Created ${c.cyan(path.relative(process.cwd(), wfPath) || "workflow.txt")}`);
   console.log("");
   console.log("Next steps:");
-  console.log(`  1. spl translate workflow.txt -o workflow.splb`);
-  console.log(`  2. spl run workflow.splb --arg text="Loved the fast delivery!"`);
+  console.log(`  1. spl translate workflow.txt -o workflow.spl`);
+  console.log(`  2. spl run workflow.spl --arg text="Loved the fast delivery!"`);
 }
 
 async function cmdInspect(rawArgs: string[]): Promise<void> {
   const parsed = parseFlags(rawArgs, [
-    { name: "disasm", takesValue: false },
+    { name: "catalog", short: "c", takesValue: true },
     { name: "json", takesValue: false },
+    { name: "quiet", short: "q", takesValue: false },
     { name: "help", short: "h", takesValue: false },
   ]);
   if (parsed.bools.help || parsed.positionals.length === 0) {
@@ -561,39 +557,57 @@ async function cmdInspect(rawArgs: string[]): Promise<void> {
     return;
   }
 
-  const bcPath = parsed.positionals[0];
-  const raw = readTextOrStdin(bcPath);
-  const prog = parseBytecode(raw);
-  const bcSha = sha256Hex(raw);
+  const srcPath = parsed.positionals[0];
+  const quiet = Boolean(parsed.bools.quiet);
+  const { catalog } = resolveCatalog(parsed.values.catalog, quiet);
+  const raw = readTextOrStdin(srcPath);
+
+  let res: ReturnType<typeof checkSource>;
+  try {
+    res = checkSource(raw, catalog);
+  } catch (err) {
+    if (err instanceof SplCompileError) {
+      console.error(formatCompileError(err, raw));
+      process.exitCode = 1;
+      return;
+    }
+    throw err;
+  }
+
+  const prog = res.checked;
 
   if (parsed.bools.json || !process.stdout.isTTY) {
     const info = {
-      spec_version: prog.specVersion,
-      bytecode_sha256: bcSha,
-      catalog_sha256: prog.catalogSha256,
-      capabilities: prog.capabilities,
-      inputs: prog.inputs.map((i) => ({ name: i.name, type: canonicalTypeString(i.type), default: i.defaultRef })),
-      state: prog.states.map((s) => ({ name: s.name, type: canonicalTypeString(s.type), init: s.initRef })),
-      consts_count: prog.consts.length,
-      schemas_count: prog.schemas.length,
+      spec_version: "5",
+      source_sha256: res.sha256,
+      catalog_sha256: res.catalogSha256,
+      capabilities: res.capabilities,
+      inputs: prog.inputs.map((i) => ({
+        name: i.name,
+        type: canonicalTypeString(i.type),
+        required: !i.defaultExpr,
+      })),
+      state: prog.states.map((s) => ({
+        name: s.name,
+        type: canonicalTypeString(s.type),
+      })),
       functions: prog.functions.map((f) => ({
         name: f.name,
-        params: f.paramTypes.map(canonicalTypeString),
+        params: f.params.map((p) => `${p.name}: ${canonicalTypeString(p.type)}`),
         return_type: canonicalTypeString(f.retType),
-        locals: f.locals,
-        instructions: f.code.length,
+        locals: f.localsCount,
       })),
     };
     process.stdout.write(JSON.stringify(info, null, 2) + "\n");
     return;
   }
 
-  console.log(`${c.bold("SPLB 6 Bytecode")} ${c.dim(`(${bcPath})`)}`);
-  console.log(`  Bytecode SHA-256 : ${c.cyan(bcSha)}`);
-  console.log(`  Catalog SHA-256  : ${c.dim(prog.catalogSha256)}`);
+  console.log(`${c.bold("SPL v5 Program")} ${c.dim(`(${srcPath})`)}`);
+  console.log(`  Source SHA-256   : ${c.cyan(res.sha256)}`);
+  console.log(`  Catalog SHA-256  : ${c.dim(res.catalogSha256)}`);
   console.log(
     `  Capabilities     : ${
-      prog.capabilities.length > 0 ? prog.capabilities.map((x) => c.yellow(x)).join(", ") : c.dim("(pure — none)")
+      res.capabilities.length > 0 ? res.capabilities.map((x) => c.yellow(x)).join(", ") : c.dim("(pure — none)")
     }`
   );
 
@@ -601,7 +615,7 @@ async function cmdInspect(rawArgs: string[]): Promise<void> {
   console.log(c.bold(`Inputs (${prog.inputs.length}):`));
   if (prog.inputs.length === 0) console.log(c.dim("  (none)"));
   for (const inp of prog.inputs) {
-    const def = inp.defaultRef === "NONE" ? c.red("required") : c.dim(`default=${inp.defaultRef}`);
+    const def = !inp.defaultExpr ? c.red("required") : c.dim("optional");
     console.log(`  ${c.cyan(inp.name)}: ${canonicalTypeString(inp.type)}  [${def}]`);
   }
 
@@ -609,32 +623,25 @@ async function cmdInspect(rawArgs: string[]): Promise<void> {
   console.log(c.bold(`Durable State (${prog.states.length}):`));
   if (prog.states.length === 0) console.log(c.dim("  (none)"));
   for (const st of prog.states) {
-    console.log(`  ${c.cyan(st.name)}: ${canonicalTypeString(st.type)}  ${c.dim(`init=${st.initRef}`)}`);
+    console.log(`  ${c.cyan(st.name)}: ${canonicalTypeString(st.type)}`);
   }
 
   console.log("");
   console.log(c.bold(`Functions (${prog.functions.length}):`));
   for (const fn of prog.functions) {
-    const sig = `${fn.name}(${fn.paramTypes.map(canonicalTypeString).join(", ")}) -> ${canonicalTypeString(fn.retType)}`;
-    console.log(`  ${c.cyan(sig)}  ${c.dim(`locals=${fn.locals}, instructions=${fn.code.length}`)}`);
-  }
-
-  if (parsed.bools.disasm) {
-    console.log("");
-    console.log(c.bold("Disassembly:"));
-    console.log(raw.trimEnd());
+    const sig = `${fn.name}(${fn.params.map((p) => `${p.name}: ${canonicalTypeString(p.type)}`).join(", ")}) -> ${canonicalTypeString(fn.retType)}`;
+    console.log(`  ${c.cyan(sig)}  ${c.dim(`locals=${fn.localsCount}`)}`);
   }
 }
 
-async function cmdCompile(rawArgs: string[]): Promise<void> {
+async function cmdCheck(rawArgs: string[]): Promise<void> {
   const parsed = parseFlags(rawArgs, [
     { name: "catalog", short: "c", takesValue: true },
-    { name: "out", short: "o", takesValue: true },
     { name: "quiet", short: "q", takesValue: false },
     { name: "help", short: "h", takesValue: false },
   ]);
   if (parsed.bools.help || parsed.positionals.length === 0) {
-    printCommandHelp("compile");
+    printCommandHelp("check");
     if (!parsed.bools.help) process.exitCode = 1;
     return;
   }
@@ -645,16 +652,14 @@ async function cmdCompile(rawArgs: string[]): Promise<void> {
   const src = readTextOrStdin(srcPath);
 
   try {
-    const res = compileSource(src, catalog);
-    if (parsed.values.out) {
-      writeFileEnsuringDir(parsed.values.out, res.text);
-      if (!quiet) {
-        console.error(
-          `${c.green("✓", true)} Compiled ${srcPath} -> ${c.cyan(parsed.values.out, true)} ${c.dim(`(sha256: ${res.sha256.slice(0, 12)}...)`, true)}`
-        );
-      }
-    } else {
-      process.stdout.write(res.text);
+    const res = checkSource(src, catalog);
+    if (!quiet) {
+      console.error(
+        `${c.green("✓", true)} Verified ${c.cyan(srcPath, true)} ${c.dim(
+          `(sha256: ${res.sha256.slice(0, 12)}..., caps: ${res.capabilities.join(", ") || "none"})`,
+          true
+        )}`
+      );
     }
   } catch (err) {
     if (err instanceof SplCompileError) {
@@ -735,21 +740,23 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
         },
   });
 
+  const formattedSource = formatSplSource(res.source);
+
   if (parsed.values["emit-source"]) {
-    writeFileEnsuringDir(parsed.values["emit-source"], formatSplSource(res.source));
+    writeFileEnsuringDir(parsed.values["emit-source"], formattedSource);
     if (!quiet) console.error(`${c.green("✓", true)} Saved SPL source -> ${c.cyan(parsed.values["emit-source"], true)}`);
   }
 
   if (parsed.values.out) {
-    writeFileEnsuringDir(parsed.values.out, res.compiled.text);
+    writeFileEnsuringDir(parsed.values.out, formattedSource);
     if (parsed.bools.json) {
       process.stdout.write(
         JSON.stringify(
           {
             out: parsed.values.out,
             attempts: res.attempts,
-            bytecode_sha256: res.compiled.sha256,
-            capabilities: res.compiled.program.capabilities,
+            source_sha256: res.checked.sha256,
+            capabilities: res.checked.capabilities,
           },
           null,
           2
@@ -757,24 +764,24 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
       );
     } else if (!quiet) {
       console.error(
-        `${c.green("✓", true)} Compiled ${prosePath} -> ${c.cyan(parsed.values.out, true)} in ${res.attempts} attempt(s)`
+        `${c.green("✓", true)} Translated ${prosePath} -> ${c.cyan(parsed.values.out, true)} in ${res.attempts} attempt(s)`
       );
       console.error(
         c.dim(
-          `  sha256: ${res.compiled.sha256.slice(0, 16)}...  caps: ${
-            res.compiled.program.capabilities.join(", ") || "(none)"
+          `  sha256: ${res.checked.sha256.slice(0, 16)}...  caps: ${
+            res.checked.capabilities.join(", ") || "(none)"
           }`,
           true
         )
       );
-      const reqInputs = res.compiled.program.inputs.filter((i) => i.defaultRef === "NONE");
+      const reqInputs = res.checked.checked.inputs.filter((i) => !i.defaultExpr);
       if (reqInputs.length > 0) {
         const argHint = reqInputs.map((i) => `--arg ${i.name}=<${canonicalTypeString(i.type)}>`).join(" ");
         console.error(c.dim(`  Run: spl run ${parsed.values.out} ${argHint}`, true));
       }
     }
   } else {
-    process.stdout.write(res.compiled.text);
+    process.stdout.write(formattedSource);
   }
 }
 
@@ -793,7 +800,6 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
     { name: "mcp-module", takesValue: true },
     { name: "limits", takesValue: true },
     { name: "wal", takesValue: true },
-    { name: "vm", takesValue: true },
     { name: "trace-out", aliases: ["save-trace"], takesValue: true },
     { name: "model", short: "m", takesValue: true },
     { name: "max-attempts", takesValue: true },
@@ -813,15 +819,13 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
 
   const filePath = parsed.positionals[0];
   const quiet = Boolean(parsed.bools.quiet);
-  const { catalog, pathUsed: catPath } = resolveCatalog(parsed.values.catalog, quiet);
+  const { catalog } = resolveCatalog(parsed.values.catalog, quiet);
   const raw = readTextOrStdin(filePath);
 
-  let bytecode: string;
-  if (filePath.endsWith(".splb")) {
-    bytecode = raw;
-  } else if (filePath.endsWith(".spl")) {
+  let checkedRes: ReturnType<typeof checkSource>;
+  if (filePath.endsWith(".spl") || filePath === "-") {
     try {
-      bytecode = compileSource(raw, catalog).text;
+      checkedRes = checkSource(raw, catalog);
     } catch (err) {
       if (err instanceof SplCompileError) {
         console.error(formatCompileError(err, raw));
@@ -869,10 +873,10 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
             }
           },
     });
-    bytecode = translated.compiled.text;
+    checkedRes = translated.checked;
   }
 
-  const prog = parseBytecode(bytecode);
+  const prog = checkedRes.checked;
   const inputTypeMap = new Map(prog.inputs.map((inp) => [inp.name, inp.type]));
 
   // Build inputs from --inputs / --input-json / repeatable --arg key=val
@@ -893,7 +897,7 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
 
   // Friendly pre-flight check for missing required inputs
   const missing = prog.inputs.filter(
-    (inp) => inp.defaultRef === "NONE" && !Object.prototype.hasOwnProperty.call(inputs, inp.name)
+    (inp) => !inp.defaultExpr && !Object.prototype.hasOwnProperty.call(inputs, inp.name)
   );
   if (missing.length > 0) {
     const list = missing.map((m) => `  - ${m.name}: ${canonicalTypeString(m.type)}`).join("\n");
@@ -911,7 +915,7 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
       : {};
 
   const limits = parsed.values.limits
-    ? (JSON.parse(fs.readFileSync(parsed.values.limits, "utf8")) as Partial<VmLimits>)
+    ? (JSON.parse(fs.readFileSync(parsed.values.limits, "utf8")) as Partial<RuntimeLimits>)
     : undefined;
 
   const walPath = parsed.values.wal;
@@ -921,74 +925,50 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
   }
 
   const fsRootMounts = parseMounts(parsed.multi.mount ?? []);
-  const vmEngine = (parsed.values.vm ?? "js").toLowerCase();
+  const jsTools = await loadJsTools(parsed.values["js-tools"]);
+  let mcpManager: McpClientManager | undefined;
+  let mcpHandler = await loadMcpHandler(parsed.values["mcp-module"]);
+  if (parsed.values["mcp-config"]) {
+    const rawMcp = JSON.parse(fs.readFileSync(parsed.values["mcp-config"], "utf8"));
+    mcpManager = McpClientManager.fromConfigFileObject(rawMcp);
+    mcpHandler = mcpManager.asHandler();
+  }
+  const openaiClient = process.env.OPENAI_API_KEY ? createOfficialOpenAiClient() : undefined;
+  const dispatcher = new HostRuntime({ catalog, openaiClient, fsRootMounts, jsTools, mcpHandler });
 
   let trace: NormativeTrace;
-  if (vmEngine === "rust") {
-    const rawMcp = parsed.values["mcp-config"]
-      ? (JSON.parse(fs.readFileSync(parsed.values["mcp-config"], "utf8")) as Record<string, unknown>)
-      : undefined;
-    trace = await runRustVm({
-      bytecode,
-      catalog: catPath ? catalog : undefined,
+  try {
+    trace = await runProgram({
+      checked: prog,
+      sourceSha256: checkedRes.sha256,
+      catalog,
       inputs,
       initialState,
       limits,
-      mounts: fsRootMounts,
-      mcpServers: rawMcp,
-      jsToolsPath: parsed.values["js-tools"],
-      replayEffects: existingWal && existingWal.length > 0 ? existingWal : undefined,
-      walPath,
-      quiet,
-      streamStderr: !quiet,
-    });
-    if (trace.result.status === "ok" && saveStatePath) {
-      writeFileEnsuringDir(saveStatePath, canonicalJsonStringify(trace.result.final_state) + "\n");
-    }
-  } else {
-    const jsTools = await loadJsTools(parsed.values["js-tools"]);
-    let mcpManager: McpClientManager | undefined;
-    let mcpHandler = await loadMcpHandler(parsed.values["mcp-module"]);
-    if (parsed.values["mcp-config"]) {
-      const rawMcp = JSON.parse(fs.readFileSync(parsed.values["mcp-config"], "utf8"));
-      mcpManager = McpClientManager.fromConfigFileObject(rawMcp);
-      mcpHandler = mcpManager.asHandler();
-    }
-    const openaiClient = process.env.OPENAI_API_KEY ? createOfficialOpenAiClient() : undefined;
-    const dispatcher = new HostRuntime({ catalog, openaiClient, fsRootMounts, jsTools, mcpHandler });
-
-    try {
-      trace = await runVm({
-        bytecode: prog,
-        catalog: catPath ? catalog : undefined,
-        inputs,
-        initialState,
-        limits,
-        dispatcher,
-        replayLog: existingWal && existingWal.length > 0 ? existingWal : undefined,
-        replayMode: existingWal && existingWal.length > 0 ? "recovery" : "live",
-        onLog: quiet ? () => {} : (msg) => printEagerLog(msg),
-        onEffectStart: quiet ? undefined : (ev) => printEagerEffectStart(ev),
-        onEffectRecorded:
-          walPath || !quiet
-            ? (rec) => {
-                if (walPath) {
-                  appendFileEnsuringDir(walPath, canonicalJsonStringify(rec) + "\n");
-                }
-                if (!quiet) {
-                  printEagerEffectOutcome(rec);
-                }
+      dispatcher,
+      replayLog: existingWal && existingWal.length > 0 ? existingWal : undefined,
+      replayMode: existingWal && existingWal.length > 0 ? "recovery" : "live",
+      onLog: quiet ? () => {} : (msg) => printEagerLog(msg),
+      onEffectStart: quiet ? undefined : (ev) => printEagerEffectStart(ev),
+      onEffectRecorded:
+        walPath || !quiet
+          ? (rec) => {
+              if (walPath) {
+                appendFileEnsuringDir(walPath, canonicalJsonStringify(rec) + "\n");
               }
-            : undefined,
-        onCommitState: saveStatePath
-          ? (finalState) => {
-              writeFileEnsuringDir(saveStatePath, canonicalJsonStringify(finalState) + "\n");
+              if (!quiet) {
+                printEagerEffectOutcome(rec);
+              }
             }
           : undefined,
-      });
-    } finally {
-      await mcpManager?.close();
-    }
+      onCommitState: saveStatePath
+        ? (finalState) => {
+            writeFileEnsuringDir(saveStatePath, canonicalJsonStringify(finalState) + "\n");
+          }
+        : undefined,
+    });
+  } finally {
+    await mcpManager?.close();
   }
 
   const traceOutPath = parsed.values["trace-out"];
@@ -1033,15 +1013,15 @@ async function cmdReplay(rawArgs: string[]): Promise<void> {
     return;
   }
 
-  const bcPath = parsed.positionals[0];
-  const bc = readTextOrStdin(bcPath);
+  const srcPath = parsed.positionals[0];
+  const src = readTextOrStdin(srcPath);
   const strict = Boolean(parsed.bools.strict);
   const quiet = Boolean(parsed.bools.quiet);
-  const { catalog, pathUsed: catPath } = resolveCatalog(parsed.values.catalog, quiet);
+  const { catalog } = resolveCatalog(parsed.values.catalog, quiet);
 
   let inputs: Record<string, unknown> = {};
   let initialState: Record<string, unknown> = {};
-  let limits: Partial<VmLimits> | undefined;
+  let limits: Partial<RuntimeLimits> | undefined;
   let replayLog: EffectRecord[] = [];
   let prevTrace: NormativeTrace | null = null;
 
@@ -1082,9 +1062,9 @@ async function cmdReplay(rawArgs: string[]): Promise<void> {
 
   let trace: NormativeTrace;
   try {
-    trace = await runVm({
-      bytecode: bc,
-      catalog: catPath ? catalog : undefined,
+    trace = await runProgram({
+      source: src,
+      catalog,
       inputs,
       initialState,
       limits,
@@ -1145,7 +1125,7 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd === "-v" || cmd === "--version") {
-    console.log(`spl v${CLI_VERSION} (SPLB 6)`);
+    console.log(`spl v${CLI_VERSION} (AST interpreter)`);
     return;
   }
 
@@ -1155,8 +1135,8 @@ async function main(): Promise<void> {
       return cmdInit(rest);
     case "inspect":
       return cmdInspect(rest);
-    case "compile":
-      return cmdCompile(rest);
+    case "check":
+      return cmdCheck(rest);
     case "translate":
       return cmdTranslate(rest);
     case "run":
@@ -1164,7 +1144,7 @@ async function main(): Promise<void> {
     case "replay":
       return cmdReplay(rest);
     default: {
-      const known = ["init", "inspect", "compile", "translate", "run", "replay"];
+      const known = ["init", "inspect", "check", "translate", "run", "replay"];
       const closest = known.map((k) => ({ k, d: levenshtein(cmd, k) })).sort((a, b) => a.d - b.d)[0];
       const hint = closest && closest.d <= 3 ? ` Did you mean '${closest.k}'?` : "";
       throw new Error(`Unknown command '${cmd}'.${hint} Run 'spl --help' to see available commands.`);

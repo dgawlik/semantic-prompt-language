@@ -1,6 +1,6 @@
 import { SignatureCatalog } from "../catalog.js";
 import { SplObject, SplRecoverableError, SplValue, deepCloneSpl } from "../canonical.js";
-import { EffectDispatchResult } from "../vm.js";
+import { EffectDispatchResult } from "../interpreter.js";
 
 export type JsToolHandler = (args: SplObject) => Promise<unknown> | unknown;
 export type McpToolHandler = (server: string, tool: string, args: SplObject) => Promise<unknown>;

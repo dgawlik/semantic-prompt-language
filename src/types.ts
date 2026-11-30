@@ -799,6 +799,7 @@ export type Expr =
   | { kind: "unary"; op: UnaryOp; operand: Expr; span: Span }
   | { kind: "binary"; op: BinaryOp; left: Expr; right: Expr; span: Span }
   | { kind: "cast"; expr: Expr; targetTypeAst: TypeAst; span: Span }
+  | { kind: "try_opt"; expr: Expr; span: Span }
   | { kind: "prop_access"; object: Expr; property: string; optional: boolean; span: Span }
   | { kind: "index_access"; object: Expr; index: Expr; optional: boolean; span: Span }
   | { kind: "call"; callee: Expr; args: Expr[]; span: Span }
