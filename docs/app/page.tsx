@@ -9,29 +9,30 @@ Use classifier_default to classify the ticket as "approve" or "reject" with min_
 - If "approve", increment approved_count and ask default to write a brief 1-sentence approval reply.
 - If "reject", return "rejected".`;
 
-const CATALOG_WALKTHROUGH = `{
-  "models": { "default": "gpt-6-luna" },
-  "decisions": { "classifier_default": "gpt-4.1-mini" }
-}`;
+const CATALOG_WALKTHROUGH = `[models]
+default = "gpt-6-luna"
+
+[decisions]
+classifier_default = "gpt-4.1-mini"`;
 
 const CLI_WALKTHROUGH = `# Translate natural language -> verified SPL source (streams live colorized SPL)
-spl translate ticket.txt -c catalog.json -o ticket.spl
+spl translate ticket.txt -c catalog.toml -o ticket.spl
 
 # Audit source SHA-256, exact capabilities, inputs, and durable state before running
-spl inspect ticket.spl -c catalog.json
+spl inspect ticket.spl -c catalog.toml
 
 # Interpret the checked AST directly in Node.js with transactional state & trace recording
-spl run ticket.spl -c catalog.json -i ticket_inputs.json -s state.json --commit-state --trace-out trace.json
+spl run ticket.spl -c catalog.toml -i ticket_inputs.json -s state.json --commit-state --trace-out trace.json
 
 # Verify byte-identical execution offline (0 API calls; traps on REPLAY_DIVERGENCE)
-spl replay ticket.spl -c catalog.json --trace trace.json --strict`;
+spl replay ticket.spl -c catalog.toml --trace trace.json --strict`;
 
 const QUICKSTART_CLI = `git clone https://github.com/dgawlik/semantic-prompt-language.git
 cd semantic-prompt-language
 npm install && npm run build
 npm link
 
-# Scaffold a starter catalog.json and workflow.txt
+# Scaffold a starter catalog.toml and workflow.txt
 spl init
 
 # Optional: install VS Code syntax highlighting for .spl
@@ -84,7 +85,7 @@ const FEATURES = [
   {
     num: "04",
     title: "Restricted Capabilities by Default",
-    body: "Everything omitted from catalog.json is denied: argv-only shell.run (execFile, shell: false), SSRF-protected web.fetch, typed JS tools (--js-tools), and external stdio/HTTP MCP servers (--mcp-config).",
+    body: "Everything omitted from catalog.toml is denied: argv-only shell.run (execFile, shell: false), SSRF-protected web.fetch, typed JS tools (--js-tools), and external stdio/HTTP MCP servers (--mcp-config).",
   },
   {
     num: "05",
@@ -193,7 +194,7 @@ export default function LandingPage() {
           {[
             {
               n: "1",
-              t: "Prose + catalog.json",
+              t: "Prose + catalog.toml",
               d: "Write the workflow in plain English alongside a compact catalog declaring allowed models, folders, web domains, shell profiles, JS tools, and MCP servers.",
             },
             {
@@ -285,7 +286,7 @@ export default function LandingPage() {
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
           <div className="space-y-5 lg:col-span-5">
             <CodeBlock code={PROSE_WALKTHROUGH} language="text" title="1. ticket.txt (Natural Language)" />
-            <CodeBlock code={CATALOG_WALKTHROUGH} language="json" title="2. catalog.json (Minimal Permissions)" />
+            <CodeBlock code={CATALOG_WALKTHROUGH} language="toml" title="2. catalog.toml (Minimal Permissions)" />
           </div>
           <div className="lg:col-span-7">
             <CodeBlock code={CLI_WALKTHROUGH} language="bash" title="3. Translate, Inspect, Run & Strict Replay" />

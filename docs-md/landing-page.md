@@ -25,7 +25,7 @@ Traditional agent loops let an LLM improvise branching, retries, and tool calls 
 ## How It Works
 
 ```text
-Natural Language + catalog.json
+Natural Language + catalog.toml
    │  Catalog-Specialized OpenAI Lark CFG Decoding + Bounded Check-Repair Loop
    ▼
 Verified SPL v5 Source (.spl)  ──►  Static Type & Capability Checker
@@ -36,8 +36,8 @@ Direct Node.js AST Interpreter (Logical Limits + Sandboxed Effects + WAL)
 Result + Atomic Durable State Commit + Replayable Normative Trace
 ```
 
-1. **Describe the workflow in prose + `catalog.json`:** Write what the workflow should do in natural language alongside a compact `catalog.json` declaring permitted models, folders, web domains, shell profiles, JS tools, and MCP servers.
-2. **Catalog-specialized Lark CFG constrained decoding:** OpenAI's `llguidance` engine enforces SPL's Context-Free Grammar specialized to your `catalog.json` token-by-token—locking allowed profiles, FS roots/ops, tool names, and option keys at decode time.
+1. **Describe the workflow in prose + `catalog.toml`:** Write what the workflow should do in natural language alongside a compact `catalog.toml` declaring permitted models, folders, web domains, shell profiles, JS tools, and MCP servers.
+2. **Catalog-specialized Lark CFG constrained decoding:** OpenAI's `llguidance` engine enforces SPL's Context-Free Grammar specialized to your `catalog.toml` token-by-token—locking allowed profiles, FS roots/ops, tool names, and option keys at decode time.
 3. **Static typechecking & capability verification:** The checker verifies strict types (`int`/`float`, nullability narrowing, exhaustive `switch`, `try?` expressions, pure state initializers) and catalog permissions. If any check fails, structured diagnostics feed back into a bounded check-repair loop.
 4. **Direct Node.js AST interpretation & offline replay:** The single-Node AST interpreter verifies capabilities and inputs upfront, enforces deterministic step/memory/effect limits, validates every external effect payload at runtime, commits `state` atomically on clean exit, and records every effect outcome for crash recovery or zero-API-call strict replay.
 
@@ -54,27 +54,28 @@ Use classifier_default to classify the ticket as "approve" or "reject" with min_
 - If "reject", return "rejected".
 ```
 
-**2. Declare permissions in a minimal `catalog.json`:**
-```json
-{
-  "models": { "default": "gpt-6-luna" },
-  "decisions": { "classifier_default": "gpt-4.1-mini" }
-}
+**2. Declare permissions in a minimal `catalog.toml`:**
+```toml
+[models]
+default = "gpt-6-luna"
+
+[decisions]
+classifier_default = "gpt-4.1-mini"
 ```
 
 **3. Translate, audit, run, and strictly replay from the CLI:**
 ```bash
 # Translate natural language -> verified SPL source (streams live colorized SPL)
-spl translate ticket.txt -c catalog.json -o ticket.spl
+spl translate ticket.txt -c catalog.toml -o ticket.spl
 
 # Audit source SHA-256, exact capabilities, inputs, and durable state before running
-spl inspect ticket.spl -c catalog.json
+spl inspect ticket.spl -c catalog.toml
 
 # Interpret the checked AST directly in Node.js with transactional state & trace recording
-spl run ticket.spl -c catalog.json -i ticket_inputs.json -s state.json --commit-state --trace-out trace.json
+spl run ticket.spl -c catalog.toml -i ticket_inputs.json -s state.json --commit-state --trace-out trace.json
 
 # Verify byte-identical execution offline (0 API calls; traps on REPLAY_DIVERGENCE)
-spl replay ticket.spl -c catalog.json --trace trace.json --strict
+spl replay ticket.spl -c catalog.toml --trace trace.json --strict
 ```
 
 ---
@@ -85,8 +86,8 @@ spl replay ticket.spl -c catalog.json --trace trace.json --strict
 - **Leaf Decision & Generation APIs:**
   - `model.decide`: Closed-set judgment backed by logprob-scored softmax classification, optional `min_confidence` thresholds, and full probability vectors recorded in the trace.
   - `model.ask<T>`: Plain text or strict JSON-Schema-constrained output validated against `T` at the runtime boundary.
-- **Human-readable verified artifacts:** Translate once into clean, git-diffable `.spl` source and run it directly across environments—every artifact is content-addressed by SHA-256 and statically checked against `catalog.json`.
-- **Restricted capabilities by default:** Everything omitted from `catalog.json` is denied:
+- **Human-readable verified artifacts:** Translate once into clean, git-diffable `.spl` source and run it directly across environments—every artifact is content-addressed by SHA-256 and statically checked against `catalog.toml`.
+- **Restricted capabilities by default:** Everything omitted from `catalog.toml` is denied:
   - **Shell profiles (`shell.run`):** Named `argv`-only templates executed via `execFile` (`shell: false`)—zero shell interpolation, zero command injection.
   - **Network (`web.fetch` / `web.search`):** Domain allowlists, method restrictions, redirect/byte caps, and always-on SSRF private-IP blocking.
   - **Custom JS tools (`tool.<name>`):** Plug in typed `.mjs` handlers (`--js-tools`) with deep-cloned args and strict output schema validation.
@@ -123,7 +124,7 @@ cd semantic-prompt-language
 npm install && npm run build
 npm link
 
-# Scaffold a starter catalog.json and workflow.txt
+# Scaffold a starter catalog.toml and workflow.txt
 spl init
 
 # Optional: install VS Code syntax highlighting for .spl
@@ -131,5 +132,6 @@ npm run install:vscode
 ```
 
 - **Full Specification:** [`SPEC.md`](../SPEC.md)
-- **CLI & Configuration Guide:** [`README.md`](../README.md)
+- **Catalog Configuration Guide:** [`docs-md/catalog.md`](./catalog.md)
+- **CLI & Quickstart Guide:** [`README.md`](../README.md)
 - **Interactive Playground:** [`/playground`](/playground)

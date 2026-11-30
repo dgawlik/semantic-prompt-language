@@ -2,16 +2,16 @@
 
 **SPL v5** is a CLI translator, static checker, and direct Node.js AST interpreter that turns **natural-language instructions** into readable, verifiable, replayable `.spl` programs where **the deterministic runtime—not the LLM—owns control flow**.
 
-You write plain-English workflow instructions + a compact `catalog.json` declaring what models, folders, web domains, commands, or tools the workflow may use. The `spl` CLI translates your prose via **catalog-specialized OpenAI Lark CFG constrained decoding** and a **bounded check-repair loop** (streamed live with ANSI syntax coloring) into statically verified `.spl` source, then interprets its checked AST directly in Node.js while pushing model calls down to typed leaf effects (`model.decide` and `model.ask<T>`).
+You write plain-English workflow instructions + a compact `catalog.toml` declaring what models, folders, web domains, commands, or tools the workflow may use. The `spl` CLI translates your prose via **catalog-specialized OpenAI Lark CFG constrained decoding** and a **bounded check-repair loop** (streamed live with ANSI syntax coloring) into statically verified `.spl` source, then interprets its checked AST directly in Node.js while pushing model calls down to typed leaf effects (`model.decide` and `model.ask<T>`).
 
-See [SPEC.md](./SPEC.md) for the language specification.
+See [SPEC.md](./SPEC.md) for the language specification and [docs-md/catalog.md](./docs-md/catalog.md) for the complete catalog configuration reference.
 
 ---
 
 ## Architecture & Guarantees
 
 ```text
-Natural-language prose (.txt) + catalog.json
+Natural-language prose (.txt) + catalog.toml
    │  spl translate: Catalog-specialized OpenAI Lark CFG decoding + live syntax-colored stream
    │                 + static type/capability checker + bounded check-repair loop
    ▼
@@ -41,7 +41,7 @@ Byte-identical Normative Trace (or REPLAY_DIVERGENCE trap)
 Translating natural language into verified SPL is a **4-stage pipeline** that separates probabilistic synthesis from deterministic checking and AST execution:
 
 1. **Catalog-Specialized Lark CFG Constrained Decoding (`src/lark_grammar.ts`, `grammar/spl_v5.lark`):**
-   `translateProseToSpl` dynamically specializes SPL's Lark Context-Free Grammar to your `catalog.json`—locking allowed model/decision/shell profile literals, per-root read/write `fs.*` permissions and arities, `tool.*`/`mcp.*.*` names, and valid option keys—then sends it to OpenAI's Responses API (`syntax: "lark"`). OpenAI's `llguidance` engine masks token logits at every generation step so the model **cannot** emit syntax errors, invalid profiles/roots, arbitrary JavaScript, or dynamic code execution.
+   `translateProseToSpl` dynamically specializes SPL's Lark Context-Free Grammar to your `catalog.toml`—locking allowed model/decision/shell profile literals, per-root read/write `fs.*` permissions and arities, `tool.*`/`mcp.*.*` names, parameter keys, and valid option keys—then sends it to OpenAI's Responses API (`syntax: "lark"`). OpenAI's `llguidance` engine masks token logits at every generation step so the model **cannot** emit syntax errors, invalid profiles/roots, arbitrary JavaScript, or dynamic code execution.
 2. **Deterministic Lexing & Parsing (`src/lexer.ts`, `src/parser.ts`):**
    The emitted code is lexed (UTF-8 without BOM, CRLF normalized, 64-bit signed integer literal bounds checked, finite float literals verified) and parsed into a typed AST. Entry points are normalized to `fn main()` (either explicit `fn main` or script-shorthand top-level statements lowered to `main`, never both).
 3. **Static Type Checking & Capability Verification (`src/checker.ts`):**
@@ -49,7 +49,7 @@ Translating natural language into verified SPL is a **4-stage pipeline** that se
    - **Strict types & numerics:** No implicit `int`/`float` coercion (must cast explicitly via `as float` / `as int`), bitwise ops and `%` restricted to `int`, recursive type aliases forbidden (`E_RECURSIVE_TYPE`), and general unions forbidden (only closed string literal unions `"a" | "b"` and `T?`). Any non-void value widens directly into `json` fields such as `model.ask`'s `input` and `model.decide`'s `context`.
    - **Nullability & flow-sensitive narrowing:** Direct `.field` or `[i]` access on `T?` fails with `E_NULLABLE_ACCESS` unless narrowed via `if (x != null)` or early-exit `if (x == null) { return ...; }` (immutable bindings only), coalesced with `??`, optional-chained with `?.`, or produced via `try? <expr>`.
    - **Control flow & purity:** `switch` over `bool` or string literal unions must be exhaustive (`E_NON_EXHAUSTIVE_SWITCH`); `let` bindings and `input`s are immutable unless declared `let mut`; non-void functions must return on every path (`E_MISSING_RETURN`); `state` initializers must be pure (no effects or input/state reads).
-   - **Catalog & schema compliance:** Every profile/root name passed to `model.ask`, `model.decide`, `fs.*`, and `shell.run` MUST be a compile-time string literal present in `catalog.json` (with required `fs` permissions verified statically). Tool/shell args and returns are type-checked against catalog schemas, and `model.ask<T>` verifies `T` maps to OpenAI strict JSON Schema (`E_SCHEMA_NOT_STRICT`).
+   - **Catalog & schema compliance:** Every profile/root name passed to `model.ask`, `model.decide`, `fs.*`, and `shell.run` MUST be a compile-time string literal present in `catalog.toml` (with required `fs` permissions verified statically). Tool/shell args and returns are type-checked against catalog schemas, and `model.ask<T>` verifies `T` maps to OpenAI strict JSON Schema (`E_SCHEMA_NOT_STRICT`).
 4. **Bounded Check-Repair Loop (`src/host/openai_adapter.ts`):**
    If Stage 2 or 3 fails with `SplCompileError`, the translator feeds the structured diagnostics (`code`, `span`, `message`, `expected`, `found`—including allowed option keys) back to the model and retries up to `--max-attempts` (default `3`), still constrained by the catalog-specialized Lark CFG.
 
@@ -97,85 +97,70 @@ export OPENAI_API_KEY="sk-..."
 
 ---
 
-## Comprehensive `catalog.json` Guide
+## Comprehensive `catalog.toml` Guide
 
-`catalog.json` tells the SPL compiler which models, folders, web domains, shell commands, and tools a program is allowed to use. Everything omitted is **disabled by default**, and safe runtime defaults are applied automatically so you never have to write boilerplate JSON Schema.
+`catalog.toml` tells the SPL compiler which models, folders, web domains, shell commands, and tools a program is allowed to use. Everything omitted is **disabled by default**, and safe runtime defaults are applied automatically so you never have to write boilerplate JSON Schema.
 
-### 1. Minimal `catalog.json` (7 lines)
+> For every field, default, shorthand vs canonical syntax, and security detail, see the full reference in **[`docs-md/catalog.md`](./docs-md/catalog.md)**.
+
+### 1. Minimal `catalog.toml` (5 lines)
 
 If your workflow only uses LLM generation and decisions, this is all you need:
 
-```json
-{
-  "models": {
-    "default": "gpt-4.1"
-  },
-  "decisions": {
-    "classifier_default": "gpt-4.1-mini"
-  }
-}
+```toml
+[models]
+default = "gpt-4.1"
+
+[decisions]
+classifier_default = "gpt-4.1-mini"
 ```
 
-### 2. Full Human-Friendly `catalog.json`
+### 2. Full Human-Friendly `catalog.toml`
 
-Every section is optional. Include only what your workflow uses (see [`examples/catalog.json`](./examples/catalog.json)):
+Every section is optional. Include only what your workflow uses (see [`examples/security_review.catalog.toml`](./examples/security_review.catalog.toml)):
 
-```json
-{
-  "models": {
-    "default": "gpt-4.1",
-    "reasoning": { "model": "gpt-6-luna", "max_output_tokens": 4096 }
-  },
-  "decisions": {
-    "classifier_default": "gpt-4.1-mini"
-  },
-  "fs": {
-    "workspace": "read",
-    "output": "readwrite"
-  },
-  "web": {
-    "search": true,
-    "fetch": ["example.com", "*.docs.org"]
-  },
-  "shell": {
-    "git_status": {
-      "cmd": ["git", "status", "--porcelain", "--", "${path}"],
-      "cwd": "workspace",
-      "args": { "path?": "string" }
-    }
-  },
-  "tools": {
-    "score_risk": {
-      "args": { "amount_cents": "int", "account_age_days": "int" },
-      "returns": { "score": "float", "flagged": "bool" }
-    }
-  },
-  "mcp": {
-    "crm": {
-      "get_customer": {
-        "args": { "customer_id": "string" },
-        "returns": {
-          "tier": "\"free\" | \"pro\" | \"enterprise\"",
-          "account_age_days": "int"
-        }
-      }
-    }
-  }
-}
+```toml
+[models]
+default = "gpt-4.1"
+reasoning = { model = "gpt-6-luna", max_output_tokens = 4096 }
+
+[decisions]
+classifier_default = "gpt-4.1-mini"
+
+[fs]
+workspace = "read"
+output = "readwrite"
+
+[web]
+search = true
+fetch = ["example.com", "*.docs.org"]
+
+[shell.git_status]
+cmd = ["git", "status", "--porcelain", "--", "${path}"]
+cwd = "workspace"
+args = { "path?" = "string" }
+
+[tools.score_risk]
+args = { amount_cents = "int", account_age_days = "int" }
+returns = { score = "float", flagged = "bool" }
+
+[mcp.crm.get_customer]
+args = { customer_id = "string" }
+returns = { tier = '"free" | "pro" | "enterprise"', account_age_days = "int" }
 ```
 
 ### 3. Section-by-Section Reference & Defaults
 
 | Section | Shorthand | What It Expands To (Automatic Defaults) |
 |---|---|---|
-| **`models`** | `"default": "gpt-4.1"` | OpenAI Responses API, `max_output_tokens: 2048`, `strict_schema: true`, `store: false`, `temperature` omitted (safe for `gpt-5`/`gpt-6`/reasoning models). Override with `{ "model": "...", "max_output_tokens": 4096, "temperature": 0 }`. |
-| **`decisions`** | `"classifier_default": "gpt-4.1-mini"` | `adapter: "openai_logprobs"`, `top_logprobs: 20`, `store: false`. Override with `{ "model": "...", "top_logprobs": 10 }`. |
-| **`fs`** | `"workspace": "read"` or `"output": "readwrite"` | `"read"` grants `read`, `exists`, `list`, `stat`; `"readwrite"` adds `write` and `append`. Max file size defaults to **1 MB**. Path traversal (`..`, absolute paths, symlink escapes) is always blocked. |
-| **`web.search`** | `"search": true` (or a number like `10`) | Enables `web.search` with `max_results_cap: 5` (or the specified number). |
-| **`web.fetch`** | `"fetch": ["example.com", "*.docs.org"]` (or `true`) | Enables `GET`/`HEAD` requests to the listed domains (`*` wildcard subdomains supported), **SSRF private/loopback IP blocking always on**, max 3 redirects, 512 KB response cap. For `POST` or custom caps, pass `{ "domains": [...], "methods": ["GET", "POST"] }`. |
-| **`shell`** | `{ "cmd": ["git", "status", "--", "${path}"], "cwd": "workspace", "args": { "path?": "string" } }` | Runs directly via `execFile` (`shell: false`, zero shell interpolation!). Defaults: empty env, 10s timeout, 64 KB stdout/stderr cap. Optional `${param}` segments are omitted when `null`. |
-| **`tools`** | `{ "args": { ... }, "returns": { ... } }` | Registers a typed host JS tool (`tool.<name>(args)`). Defaults to 10s timeout. Arguments and return values are statically checked at compile time and validated at runtime. |
-| **`mcp`** | `{ "<server>": { "<tool>": { "args": ..., "returns": ... } } }` | Registers a typed MCP server tool (`mcp.<server>.<tool>(args)`). Defaults to 10s timeout. |
+| **`[models]`** | `default = "gpt-4.1"` | OpenAI Responses API, `max_output_tokens = 16384`, `strict_schema = true`, `store = false`, `temperature` omitted (safe for `gpt-5`/`gpt-6`/reasoning models). Override with `{ model = "...", max_output_tokens = 4096, temperature = 0 }`. |
+| **`[decisions]`** | `classifier_default = "gpt-4.1-mini"` | `adapter = "openai_logprobs"`, `top_logprobs = 20`, `store = false`. Override with `{ model = "...", top_logprobs = 10 }`. |
+| **`[fs]`** | `workspace = "read"` or `output = "readwrite"` | `"read"` grants `read`, `exists`, `list`, `stat` (plus `walk`); `"readwrite"` adds `write` and `append`. Max file size defaults to **1 MB**. Path traversal (`..`, absolute paths, symlink escapes) is always blocked. |
+| **`[web]` (`search`)** | `search = true` (or a number like `10`) | Enables `web.search` with `max_results_cap = 5` (or the specified number). |
+| **`[web]` (`fetch`)** | `fetch = ["example.com", "*.docs.org"]` (or `true`) | Enables `GET`/`HEAD` requests to the listed domains (`*` wildcard subdomains supported), **SSRF private/loopback IP blocking always on**, max 3 redirects, 512 KB response cap. For `POST` or custom caps, use `[web.fetch]`. |
+| **`[shell.<name>]`** | `cmd = ["git", "status", "--", "${path}"]`, `cwd = "workspace"`, `args = { "path?" = "string" }` | Runs directly via `execFile` (`shell: false`, zero shell interpolation!). Defaults: empty env, 10s timeout, 64 KB stdout/stderr cap. Optional `${param}` segments are omitted when `null`. |
+| **`[tools.<name>]`** | `args = { ... }`, `returns = { ... }` | Registers a typed host JS tool (`tool.<name>(args)`). Defaults to 10s timeout. Arguments and return values are statically checked at compile time and validated at runtime. |
+| **`[mcp.<server>.<tool>]`** | `args = { ... }`, `returns = { ... }` | Registers a typed MCP server tool (`mcp.<server>.<tool>(args)`). Defaults to 10s timeout. |
 
 ### 4. Type Shorthand for `args` and `returns`
 
@@ -185,13 +170,13 @@ Instead of verbose JSON Schema, write compact SPL types directly:
 |---|---|
 | `"int"`, `"float"`, `"string"`, `"bool"`, `"json"` | Primitive / JSON types |
 | `"string?"` | Nullable type (`string \| null`) |
-| `"field?": "string"` | Optional object property (may be omitted in calls) |
+| `"field?" = "string"` | Optional object property (may be omitted in calls) |
 | `"list<string>"` | Homogeneous list |
 | `"map<string, int>"` | String-keyed map |
-| `"\"free\" \| \"pro\" \| \"enterprise\""` | Closed string literal union (enum) |
-| `{ "nested": "int" }` | Closed nested object (`additionalProperties: false`) |
+| `'"free" \| "pro" \| "enterprise"'` | Closed string literal union (enum — single-quoted TOML literal string needs no escapes) |
+| `{ nested = "int" }` | Closed nested object (`additionalProperties: false`) |
 
-> **Full Canonical JSON Schema Compatibility:** Verbose canonical catalogs (`spec_version`, `fs_roots`, `shell_profiles`, `js_tools`, `mcp_tools`, `params_schema`, `result_schema`) remain 100% supported—shorthand normalizes deterministically into the exact same canonical representation before hashing `catalog_sha256`.
+> **Full Canonical & JSON Compatibility:** Canonical table names (`spec_version`, `fs_roots`, `shell_profiles`, `js_tools`, `mcp_tools`, `params_schema`, `result_schema`) and legacy `.json` catalog files remain supported—shorthand normalizes deterministically into the exact same canonical representation before hashing `catalog_sha256`.
 
 ---
 
@@ -200,32 +185,27 @@ Instead of verbose JSON Schema, write compact SPL types directly:
 ### 1. Shell Profiles (`shell.run`)
 
 **What is a shell profile?**
-A shell profile is a **named, pre-approved command template** declared in `catalog.json` that executes a binary directly via `execFile` (`shell: false`) with an explicit `argv` array. SPL programs **never** run arbitrary shell strings (`/bin/sh -c` or `cmd.exe /c` are strictly forbidden), so metacharacters like `; rm -rf /`, `|`, `$(...)`, or backticks inside arguments are treated purely as literal strings—eliminating command injection by construction.
+A shell profile is a **named, pre-approved command template** declared in `catalog.toml` that executes a binary directly via `execFile` (`shell: false`) with an explicit `argv` array. SPL programs **never** run arbitrary shell strings (`/bin/sh -c` or `cmd.exe /c` are strictly forbidden), so metacharacters like `; rm -rf /`, `|`, `$(...)`, or backticks inside arguments are treated purely as literal strings—eliminating command injection by construction.
 
-**Step 1 — Declare the profile in `catalog.json`:**
-```json
-{
-  "fs": {
-    "workspace": "read"
-  },
-  "shell": {
-    "git_status": {
-      "cmd": ["git", "status", "--porcelain", "--", "${path}"],
-      "cwd": "workspace",
-      "args": { "path?": "string" }
-    },
-    "pytest_file": {
-      "cmd": ["pytest", "-q", "${test_file}"],
-      "cwd": "workspace",
-      "args": { "test_file": "string" },
-      "env_allowlist": ["PATH", "VIRTUAL_ENV"],
-      "timeout_ms": 30000
-    }
-  }
-}
+**Step 1 — Declare the profile in `catalog.toml`:**
+```toml
+[fs]
+workspace = "read"
+
+[shell.git_status]
+cmd = ["git", "status", "--porcelain", "--", "${path}"]
+cwd = "workspace"
+args = { "path?" = "string" }
+
+[shell.pytest_file]
+cmd = ["pytest", "-q", "${test_file}"]
+cwd = "workspace"
+args = { test_file = "string" }
+env_allowlist = ["PATH", "VIRTUAL_ENV"]
+timeout_ms = 30000
 ```
 - `cmd`: First element is the executable; remaining elements are argv tokens. Any `${name}` token is substituted from `args`. If an optional argument (marked with `?`, e.g., `"path?"`) is omitted or `null`, its token is cleanly skipped.
-- `cwd`: Name of a virtual root from `fs` mounted via `--mount workspace=.` at runtime.
+- `cwd`: Name of a virtual root from `[fs]` mounted via `--mount workspace=.` at runtime.
 - `args`: Static parameter types checked at compile time and validated at runtime.
 - Return value: Always `{ exit_code: int, stdout: string, stderr: string, truncated: bool }`. Non-zero exit codes are returned as normal data (not exceptions) so your workflow can branch on `exit_code`.
 
@@ -236,8 +216,8 @@ Run the git_status shell profile with no path filter. If exit_code is 0 and stdo
 
 **Step 3 — Run with `--mount` so the profile's `cwd` resolves safely:**
 ```bash
-spl translate check_repo.txt -c catalog.json -o check_repo.spl
-spl run check_repo.spl -c catalog.json --mount workspace=.
+spl translate check_repo.txt -c catalog.toml -o check_repo.spl
+spl run check_repo.spl -c catalog.toml --mount workspace=.
 ```
 
 ---
@@ -246,21 +226,16 @@ spl run check_repo.spl -c catalog.json --mount workspace=.
 
 Custom JS tools let you expose any deterministic or host-side JavaScript/TypeScript logic (pricing calculators, database clients, SDK calls, custom parsers) as a statically typed SPL effect.
 
-**Step 1 — Declare the tool's signature in `catalog.json`:**
-```json
-{
-  "tools": {
-    "score_risk": {
-      "args": { "amount_cents": "int", "account_age_days": "int" },
-      "returns": { "score": "float", "flagged": "bool" }
-    },
-    "lookup_sku": {
-      "args": { "sku": "string" },
-      "returns": { "in_stock": "bool", "price_cents": "int" },
-      "timeout_ms": 3000
-    }
-  }
-}
+**Step 1 — Declare the tool's signature in `catalog.toml`:**
+```toml
+[tools.score_risk]
+args = { amount_cents = "int", account_age_days = "int" }
+returns = { score = "float", flagged = "bool" }
+
+[tools.lookup_sku]
+args = { sku = "string" }
+returns = { in_stock = "bool", price_cents = "int" }
+timeout_ms = 3000
 ```
 
 **Step 2 — Implement the handlers in an ESM `.mjs` file (e.g., `my_tools.mjs`):**
@@ -285,7 +260,7 @@ export async function lookup_sku({ sku }) {
 
 **Step 3 — Pass `--js-tools` when running:**
 ```bash
-spl run workflow.spl -c catalog.json --js-tools ./my_tools.mjs --inputs inputs.json
+spl run workflow.spl -c catalog.toml --js-tools ./my_tools.mjs --inputs inputs.json
 ```
 - Arguments are deep-cloned before calling your handler so tools cannot mutate interpreter state.
 - Return values are strictly validated against `returns`; invalid outputs raise a catchable `TOOL_SCHEMA_ERROR`, and thrown errors raise `TOOL_ERROR`.
@@ -295,29 +270,17 @@ spl run workflow.spl -c catalog.json --js-tools ./my_tools.mjs --inputs inputs.j
 
 ### 3. External Stdio & HTTP Server MCPs (`mcp.<server>.<tool>`)
 
-SPL separates **tool type signatures** (in `catalog.json`, hashed into `catalog_sha256` for deterministic checking and replay) from **server transport & credentials** (in `mcp_servers.json`, passed at runtime via `--mcp-config` so swapping dev/prod endpoints or tokens never invalidates verified `.spl` programs!).
+SPL separates **tool type signatures** (in `catalog.toml`, hashed into `catalog_sha256` for deterministic checking and replay) from **server transport & credentials** (in `mcp_servers.json`, passed at runtime via `--mcp-config` so swapping dev/prod endpoints or tokens never invalidates verified `.spl` programs!).
 
-**Step 1 — Declare the MCP tool signatures in `catalog.json`:**
-```json
-{
-  "mcp": {
-    "github": {
-      "get_issue": {
-        "args": { "owner": "string", "repo": "string", "issue_number": "int" },
-        "returns": { "title": "string", "state": "string", "body": "string?" }
-      }
-    },
-    "crm": {
-      "get_customer": {
-        "args": { "customer_id": "string" },
-        "returns": {
-          "tier": "\"free\" | \"pro\" | \"enterprise\"",
-          "account_age_days": "int"
-        }
-      }
-    }
-  }
-}
+**Step 1 — Declare the MCP tool signatures in `catalog.toml`:**
+```toml
+[mcp.github.get_issue]
+args = { owner = "string", repo = "string", issue_number = "int" }
+returns = { title = "string", state = "string", body = "string?" }
+
+[mcp.crm.get_customer]
+args = { customer_id = "string" }
+returns = { tier = '"free" | "pro" | "enterprise"', account_age_days = "int" }
 ```
 
 **Step 2 — Configure external stdio and/or HTTP MCP servers in `mcp_servers.json`:**
@@ -347,8 +310,8 @@ Uses the standard `"mcpServers"` format (compatible with Claude Desktop, Cursor,
 
 **Step 3 — Run with `--mcp-config`:**
 ```bash
-spl translate triage.txt -c catalog.json -o triage.spl
-spl run triage.spl -c catalog.json --mcp-config examples/mcp_servers.json --inputs inputs.json
+spl translate triage.txt -c catalog.toml -o triage.spl
+spl run triage.spl -c catalog.toml --mcp-config mcp_servers.json --inputs inputs.json
 ```
 
 *(For local mocks or custom programmatic MCP bridges, you can also pass `--mcp-module ./my_mcp_bridge.mjs` exporting `export default async function(server, tool, args) { ... }`.)*
@@ -363,15 +326,15 @@ spl run triage.spl -c catalog.json --mcp-config examples/mcp_servers.json --inpu
 spl init
 ```
 
-Creates a minimal 10-line `catalog.json` and starter `workflow.txt` in the current directory. When `./catalog.json` exists, `-c` is optional—the CLI detects it automatically.
+Creates a minimal starter `catalog.toml` and `workflow.txt` in the current directory. When `./catalog.toml` exists, `-c` is optional—the CLI detects it automatically.
 
 ### 2. Translate Natural Language to Verified SPL (`spl translate`)
 
 ```bash
-spl translate examples/02_invoice_extraction.txt \
-  -c examples/catalog.json \
+spl translate examples/security_review.txt \
+  -c examples/security_review.catalog.toml \
   -m gpt-6-luna \
-  -o invoice.spl
+  -o security_review.spl
 ```
 
 - **Live colorized streaming:** Generated SPL code streams live to `stderr` with line numbers, pretty indentation, and ANSI syntax coloring (disable with `--no-stream` or `-q`).
@@ -386,9 +349,9 @@ spl translate examples/02_invoice_extraction.txt \
 Inspect the exact `source_sha256`, `catalog_sha256`, required capabilities, declared inputs, durable state, and functions before running anything:
 
 ```bash
-spl inspect invoice.spl -c examples/catalog.json
-spl inspect invoice.spl -c examples/catalog.json --json   # machine-readable JSON report
-spl check invoice.spl -c examples/catalog.json            # static type & capability check only
+spl inspect security_review.spl -c examples/security_review.catalog.toml
+spl inspect security_review.spl -c examples/security_review.catalog.toml --json   # machine-readable JSON report
+spl check security_review.spl -c examples/security_review.catalog.toml            # static type & capability check only
 ```
 
 ### 4. Passing Inputs (`-i`, `--arg`, `--input-json`)
@@ -396,7 +359,7 @@ spl check invoice.spl -c examples/catalog.json            # static type & capabi
 Before running a `.spl` program, check what inputs it expects with `spl inspect`:
 
 ```bash
-spl inspect ticket.spl -c examples/catalog.json
+spl inspect ticket.spl -c catalog.toml
 # Inputs (1):
 #   ticket: {id:int,text:string}  [required]
 ```
@@ -405,7 +368,7 @@ You can supply inputs in **three ways** (and combine them—later sources overri
 
 #### Option A: JSON File (`-i` / `--inputs` / `--input`) — *Recommended for records, lists & PowerShell*
 
-Create a JSON object whose top-level keys match the declared `input` names (see [`examples/01_ticket_inputs.json`](./examples/01_ticket_inputs.json)):
+Create a JSON object whose top-level keys match the declared `input` names:
 
 ```json
 {
@@ -417,7 +380,7 @@ Create a JSON object whose top-level keys match the declared `input` names (see 
 ```
 
 ```bash
-spl run ticket.spl -c examples/catalog.json -i examples/01_ticket_inputs.json
+spl run ticket.spl -c catalog.toml -i ticket_inputs.json
 ```
 
 #### Option B: Typed `--arg key=value` Flags (Repeatable) — *Best for primitives & quick overrides*
@@ -426,14 +389,14 @@ Values are **automatically coerced** using the program's declared `input` types 
 
 ```bash
 # Strings, integers, floats, booleans, and null
-spl run routing.spl -c examples/catalog.json \
+spl run routing.spl -c catalog.toml \
   --arg customer_id="cust_pro_42" \
   --arg refund_cents=4500 \
   --arg reason="Duplicate invoice"
 
 # Override a single field from a base JSON fixture
-spl run research.spl -c examples/catalog.json \
-  -i examples/03_research_inputs.json \
+spl run research.spl -c catalog.toml \
+  -i research_inputs.json \
   --arg out_file="custom_report.md"
 ```
 
@@ -441,7 +404,7 @@ spl run research.spl -c examples/catalog.json \
 
 ```bash
 # bash / zsh
-spl run ticket.spl -c examples/catalog.json --input-json '{"ticket":{"id":42,"text":"Charged twice"}}'
+spl run ticket.spl -c catalog.toml --input-json '{"ticket":{"id":42,"text":"Charged twice"}}'
 ```
 
 > **Windows PowerShell tip:** PowerShell 5.1 strips unescaped inner double quotes in native argv strings—use `-i inputs.json` for nested JSON objects, or `--arg key="value"` for strings/numbers/booleans.
@@ -459,28 +422,28 @@ Pass inputs from a JSON file (`-i` / `--inputs`), inline JSON (`--input-json`), 
 ```bash
 # Using an inputs file + durable transactional state + WAL + trace output
 spl run ticket.spl \
-  -c examples/catalog.json \
-  -i examples/01_ticket_inputs.json \
+  -c catalog.toml \
+  -i ticket_inputs.json \
   -s state.json --commit-state \
   --wal run.wal.jsonl \
   --trace-out trace.json
 
 # Using typed --arg flags directly
 spl run invoice.spl \
-  -c examples/catalog.json \
+  -c catalog.toml \
   --arg raw_document="Invoice from Acme Corp: $155 USD"
 
 # Mount virtual FS roots and load JS / MCP tool modules
 spl run routing.spl \
-  -c examples/catalog.json \
-  -i examples/04_refund_inputs.json \
+  -c catalog.toml \
+  -i refund_inputs.json \
   --mount workspace=. \
   --mount output=./out_sandbox \
-  --js-tools examples/js_tools.mjs \
-  --mcp-module examples/mcp_handler.mjs
+  --js-tools ./js_tools.mjs \
+  --mcp-module ./mcp_handler.mjs
 
 # Translate & run a .txt prose file in one shot
-spl run examples/01_ticket_triage.txt -c examples/catalog.json -i examples/01_ticket_inputs.json
+spl run examples/security_review.txt -c examples/security_review.catalog.toml --mount workspace=. --mount output=./out
 ```
 
 Output is colorized and human-readable on a TTY, and switches automatically to pure canonical JSON when piped (or when `--json` / `--result-only` is passed).
@@ -489,28 +452,15 @@ Output is colorized and human-readable on a TTY, and switches automatically to p
 
 ```bash
 # Verify byte-identical normative trace offline (0 API calls; traps on REPLAY_DIVERGENCE)
-spl replay ticket.spl -c examples/catalog.json --trace trace.json --strict
+spl replay ticket.spl -c catalog.toml --trace trace.json --strict
 
 # Resume a crashed run from its append-only WAL
 spl replay ticket.spl \
   --wal run.wal.jsonl \
-  -c examples/catalog.json \
-  -i examples/01_ticket_inputs.json \
+  -c catalog.toml \
+  -i ticket_inputs.json \
   -s state.json
 ```
-
----
-
-## Running the Examples (`examples/`)
-
-All examples in `examples/` are plain natural-language `.txt` workflows paired with [`examples/catalog.json`](./examples/catalog.json):
-
-| Example | Prose Spec | Sample Inputs | What It Demonstrates |
-|---|---|---|---|
-| **1. Ticket Triage** | `examples/01_ticket_triage.txt` | `examples/01_ticket_inputs.json` | `model.decide` with `min_confidence`, nullability narrowing, exhaustive `switch`, durable `state`, `model.ask<string>` |
-| **2. Invoice Extraction** | `examples/02_invoice_extraction.txt` | `examples/02_invoice_inputs.json` | Strict JSON-Schema `model.ask<Invoice>`, `try`/`catch` retry checking `err.retryable`, checked `int` summation |
-| **3. Research Brief** | `examples/03_research_brief.txt` | `examples/03_research_inputs.json` | `web.search`, domain-checked `web.fetch` with fallback, `model.ask<Brief>`, virtual-root `fs.write` |
-| **4. Risk Routing** | `examples/04_refund_risk_routing.txt` | `examples/04_refund_inputs.json` | `mcp.crm.get_customer`, `tool.score_risk`, argv-only `shell.run("git_status")`, `model.decide` |
 
 ---
 
@@ -535,9 +485,9 @@ Run `spl <command> --help` for detailed flags and examples.
 
 | Command | Summary |
 |---|---|
-| `spl init [dir] [--force]` | Scaffold starter `catalog.json` and `workflow.txt` |
-| `spl translate <prose.txt\|-> [-c cat.json] [-m model] [--temperature n] [--max-attempts 3] [-o out.spl] [--no-stream]` | Translate natural language to verified `.spl` source via catalog-specialized OpenAI Lark CFG + live syntax-colored streaming |
-| `spl inspect <file.spl> [-c cat.json] [--json]` | Audit source SHA-256, catalog digest, capabilities, inputs, state, and functions |
-| `spl check <file.spl\|-> [-c cat.json]` | Parse and statically type/capability-check an `.spl` file without executing |
-| `spl run <file.spl\|.txt> [-c cat] [-i inputs.json] [--arg k=v]... [-s state.json] [--commit-state] [--mount root=dir]... [--js-tools mod.mjs] [--mcp-config file.json] [--mcp-module mod.mjs] [--wal wal.jsonl] [--trace-out trace.json] [--json\|--result-only]` | Directly interpret `.spl` AST (or auto-translate `.txt`) in Node.js |
-| `spl replay <file.spl> [-c cat.json] -t <trace.json> [--strict] [--wal wal.jsonl]` | Strictly verify a trace offline or resume from a WAL |
+| `spl init [dir] [--force]` | Scaffold starter `catalog.toml` and `workflow.txt` |
+| `spl translate <prose.txt\|-> [-c cat.toml] [-m model] [--temperature n] [--max-attempts 3] [-o out.spl] [--no-stream]` | Translate natural language to verified `.spl` source via catalog-specialized OpenAI Lark CFG + live syntax-colored streaming |
+| `spl inspect <file.spl> [-c cat.toml] [--json]` | Audit source SHA-256, catalog digest, capabilities, inputs, state, and functions |
+| `spl check <file.spl\|-> [-c cat.toml]` | Parse and statically type/capability-check an `.spl` file without executing |
+| `spl run <file.spl\|.txt> [-c cat.toml] [-i inputs.json] [--arg k=v]... [-s state.json] [--commit-state] [--mount root=dir]... [--js-tools mod.mjs] [--mcp-config file.json] [--mcp-module mod.mjs] [--wal wal.jsonl] [--trace-out trace.json] [--json\|--result-only]` | Directly interpret `.spl` AST (or auto-translate `.txt`) in Node.js |
+| `spl replay <file.spl> [-c cat.toml] -t <trace.json> [--strict] [--wal wal.jsonl]` | Strictly verify a trace offline or resume from a WAL |

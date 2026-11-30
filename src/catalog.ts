@@ -1,4 +1,5 @@
 import { canonicalJsonStringify, sha256Hex, sortKeysCodePoint } from "./canonical.js";
+import { parseToml } from "./toml.js";
 import {
   JsonSchema,
   SplType,
@@ -456,12 +457,12 @@ function normalizeToolSignature(label: string, raw: unknown): ToolSignature {
 }
 
 /**
- * Validates and normalizes either a human-friendly shorthand `catalog.json` or a full canonical
- * SPL v5 Signature Catalog into the exact canonical `SignatureCatalog` representation.
+ * Validates and normalizes either a human-friendly shorthand `catalog.toml` (or JSON object)
+ * or a full canonical SPL v5 Signature Catalog into the exact canonical `SignatureCatalog` representation.
  */
 export function validateSignatureCatalog(raw: unknown): SignatureCatalog {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("Signature catalog must be a JSON object");
+    throw new Error("Signature catalog must be a TOML table or JSON object");
   }
   const obj = raw as Record<string, unknown>;
   if (obj.spec_version !== undefined && obj.spec_version !== "5") {
@@ -528,6 +529,23 @@ export function validateSignatureCatalog(raw: unknown): SignatureCatalog {
     js_tools,
     mcp_tools,
   };
+}
+
+export function parseCatalogToml(tomlText: string): SignatureCatalog {
+  const parsed = parseToml(tomlText);
+  return validateSignatureCatalog(parsed);
+}
+
+/**
+ * Parse a Signature Catalog from TOML (default) or JSON (when `filePath` ends with `.json`
+ * or the trimmed content begins with `{`).
+ */
+export function parseCatalogText(text: string, filePath?: string): SignatureCatalog {
+  const isJson =
+    (filePath !== undefined && filePath.toLowerCase().endsWith(".json")) ||
+    text.trimStart().startsWith("{");
+  const raw: unknown = isJson ? JSON.parse(text) : parseToml(text);
+  return validateSignatureCatalog(raw);
 }
 
 export function computeCatalogSha256(catalog: SignatureCatalog): string {

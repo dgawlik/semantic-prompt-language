@@ -1,5 +1,6 @@
 export * from "./canonical.js";
 export * from "./types.js";
+export * from "./toml.js";
 export * from "./catalog.js";
 export * from "./lexer.js";
 export * from "./lark_grammar.js";

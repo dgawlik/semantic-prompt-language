@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import { Check, Copy } from "lucide-react";
 
-type Language = "spl" | "bash" | "json" | "text";
+type Language = "spl" | "bash" | "json" | "toml" | "text";
 
 interface Token {
   text: string;
@@ -102,6 +102,27 @@ function tokenizeLine(line: string, lang: Language): Token[] {
       else if (w.startsWith('"')) out.push({ text: w, className: "text-neutral-600" });
       else if (/^[tfn]/.test(w)) out.push({ text: w, className: "font-bold text-red-600" });
       else out.push({ text: w, className: "font-medium text-neutral-950" });
+      last = rx.lastIndex;
+    }
+    if (last < line.length) out.push({ text: line.slice(last), className: "text-neutral-500" });
+    return out;
+  }
+  if (lang === "toml") {
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith("#")) return [{ text: line, className: "text-neutral-400 italic" }];
+    if (trimmed.startsWith("[")) return [{ text: line, className: "font-bold text-red-600" }];
+    const out: Token[] = [];
+    const rx = /(#.*$|"(?:\\.|[^"\\])*"|'[^']*'|\b(?:true|false)\b|-?\d[\d_]*(?:\.\d[\d_]*)?|[A-Za-z0-9_-]+(?=\s*=))/g;
+    let last = 0;
+    let m: RegExpExecArray | null;
+    while ((m = rx.exec(line)) !== null) {
+      if (m.index > last) out.push({ text: line.slice(last, m.index), className: "text-neutral-500" });
+      const w = m[0];
+      if (w.startsWith("#")) out.push({ text: w, className: "text-neutral-400 italic" });
+      else if (w.startsWith('"') || w.startsWith("'")) out.push({ text: w, className: "text-neutral-600" });
+      else if (w === "true" || w === "false") out.push({ text: w, className: "font-bold text-red-600" });
+      else if (/^-?\d/.test(w)) out.push({ text: w, className: "font-medium text-neutral-950" });
+      else out.push({ text: w, className: "font-semibold text-neutral-950" });
       last = rx.lastIndex;
     }
     if (last < line.length) out.push({ text: line.slice(last), className: "text-neutral-500" });

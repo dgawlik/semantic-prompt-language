@@ -55,7 +55,7 @@ export function PipelineDiagram() {
           workflow.txt
         </text>
         <text x="34" y="132" fill="#525252" fontSize="10" fontFamily="monospace">
-          catalog.json (caps)
+          catalog.toml (caps)
         </text>
 
         {/* Arrow 1 -> 2 */}

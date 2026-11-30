@@ -1,10 +1,17 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import {
   SignatureCatalog,
   SplCompileError,
+  TomlParseError,
   checkSource,
+  computeCatalogSha256,
   createEmptyCatalog,
+  parseCatalogText,
+  parseCatalogToml,
+  parseToml,
   runProgram,
   validateSignatureCatalog,
 } from "../src/index.js";
@@ -336,5 +343,145 @@ describe("§11.5.2 Static Type Checker & Catalog Verification", () => {
     expectCompileError('fn main() -> list<string> { return fs.walk("out", "."); }', "E_CAPABILITY_DENIED", readCat);
     // makeCatalog() has ro with ["read", "list"] (no stat/walk) -> denied
     expectCompileError('fn main() -> list<string> { return fs.walk("ro", "."); }', "E_CAPABILITY_DENIED");
+  });
+
+  it("parses TOML catalogs identically to JSON/object catalogs and rejects malformed TOML", () => {
+    const toml = `
+      # Full SPL v5 TOML catalog test
+      spec_version = "5"
+
+      [models]
+      default = "gpt-5"
+
+      [models.fast]
+      model = "gpt-4.1-mini"
+      max_output_tokens = 4_096
+      temperature = 0.0
+      reasoning_effort = "low"
+      strict_schema = false
+      timeout_ms = 25_000
+
+      [decisions]
+      cls = "gpt-4.1-mini"
+
+      [fs]
+      ws = "read"
+      out = "readwrite"
+
+      [fs.limited]
+      permissions = ["write", "exists"]
+      max_file_bytes = 2_097_152
+
+      [web]
+      search = 8
+      fetch = ["example.com", "*.docs.org"]
+
+      [shell.git_status]
+      cmd = ["git", "status", "--porcelain", "--", "\${path}"]
+      cwd = "ws"
+      args = { "path?" = "string" }
+      env_allowlist = ["PATH"]
+
+      [tools.score]
+      description = """
+Risk scorer"""
+      args = { amount = "int" }
+      returns = { ok = "bool", score = "float" }
+      timeout_ms = 5_000
+
+      [mcp.crm.get_tier]
+      args = { id = "string" }
+      returns = { tier = '"free" | "pro"' }
+    `;
+
+    const fromToml = parseCatalogToml(toml);
+    const fromObj = validateSignatureCatalog({
+      spec_version: "5",
+      models: {
+        default: "gpt-5",
+        fast: {
+          model: "gpt-4.1-mini",
+          max_output_tokens: 4096,
+          temperature: 0,
+          reasoning_effort: "low",
+          strict_schema: false,
+          timeout_ms: 25000,
+        },
+      },
+      decisions: { cls: "gpt-4.1-mini" },
+      fs: {
+        ws: "read",
+        out: "readwrite",
+        limited: { permissions: ["write", "exists"], max_file_bytes: 2097152 },
+      },
+      web: { search: 8, fetch: ["example.com", "*.docs.org"] },
+      shell: {
+        git_status: {
+          cmd: ["git", "status", "--porcelain", "--", "${path}"],
+          cwd: "ws",
+          args: { "path?": "string" },
+          env_allowlist: ["PATH"],
+        },
+      },
+      tools: {
+        score: {
+          description: "Risk scorer",
+          args: { amount: "int" },
+          returns: { ok: "bool", score: "float" },
+          timeout_ms: 5000,
+        },
+      },
+      mcp: {
+        crm: {
+          get_tier: {
+            args: { id: "string" },
+            returns: { tier: '"free" | "pro"' },
+          },
+        },
+      },
+    });
+
+    assert.deepStrictEqual(fromToml, fromObj);
+    assert.equal(computeCatalogSha256(fromToml), computeCatalogSha256(fromObj));
+
+    // parseCatalogText auto-detects TOML vs JSON
+    assert.equal(computeCatalogSha256(parseCatalogText(toml, "catalog.toml")), computeCatalogSha256(fromToml));
+    assert.equal(
+      computeCatalogSha256(parseCatalogText(JSON.stringify(fromObj), "catalog.json")),
+      computeCatalogSha256(fromObj)
+    );
+
+    // Checked-in example TOML catalog parses cleanly
+    const exPath = path.resolve("examples/security_review.catalog.toml");
+    const exCatalog = parseCatalogText(fs.readFileSync(exPath, "utf8"), exPath);
+    assert.equal(exCatalog.models.default.model, "gpt-6-luna");
+    assert.ok(exCatalog.fs_roots.workspace.permissions.includes("read"));
+    assert.ok(exCatalog.shell_profiles.list_files.executable === "ls");
+
+    // TOML parser edge features: dotted keys, hex/octal/binary ints, array of tables, literal multiline strings
+    const raw = parseToml(`
+      a.b = 0xff
+      c = 0o10
+      d = 0b1010
+      lit = '''
+line1\\nliteral'''
+      [[items]]
+      name = "first"
+      [[items]]
+      name = "second"
+    `);
+    assert.deepStrictEqual(raw, {
+      a: { b: 255 },
+      c: 8,
+      d: 10,
+      lit: "line1\\nliteral",
+      items: [{ name: "first" }, { name: "second" }],
+    });
+
+    // Malformed TOML throws TomlParseError with line/col
+    assert.throws(() => parseToml('[models]\ndefault = "a"\ndefault = "b"'), TomlParseError);
+    assert.throws(() => parseToml("[models]\n[models]"), TomlParseError);
+    assert.throws(() => parseToml('args = { path? = "string" }'), TomlParseError);
+    assert.throws(() => parseToml('\uFEFF[models]\ndefault = "a"'), TomlParseError);
   });
 });

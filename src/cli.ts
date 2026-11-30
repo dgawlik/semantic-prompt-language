@@ -16,9 +16,9 @@ import {
   checkSource,
   createEmptyCatalog,
   createOfficialOpenAiClient,
+  parseCatalogText,
   runProgram,
   translateProseToSpl,
-  validateSignatureCatalog,
 } from "./index.js";
 import { EffectRecord, EffectStartEvent, NormativeTrace, RuntimeLimits, formatEffectArgsForDisplay } from "./interpreter.js";
 import { StreamingSplPrinter, formatSplSource } from "./cli_highlight.js";
@@ -168,21 +168,21 @@ function printMainHelp(): void {
       `  ${c.cyan("replay")}     Strictly verify a trace offline (--strict) or recover from a WAL`,
       `  ${c.cyan("inspect")}    Audit source SHA-256, catalog digest, capabilities, inputs, state, and functions`,
       `  ${c.cyan("check")}      Parse and statically type/capability-check an .spl source file`,
-      `  ${c.cyan("init")}       Scaffold a starter catalog.json and workflow.txt`,
+      `  ${c.cyan("init")}       Scaffold a starter catalog.toml and workflow.txt`,
       "",
       c.bold("QUICK EXAMPLES"),
       `  ${c.dim("# 1. Translate prose -> verified .spl")}`,
-      "  spl translate examples/02_invoice_extraction.txt -c examples/catalog.json -m gpt-5 -o invoice.spl",
+      "  spl translate examples/security_review.txt -c examples/security_review.catalog.toml -m gpt-5 -o review.spl",
       "",
       `  ${c.dim("# 2. Inspect required capabilities & inputs")}`,
-      "  spl inspect invoice.spl -c examples/catalog.json",
+      "  spl inspect review.spl -c examples/security_review.catalog.toml",
       "",
       `  ${c.dim("# 3. Run .spl directly with inputs file or --arg key=value")}`,
-      "  spl run invoice.spl -c examples/catalog.json -i examples/02_invoice_inputs.json --trace-out trace.json",
-      `  spl run invoice.spl -c examples/catalog.json --arg raw_document="Invoice #1: $50 USD"`,
+      "  spl run review.spl -c examples/security_review.catalog.toml --mount workspace=. --mount output=./out --trace-out trace.json",
+      `  spl run workflow.spl -c catalog.toml --arg raw_document="Invoice #1: $50 USD"`,
       "",
       `  ${c.dim("# 4. Verify deterministic replay offline (0 API calls)")}`,
-      "  spl replay invoice.spl -c examples/catalog.json --trace trace.json --strict",
+      "  spl replay review.spl -c examples/security_review.catalog.toml --trace trace.json --strict",
       "",
       `Run ${c.cyan("spl <command> --help")} for detailed options on any command.`,
     ].join("\n")
@@ -197,7 +197,7 @@ function printCommandHelp(cmd: string): void {
       "Translate natural-language instructions into verified SPL v5 source via OpenAI Lark CFG.",
       "",
       c.bold("OPTIONS"),
-      "  -c, --catalog <file>       Signature Catalog JSON (auto-uses ./catalog.json if present)",
+      "  -c, --catalog <file>       Signature Catalog TOML (auto-uses ./catalog.toml if present)",
       "  -m, --model <id>           OpenAI model ID (default: $SPL_MODEL, catalog default model, or gpt-5)",
       "  -o, --out <file.spl>       Write verified SPL source to file (prints to stdout if omitted)",
       "      --max-attempts <n>     Max check-repair attempts (default: 3)",
@@ -207,7 +207,7 @@ function printCommandHelp(cmd: string): void {
       "      --json                 Print machine-readable check summary JSON",
       "",
       c.bold("EXAMPLE"),
-      "  spl translate examples/01_ticket_triage.txt -c examples/catalog.json -m gpt-5 -o ticket.spl",
+      "  spl translate workflow.txt -c catalog.toml -m gpt-5 -o workflow.spl",
     ],
     run: [
       `${c.bold("spl run")} <file.spl|prose.txt|-> [options]`,
@@ -215,7 +215,7 @@ function printCommandHelp(cmd: string): void {
       "Parse, statically check, and interpret an SPL v5 program (or auto-translate .txt prose) directly in Node.js.",
       "",
       c.bold("OPTIONS"),
-      "  -c, --catalog <file>       Signature Catalog JSON (auto-uses ./catalog.json if present)",
+      "  -c, --catalog <file>       Signature Catalog TOML (auto-uses ./catalog.toml if present)",
       "  -i, --inputs <file.json>   Input values JSON file (alias: --input)",
       "      --input-json <json>    Inline JSON object for inputs",
       "      --arg <key=value>      Pass individual typed input (repeatable; auto-coerced to declared type)",
@@ -237,8 +237,8 @@ function printCommandHelp(cmd: string): void {
       "  -q, --quiet                Suppress progress logs on stderr",
       "",
       c.bold("EXAMPLES"),
-      "  spl run ticket.spl -c examples/catalog.json -i examples/01_ticket_inputs.json -s state.json --commit-state",
-      '  spl run invoice.spl -c examples/catalog.json --arg raw_document="Acme Corp $50 USD"',
+      "  spl run ticket.spl -c catalog.toml -i ticket_inputs.json -s state.json --commit-state",
+      '  spl run invoice.spl -c catalog.toml --arg raw_document="Acme Corp $50 USD"',
     ],
     replay: [
       `${c.bold("spl replay")} <file.spl> [options]`,
@@ -249,7 +249,7 @@ function printCommandHelp(cmd: string): void {
       "  -t, --trace <file.json>    Recorded trace JSON file",
       "      --strict               Strict offline replay (traps with REPLAY_DIVERGENCE on any mismatch)",
       "      --wal <wal.jsonl>      Partial effect WAL for crash recovery",
-      "  -c, --catalog <file>       Signature Catalog JSON (auto-uses ./catalog.json if present)",
+      "  -c, --catalog <file>       Signature Catalog TOML (auto-uses ./catalog.toml if present)",
       "  -i, --inputs <file.json>   Override inputs (for WAL recovery without trace)",
       "  -s, --state <file.json>    Initial state (for WAL recovery without trace)",
       "      --mount <root=dir>     Virtual FS mounts for live recovery (repeatable)",
@@ -260,7 +260,7 @@ function printCommandHelp(cmd: string): void {
       "      --json                 Output raw canonical trace JSON",
       "",
       c.bold("EXAMPLE"),
-      "  spl replay ticket.spl -c examples/catalog.json --trace trace.json --strict",
+      "  spl replay ticket.spl -c catalog.toml --trace trace.json --strict",
     ],
     inspect: [
       `${c.bold("spl inspect")} <file.spl> [options]`,
@@ -268,7 +268,7 @@ function printCommandHelp(cmd: string): void {
       "Audit source SHA-256, catalog digest, capabilities, inputs, durable state, and functions.",
       "",
       c.bold("OPTIONS"),
-      "  -c, --catalog <file>       Signature Catalog JSON (auto-uses ./catalog.json if present)",
+      "  -c, --catalog <file>       Signature Catalog TOML (auto-uses ./catalog.toml if present)",
       "      --json                 Output inspection report as JSON",
     ],
     check: [
@@ -277,13 +277,13 @@ function printCommandHelp(cmd: string): void {
       "Parse and statically type/capability-check an SPL v5 source file without executing.",
       "",
       c.bold("OPTIONS"),
-      "  -c, --catalog <file>       Signature Catalog JSON (auto-uses ./catalog.json if present)",
+      "  -c, --catalog <file>       Signature Catalog TOML (auto-uses ./catalog.toml if present)",
       "  -q, --quiet                Suppress status message on stderr",
     ],
     init: [
       `${c.bold("spl init")} [directory] [options]`,
       "",
-      "Scaffold a starter catalog.json and workflow.txt ready to translate and run.",
+      "Scaffold a starter catalog.toml and workflow.txt ready to translate and run.",
       "",
       c.bold("OPTIONS"),
       "      --force                Overwrite existing files if present",
@@ -303,16 +303,24 @@ function resolveCatalog(flagPath: string | undefined, quiet: boolean): { catalog
       throw new Error(`Catalog file not found: '${flagPath}'`);
     }
     return {
-      catalog: validateSignatureCatalog(JSON.parse(fs.readFileSync(flagPath, "utf8"))),
+      catalog: parseCatalogText(fs.readFileSync(flagPath, "utf8"), flagPath),
       pathUsed: flagPath,
     };
   }
-  const autoPath = path.resolve("catalog.json");
-  if (fs.existsSync(autoPath)) {
+  const autoToml = path.resolve("catalog.toml");
+  if (fs.existsSync(autoToml)) {
+    if (!quiet) console.error(c.dim(`Using catalog: ./catalog.toml`, true));
+    return {
+      catalog: parseCatalogText(fs.readFileSync(autoToml, "utf8"), autoToml),
+      pathUsed: autoToml,
+    };
+  }
+  const autoJson = path.resolve("catalog.json");
+  if (fs.existsSync(autoJson)) {
     if (!quiet) console.error(c.dim(`Using catalog: ./catalog.json`, true));
     return {
-      catalog: validateSignatureCatalog(JSON.parse(fs.readFileSync(autoPath, "utf8"))),
-      pathUsed: autoPath,
+      catalog: parseCatalogText(fs.readFileSync(autoJson, "utf8"), autoJson),
+      pathUsed: autoJson,
     };
   }
   return { catalog: createEmptyCatalog() };
@@ -507,24 +515,26 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
   const targetDir = path.resolve(parsed.positionals[0] ?? ".");
   fs.mkdirSync(targetDir, { recursive: true });
 
-  const catPath = path.join(targetDir, "catalog.json");
+  const catPath = path.join(targetDir, "catalog.toml");
   const wfPath = path.join(targetDir, "workflow.txt");
 
   if (!parsed.bools.force && (fs.existsSync(catPath) || fs.existsSync(wfPath))) {
-    throw new Error(`catalog.json or workflow.txt already exists in '${targetDir}'. Use --force to overwrite.`);
+    throw new Error(`catalog.toml or workflow.txt already exists in '${targetDir}'. Use --force to overwrite.`);
   }
 
-  const starterCatalog = {
-    models: {
-      default: "gpt-4.1",
-    },
-    decisions: {
-      classifier_default: "gpt-4.1-mini",
-    },
-    fs: {
-      output: "readwrite",
-    },
-  };
+  const starterCatalogToml = [
+    "# SPL v5 Signature Catalog — only declared capabilities are allowed.",
+    "",
+    "[models]",
+    'default = "gpt-4.1"',
+    "",
+    "[decisions]",
+    'classifier_default = "gpt-4.1-mini"',
+    "",
+    "[fs]",
+    'output = "readwrite"',
+    "",
+  ].join("\n");
 
   const starterProse = [
     "Take a string input called text.",
@@ -533,10 +543,10 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
     "Otherwise ask the default model for a 1-sentence summary and return { sentiment, summary }.",
   ].join("\n") + "\n";
 
-  fs.writeFileSync(catPath, JSON.stringify(starterCatalog, null, 2) + "\n", "utf8");
+  fs.writeFileSync(catPath, starterCatalogToml, "utf8");
   fs.writeFileSync(wfPath, starterProse, "utf8");
 
-  console.log(`${c.green("✓")} Created ${c.cyan(path.relative(process.cwd(), catPath) || "catalog.json")}`);
+  console.log(`${c.green("✓")} Created ${c.cyan(path.relative(process.cwd(), catPath) || "catalog.toml")}`);
   console.log(`${c.green("✓")} Created ${c.cyan(path.relative(process.cwd(), wfPath) || "workflow.txt")}`);
   console.log("");
   console.log("Next steps:");
