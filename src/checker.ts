@@ -842,9 +842,43 @@ class Checker {
       }
 
       case "expr_stmt": {
-        this.checkExpr(stmt.expr, scope);
+        const t = this.checkExpr(stmt.expr, scope);
+        if (t.kind !== "void" && !this.isSideEffectingExpr(stmt.expr)) {
+          const meta = this.exprMeta.get(stmt.expr);
+          const hint =
+            meta?.builtinId && /^(list|map|str)\./.test(meta.builtinId)
+              ? ` (values are immutable; assign the returned value, e.g. 'x = ${meta.builtinId}(x, ...)')`
+              : " (assign it to a variable or return it)";
+          this.err(
+            "E_UNUSED_RESULT",
+            `Discarded result of pure expression has no effect${hint}`,
+            stmt.expr.span
+          );
+        }
         return false;
       }
+    }
+  }
+
+  private isSideEffectingExpr(expr: Expr): boolean {
+    switch (expr.kind) {
+      case "eff_ask":
+      case "eff_decide":
+      case "eff_web_search":
+      case "eff_web_fetch":
+      case "eff_fs":
+      case "eff_shell":
+      case "eff_js_tool":
+      case "eff_mcp_tool":
+        return true;
+      case "try_opt":
+        return this.isSideEffectingExpr(expr.expr);
+      case "call": {
+        const meta = this.exprMeta.get(expr);
+        return !meta?.builtinId || meta.builtinId === "log";
+      }
+      default:
+        return false;
     }
   }
 
@@ -976,6 +1010,22 @@ class Checker {
           }
         }
         return finish(makeList(elemType));
+      }
+
+      case "typed_empty_list": {
+        const elem = this.resolveTypeAst(expr.elemTypeAst);
+        if (elem.kind === "void") {
+          this.err("E_INVALID_TYPE", "list<void> is not valid", expr.span);
+        }
+        return finish(makeList(elem));
+      }
+
+      case "typed_empty_map": {
+        const val = this.resolveTypeAst(expr.valueTypeAst);
+        if (val.kind === "void") {
+          this.err("E_INVALID_TYPE", "map<string, void> is not valid", expr.span);
+        }
+        return finish(makeMap(val), { isMapLiteral: true });
       }
 
       case "record_lit": {
@@ -1408,9 +1458,15 @@ class Checker {
         const rootName = this.requireStringLiteral(expr.args[0], `fs.${expr.op} root`);
         if (rootName !== null) {
           const rootCfg = this.catalog.fs_roots[rootName];
+          const permitted = rootCfg
+            ? expr.op === "walk"
+              ? rootCfg.permissions.includes("walk") ||
+                (rootCfg.permissions.includes("list") && rootCfg.permissions.includes("stat"))
+              : rootCfg.permissions.includes(expr.op)
+            : false;
           if (!rootCfg) {
             this.err("E_UNKNOWN_CAPABILITY", `Unknown fs root '${rootName}' in Signature Catalog`, expr.args[0].span);
-          } else if (!rootCfg.permissions.includes(expr.op)) {
+          } else if (!permitted) {
             this.err(
               "E_CAPABILITY_DENIED",
               `fs root '${rootName}' does not grant '${expr.op}' permission`,
@@ -1439,6 +1495,7 @@ class Checker {
           case "exists":
             return finish(T_BOOL);
           case "list":
+          case "walk":
             return finish(makeList(T_STRING));
           case "stat":
             return finish(T_FS_STAT);
@@ -1839,6 +1896,55 @@ class Checker {
         }
         return finish(T_BOOL, { builtinId: id });
       }
+      case "list.sort_by": {
+        if (args.length !== 3) {
+          this.err("E_ARITY", 'list.sort_by expects 3 arguments (list, "field_path", "asc" | "desc")', span);
+          for (const a of args) this.checkExpr(a, scope);
+          return finish(makeList(T_JSON), { builtinId: id });
+        }
+        const lt = this.checkExpr(args[0], scope);
+        const fieldPath = this.requireStringLiteral(args[1], "list.sort_by field");
+        const orderUnion = makeStrUnion(["asc", "desc"]);
+        const ot = this.checkExpr(args[2], scope, orderUnion);
+        if (!this.isExprAssignable(args[2], ot, orderUnion)) {
+          this.err(
+            "E_TYPE_MISMATCH",
+            `list.sort_by order expected '"asc" | "desc"', got '${canonicalTypeString(ot)}'`,
+            args[2].span
+          );
+        }
+        if (lt.kind !== "list") {
+          this.err("E_TYPE_MISMATCH", "list.sort_by first argument must be list<Record>", args[0].span);
+          return finish(makeList(T_JSON), { builtinId: id });
+        }
+        if (fieldPath !== null) {
+          let curType: SplType = lt.elem;
+          const segs = fieldPath.split(".");
+          for (const seg of segs) {
+            if (!seg) {
+              this.err("E_UNKNOWN_FIELD", `Invalid empty field segment in list.sort_by path '${fieldPath}'`, args[1].span);
+              curType = T_JSON;
+              break;
+            }
+            curType = this.lookupFieldType(curType, seg, args[1].span);
+          }
+          if (
+            curType.kind !== "int" &&
+            curType.kind !== "float" &&
+            curType.kind !== "string" &&
+            curType.kind !== "str_union" &&
+            curType.kind !== "bool" &&
+            curType.kind !== "json"
+          ) {
+            this.err(
+              "E_TYPE_MISMATCH",
+              `list.sort_by field '${fieldPath}' has unsortable type '${canonicalTypeString(curType)}' (expected int, float, string, or bool)`,
+              args[1].span
+            );
+          }
+        }
+        return finish(lt, { builtinId: id });
+      }
 
       case "map.has": {
         if (args.length !== 2) {
@@ -1917,6 +2023,36 @@ class Checker {
         return finish(makeList(mt.value), { builtinId: id });
       }
 
+      case "math.abs": {
+        if (args.length !== 1) {
+          this.err("E_ARITY", "math.abs expects 1 argument", span);
+          for (const a of args) this.checkExpr(a, scope);
+          return finish(T_INT, { builtinId: id });
+        }
+        const t = this.checkExpr(args[0], scope);
+        if (t.kind === "int" || t.kind === "float") return finish(t, { builtinId: id });
+        this.err("E_TYPE_MISMATCH", `math.abs expects int or float; got '${canonicalTypeString(t)}'`, args[0].span);
+        return finish(T_INT, { builtinId: id });
+      }
+      case "math.min":
+      case "math.max": {
+        if (args.length !== 2) {
+          this.err("E_ARITY", `${id} expects 2 arguments`, span);
+          for (const a of args) this.checkExpr(a, scope);
+          return finish(T_INT, { builtinId: id });
+        }
+        const a = this.checkExpr(args[0], scope);
+        const b = this.checkExpr(args[1], scope, a.kind === "int" || a.kind === "float" ? a : undefined);
+        if ((a.kind === "int" && b.kind === "int") || (a.kind === "float" && b.kind === "float")) {
+          return finish(a, { builtinId: id });
+        }
+        this.err(
+          "E_TYPE_MISMATCH",
+          `${id} expects two matching int or float arguments; got '${canonicalTypeString(a)}' and '${canonicalTypeString(b)}'`,
+          span
+        );
+        return finish(a.kind === "float" ? T_FLOAT : T_INT, { builtinId: id });
+      }
       case "math.abs_i":
         checkArgs([T_INT]);
         return finish(T_INT, { builtinId: id });

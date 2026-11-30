@@ -120,7 +120,12 @@ export class VirtualFsAdapter {
         },
       };
     }
-    if (!rootCfg.permissions.includes(op)) {
+    const permitted =
+      op === "walk"
+        ? rootCfg.permissions.includes("walk") ||
+          (rootCfg.permissions.includes("list") && rootCfg.permissions.includes("stat"))
+        : rootCfg.permissions.includes(op);
+    if (!permitted) {
       return {
         outcome: {
           status: "error",
@@ -224,6 +229,52 @@ export class VirtualFsAdapter {
         const safePath = await resolveSafeHostPath(hostDir, relPath, false);
         const entries = await fs.readdir(safePath);
         return entries.sort(compareCodePoints);
+      }
+
+      case "walk": {
+        const startReal = await resolveSafeHostPath(hostDir, relPath, false);
+        const rootReal = await fs.realpath(hostDir);
+        const baseSegs = validateVirtualPath(relPath);
+        const basePrefix = baseSegs.join("/");
+        const results: string[] = [];
+        const visitedDirs = new Set<string>();
+
+        const walkDir = async (dirReal: string, relPrefix: string): Promise<void> => {
+          if (visitedDirs.has(dirReal)) return;
+          visitedDirs.add(dirReal);
+          const names = (await fs.readdir(dirReal)).sort(compareCodePoints);
+          for (const name of names) {
+            const childJoined = path.join(dirReal, name);
+            let childReal: string;
+            try {
+              childReal = await fs.realpath(childJoined);
+            } catch {
+              continue;
+            }
+            if (!isInsideRoot(rootReal, childReal)) {
+              continue; // skip symlinks escaping root
+            }
+            let st;
+            try {
+              st = await fs.stat(childReal);
+            } catch {
+              continue;
+            }
+            const childRel = relPrefix ? `${relPrefix}/${name}` : name;
+            if (st.isDirectory()) {
+              await walkDir(childReal, childRel);
+            } else if (st.isFile()) {
+              results.push(childRel);
+            }
+          }
+        };
+
+        const startStat = await fs.stat(startReal);
+        if (startStat.isFile()) {
+          return basePrefix ? [basePrefix] : [];
+        }
+        await walkDir(startReal, basePrefix);
+        return results.sort(compareCodePoints);
       }
 
       case "stat": {

@@ -859,6 +859,12 @@ class AstInterpreter {
         return items;
       }
 
+      case "typed_empty_list":
+        return [];
+
+      case "typed_empty_map":
+        return makeSplObject([]);
+
       case "record_lit": {
         const entries: Array<[string, SplValue]> = [];
         for (const e of expr.entries) {
@@ -1180,7 +1186,7 @@ class AstInterpreter {
           if (fsOp === "read") return validateRuntimeValue(v, T_STRING, "$");
           if (fsOp === "write" || fsOp === "append") return validateRuntimeValue(v, T_NULL, "$");
           if (fsOp === "exists") return validateRuntimeValue(v, T_BOOL, "$");
-          if (fsOp === "list") return validateRuntimeValue(v, makeList(T_STRING), "$");
+          if (fsOp === "list" || fsOp === "walk") return validateRuntimeValue(v, makeList(T_STRING), "$");
           return validateRuntimeValue(v, T_FS_STAT, "$");
         };
 

@@ -780,7 +780,7 @@ export type BinaryOp =
 
 export type UnaryOp = "!" | "-" | "~";
 
-export type FsOp = "read" | "write" | "append" | "exists" | "list" | "stat";
+export type FsOp = "read" | "write" | "append" | "exists" | "list" | "stat" | "walk";
 
 export type TemplatePart =
   | { kind: "text"; value: string; span: Span }
@@ -794,6 +794,8 @@ export type Expr =
   | { kind: "lit_string"; value: string; span: Span }
   | { kind: "template_str"; parts: TemplatePart[]; span: Span }
   | { kind: "list_lit"; items: Expr[]; span: Span }
+  | { kind: "typed_empty_list"; elemTypeAst: TypeAst; span: Span }
+  | { kind: "typed_empty_map"; valueTypeAst: TypeAst; span: Span }
   | { kind: "record_lit"; entries: Array<{ key: string; value: Expr; span: Span }>; span: Span }
   | { kind: "var_ref"; name: string; span: Span }
   | { kind: "unary"; op: UnaryOp; operand: Expr; span: Span }

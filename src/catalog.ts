@@ -16,7 +16,7 @@ import {
   splTypeToJsonSchema,
 } from "./types.js";
 
-export type FsPermission = "read" | "write" | "append" | "exists" | "list" | "stat";
+export type FsPermission = "read" | "write" | "append" | "exists" | "list" | "stat" | "walk";
 export type WebMethod = "GET" | "HEAD" | "POST";
 
 export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high";

@@ -1,13 +1,19 @@
 import { SignatureCatalog } from "./catalog.js";
 import { escapeJsonString, sortKeysCodePoint } from "./canonical.js";
 import { KEYWORDS } from "./lexer.js";
+import { JsonSchema } from "./types.js";
 
 export const EFFECT_NAMESPACE_ROOTS = ["fs", "mcp", "model", "shell", "tool", "web"] as const;
+export const BUILTIN_NAMESPACE_ROOTS = ["json", "len", "list", "log", "map", "math", "str"] as const;
 
 export const RESERVED_IDENT_WORDS: readonly string[] = sortKeysCodePoint([
   ...KEYWORDS,
   ...EFFECT_NAMESPACE_ROOTS,
+  ...BUILTIN_NAMESPACE_ROOTS,
+  "main",
 ]);
+
+const RESERVED_WORD_SET = new Set<string>(RESERVED_IDENT_WORDS);
 
 const IDENT_START_CHARS: string[] = [];
 const IDENT_CONT_CHARS: string[] = [];
@@ -128,14 +134,59 @@ function larkQuotedSplString(value: string): string {
   return escapeJsonString(splLiteral);
 }
 
-const FS_READ_OPS = ["exists", "list", "read", "stat"] as const;
+function sanitizeRuleName(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9_]/g, "_");
+}
+
+/**
+ * Builds a catalog-specialized Lark argument rule for an object `params_schema`
+ * (used by `shell.run`, `tool.*`, and `mcp.*.*`), locking exact allowed field
+ * keys at decode time while still permitting passing a variable (`IDENT`).
+ */
+function buildParamsArgRules(rulePrefix: string, schema: JsonSchema): { argRef: string; rules: string[] } {
+  if (schema.type !== "object" || !schema.properties || typeof schema.properties !== "object") {
+    return { argRef: "expr", rules: [] };
+  }
+  const props = schema.properties as Record<string, unknown>;
+  const keys = sortKeysCodePoint(Object.keys(props));
+  if (keys.length === 0) {
+    return {
+      argRef: rulePrefix,
+      rules: [`${rulePrefix}: "{" "}" | IDENT`],
+    };
+  }
+  const entryRule = `${rulePrefix}_entry`;
+  const entryAlts: string[] = [];
+  for (const k of keys) {
+    const isValidIdent = /^[A-Za-z_][A-Za-z0-9_]*$/.test(k);
+    if (isValidIdent) {
+      const lit = escapeJsonString(k);
+      if (!RESERVED_WORD_SET.has(k)) {
+        entryAlts.push(`${lit} ":" expr`, lit);
+      } else {
+        entryAlts.push(`${lit} ":" expr`);
+      }
+    } else {
+      entryAlts.push(`${larkQuotedSplString(k)} ":" expr`);
+    }
+  }
+  return {
+    argRef: rulePrefix,
+    rules: [
+      `${rulePrefix}: "{" (${entryRule} ("," ${entryRule})* ","?)? "}" | IDENT`,
+      `${entryRule}: ${entryAlts.join(" | ")}`,
+    ],
+  };
+}
+
+const FS_READ_OPS = ["exists", "list", "read", "stat", "walk"] as const;
 const FS_WRITE_OPS = ["append", "write"] as const;
 
 export interface BuildLarkGrammarOptions {
   /**
    * When provided, specializes effect rules (`model.ask`, `model.decide`,
    * `web.search`, `web.fetch`, `fs.*`, `shell.run`, `tool.*`, `mcp.*`) to the
-   * exact profiles, roots, permissions, and tools permitted by `catalog`.
+   * exact profiles, roots, permissions, tools, and parameter keys permitted by `catalog`.
    */
   catalog?: SignatureCatalog;
 }
@@ -143,7 +194,8 @@ export interface BuildLarkGrammarOptions {
 /**
  * Generates an llguidance-compatible SPL v5 Lark CFG, optionally specialized to
  * a `SignatureCatalog` so nonexistent profiles, FS roots, unauthorized ops,
- * tools, and invalid option keys are rejected at token decode time.
+ * tools, invalid option/param keys, invalid built-ins, method calls, and
+ * non-strict schemas are rejected at token decode time.
  */
 export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): string {
   const identRegex = buildIdentExcludingRegex(RESERVED_IDENT_WORDS);
@@ -162,7 +214,7 @@ export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): strin
       "eff_mcp_tool"
     );
     effectRules.push(
-      'eff_ask: "model" "." "ask" "<" type_expr ">" "(" STRING "," expr ("," ask_opts)? ")"',
+      'eff_ask: "model" "." "ask" "<" strict_type_expr ">" "(" STRING "," expr ("," ask_opts)? ")"',
       'ask_opts: "{" (ask_opt_entry ("," ask_opt_entry)* ","?)? "}"',
       'ask_opt_entry: ("system" | "input") ":" expr',
       "",
@@ -181,7 +233,7 @@ export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): strin
       "",
       'eff_fs: "fs" "." FS_READ_OP "(" STRING "," expr ")"',
       '      | "fs" "." FS_WRITE_OP "(" STRING "," expr "," expr ")"',
-      'FS_READ_OP: "read" | "exists" | "list" | "stat"',
+      'FS_READ_OP: "read" | "exists" | "list" | "stat" | "walk"',
       'FS_WRITE_OP: "write" | "append"',
       "",
       'eff_shell: "shell" "." "run" "(" STRING "," expr ")"',
@@ -191,12 +243,26 @@ export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): strin
   } else {
     const cat = opts.catalog;
 
-    const modelProfiles = sortKeysCodePoint(Object.keys(cat.models));
-    if (modelProfiles.length > 0) {
+    // model.ask: split strict vs non-strict profiles so strict profiles enforce strict_type_expr
+    const strictModels: string[] = [];
+    const nonStrictModels: string[] = [];
+    for (const p of sortKeysCodePoint(Object.keys(cat.models))) {
+      if (cat.models[p].strict_schema) strictModels.push(p);
+      else nonStrictModels.push(p);
+    }
+    const askAlts: string[] = [];
+    if (strictModels.length > 0) {
+      const profRule = strictModels.map(larkQuotedSplString).join(" | ");
+      askAlts.push(`"model" "." "ask" "<" strict_type_expr ">" "(" (${profRule}) "," expr ("," ask_opts)? ")"`);
+    }
+    if (nonStrictModels.length > 0) {
+      const profRule = nonStrictModels.map(larkQuotedSplString).join(" | ");
+      askAlts.push(`"model" "." "ask" "<" type_expr ">" "(" (${profRule}) "," expr ("," ask_opts)? ")"`);
+    }
+    if (askAlts.length > 0) {
       effectAlts.push("eff_ask");
-      const profRule = modelProfiles.map(larkQuotedSplString).join(" | ");
       effectRules.push(
-        `eff_ask: "model" "." "ask" "<" type_expr ">" "(" (${profRule}) "," expr ("," ask_opts)? ")"`,
+        `eff_ask: ${askAlts.join("\n       | ")}`,
         'ask_opts: "{" (ask_opt_entry ("," ask_opt_entry)* ","?)? "}"',
         'ask_opt_entry: ("system" | "input") ":" expr'
       );
@@ -236,7 +302,9 @@ export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): strin
     for (const rootName of sortKeysCodePoint(Object.keys(cat.fs_roots))) {
       const perms = new Set(cat.fs_roots[rootName].permissions);
       const rootLit = larkQuotedSplString(rootName);
-      const readOps = FS_READ_OPS.filter((op) => perms.has(op));
+      const readOps = FS_READ_OPS.filter((op) =>
+        op === "walk" ? perms.has("walk") || (perms.has("list") && perms.has("stat")) : perms.has(op)
+      );
       if (readOps.length > 0) {
         const opsExpr = readOps.map((op) => `"${op}"`).join(" | ");
         fsAlts.push(`"fs" "." (${opsExpr}) "(" ${rootLit} "," expr ")"`);
@@ -252,31 +320,51 @@ export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): strin
       effectRules.push(`eff_fs: ${fsAlts.join("\n      | ")}`);
     }
 
+    // shell.run with per-profile locked param keys
     const shellProfiles = sortKeysCodePoint(Object.keys(cat.shell_profiles));
     if (shellProfiles.length > 0) {
       effectAlts.push("eff_shell");
-      const profRule = shellProfiles.map(larkQuotedSplString).join(" | ");
-      effectRules.push(`eff_shell: "shell" "." "run" "(" (${profRule}) "," expr ")"`);
+      const shellAlts: string[] = [];
+      const shellParamRules: string[] = [];
+      shellProfiles.forEach((p, idx) => {
+        const rulePrefix = `shell_args_${idx}_${sanitizeRuleName(p)}`;
+        const built = buildParamsArgRules(rulePrefix, cat.shell_profiles[p].params_schema);
+        shellAlts.push(`"shell" "." "run" "(" ${larkQuotedSplString(p)} "," ${built.argRef} ")"`);
+        shellParamRules.push(...built.rules);
+      });
+      effectRules.push(`eff_shell: ${shellAlts.join("\n         | ")}`, ...shellParamRules);
     }
 
+    // tool.<name> with per-tool locked param keys
     const jsTools = sortKeysCodePoint(Object.keys(cat.js_tools));
     if (jsTools.length > 0) {
       effectAlts.push("eff_js_tool");
-      const toolRule = jsTools.map((n) => escapeJsonString(n)).join(" | ");
-      effectRules.push(`eff_js_tool: "tool" "." (${toolRule}) "(" expr ")"`);
+      const toolAlts: string[] = [];
+      const toolParamRules: string[] = [];
+      jsTools.forEach((name, idx) => {
+        const rulePrefix = `tool_args_${idx}_${sanitizeRuleName(name)}`;
+        const built = buildParamsArgRules(rulePrefix, cat.js_tools[name].params_schema);
+        toolAlts.push(`"tool" "." ${escapeJsonString(name)} "(" ${built.argRef} ")"`);
+        toolParamRules.push(...built.rules);
+      });
+      effectRules.push(`eff_js_tool: ${toolAlts.join("\n           | ")}`, ...toolParamRules);
     }
 
+    // mcp.<server>.<tool> with per-tool locked param keys
     const mcpAlts: string[] = [];
+    const mcpParamRules: string[] = [];
+    let mcpIdx = 0;
     for (const srv of sortKeysCodePoint(Object.keys(cat.mcp_tools))) {
-      const tools = sortKeysCodePoint(Object.keys(cat.mcp_tools[srv]));
-      if (tools.length > 0) {
-        const toolsExpr = tools.map((t) => escapeJsonString(t)).join(" | ");
-        mcpAlts.push(`"mcp" "." ${escapeJsonString(srv)} "." (${toolsExpr}) "(" expr ")"`);
+      for (const tool of sortKeysCodePoint(Object.keys(cat.mcp_tools[srv]))) {
+        const rulePrefix = `mcp_args_${mcpIdx++}_${sanitizeRuleName(srv)}_${sanitizeRuleName(tool)}`;
+        const built = buildParamsArgRules(rulePrefix, cat.mcp_tools[srv][tool].params_schema);
+        mcpAlts.push(`"mcp" "." ${escapeJsonString(srv)} "." ${escapeJsonString(tool)} "(" ${built.argRef} ")"`);
+        mcpParamRules.push(...built.rules);
       }
     }
     if (mcpAlts.length > 0) {
       effectAlts.push("eff_mcp_tool");
-      effectRules.push(`eff_mcp_tool: ${mcpAlts.join("\n            | ")}`);
+      effectRules.push(`eff_mcp_tool: ${mcpAlts.join("\n            | ")}`, ...mcpParamRules);
     }
   }
 
@@ -288,22 +376,25 @@ export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): strin
 
   return `start: program
 
-program: header_decl* (fn_decl+ | stmt+)
+program: header_decl* (helper_fn_decl* main_fn_decl | stmt+)
 
 header_decl: type_decl
            | input_decl
            | state_decl
 
 type_decl: "type" IDENT "=" type_expr ";"
-input_decl: "input" IDENT ":" type_expr ("=" expr)? ";"
-state_decl: "state" IDENT ":" type_expr "=" expr ";"
-fn_decl: "fn" IDENT "(" param_list? ")" "->" type_expr block
+input_decl: "input" IDENT ":" type_expr ("=" pure_expr)? ";"
+state_decl: "state" IDENT ":" type_expr "=" pure_expr ";"
+helper_fn_decl: "fn" IDENT "(" param_list? ")" "->" type_expr block
+main_fn_decl: "fn" "main" "(" ")" "->" type_expr block
 
 param_list: param ("," param)*
 param: IDENT ":" type_expr
 
-type_expr: union_type
-union_type: nullable_type ("|" nullable_type)*
+type_expr: str_union_type
+         | nullable_type
+
+str_union_type: STRING ("|" STRING)+ "?"?
 nullable_type: base_type "?"?
 
 base_type: "null"
@@ -317,13 +408,29 @@ base_type: "null"
          | "list" "<" type_expr ">"
          | "map" "<" "string" "," type_expr ">"
          | "{" field_type_list? "}"
-         | STRING
          | IDENT
 
 field_type_list: field_type ("," field_type)* ","?
 field_type: FIELD_IDENT ":" type_expr
 
+strict_type_expr: str_union_type
+                | strict_nullable_type
+
+strict_nullable_type: strict_base_type "?"?
+strict_base_type: "null"
+                | "bool"
+                | "int"
+                | "float"
+                | "string"
+                | "list" "<" strict_type_expr ">"
+                | "{" strict_field_type_list? "}"
+                | IDENT
+
+strict_field_type_list: strict_field_type ("," strict_field_type)* ","?
+strict_field_type: FIELD_IDENT ":" strict_type_expr
+
 block: "{" stmt* "}"
+loop_block: "{" loop_stmt* "}"
 
 stmt: let_stmt
     | assign_stmt
@@ -333,9 +440,19 @@ stmt: let_stmt
     | for_stmt
     | try_stmt
     | return_stmt
-    | break_stmt
-    | continue_stmt
     | expr_stmt
+
+loop_stmt: let_stmt
+         | assign_stmt
+         | loop_if_stmt
+         | loop_switch_stmt
+         | while_stmt
+         | for_stmt
+         | loop_try_stmt
+         | return_stmt
+         | break_stmt
+         | continue_stmt
+         | expr_stmt
 
 let_stmt: "let" "mut"? IDENT (":" type_expr)? "=" expr ";"
 
@@ -345,20 +462,37 @@ lvalue_seg: "." FIELD_IDENT
           | "[" expr "]"
 
 if_stmt: "if" "(" expr ")" block ("else" (if_stmt | block))?
+loop_if_stmt: "if" "(" expr ")" loop_block ("else" (loop_if_stmt | loop_block))?
 
 switch_stmt: "switch" "(" expr ")" "{" switch_case* switch_default? "}"
 switch_case: "case" case_lit ("," case_lit)* ":" block
 switch_default: "default" ":" block
+
+loop_switch_stmt: "switch" "(" expr ")" "{" loop_switch_case* loop_switch_default? "}"
+loop_switch_case: "case" case_lit ("," case_lit)* ":" loop_block
+loop_switch_default: "default" ":" loop_block
+
 case_lit: STRING | INT | "true" | "false"
 
-while_stmt: "while" "(" expr ")" block
-for_stmt: "for" "(" IDENT "in" expr ")" block
+while_stmt: "while" "(" expr ")" loop_block
+for_stmt: "for" "(" IDENT "in" expr ")" loop_block
+
 try_stmt: "try" block "catch" "(" IDENT ")" block
+loop_try_stmt: "try" loop_block "catch" "(" IDENT ")" loop_block
 
 return_stmt: "return" expr? ";"
 break_stmt: "break" ";"
 continue_stmt: "continue" ";"
 expr_stmt: expr ";"
+
+pure_expr: literal
+         | UNARY_OP pure_expr
+         | typed_empty_ctor
+         | "[" (pure_expr ("," pure_expr)* ","?)? "]"
+         | "{" (pure_record_entry ("," pure_record_entry)* ","?)? "}"
+         | "(" pure_expr ")"
+
+pure_record_entry: (FIELD_IDENT | STRING) ":" pure_expr
 
 expr: coalesce_expr
 
@@ -385,16 +519,38 @@ postfix_op: "." FIELD_IDENT
           | "?." FIELD_IDENT
           | "[" expr "]"
           | "?.[" expr "]"
-          | "(" arg_list? ")"
 
 arg_list: expr ("," expr)* ","?
 
 primary: literal
-${primaryEffectLine}       | template_str
+${primaryEffectLine}       | builtin_call
+       | typed_empty_ctor
+       | fn_call
+       | template_str
        | list_lit
        | record_lit
        | IDENT
        | "(" expr ")"
+
+fn_call: IDENT "(" arg_list? ")"
+
+typed_empty_ctor: "list" "<" type_expr ">" "(" ")"
+                | "map" "<" ("string" ",")? type_expr ">" "(" ")"
+
+builtin_call: "len" "(" expr ")"
+            | "log" "(" arg_list ")"
+            | "str" "." ("trim" | "lower" | "upper") "(" expr ")"
+            | "str" "." ("split" | "join" | "contains" | "starts_with" | "ends_with") "(" expr "," expr ")"
+            | "str" "." ("slice" | "replace") "(" expr "," expr "," expr ")"
+            | "list" "." ("push" | "concat" | "contains") "(" expr "," expr ")"
+            | "list" "." "slice" "(" expr "," expr "," expr ")"
+            | "list" "." "sort_by" "(" expr "," STRING "," ("\\"asc\\"" | "\\"desc\\"") ")"
+            | "map" "." ("keys" | "values") "(" expr ")"
+            | "map" "." ("has" | "get" | "delete") "(" expr "," expr ")"
+            | "map" "." "set" "(" expr "," expr "," expr ")"
+            | "math" "." ("abs" | "abs_i" | "abs_f" | "floor" | "ceil" | "round") "(" expr ")"
+            | "math" "." ("min" | "max" | "min_i" | "max_i" | "min_f" | "max_f") "(" expr "," expr ")"
+            | "json" "." ("stringify" | "parse") "(" expr ")"
 
 ${effectSection}literal: "null"
        | "true"
@@ -407,6 +563,7 @@ list_lit: "[" arg_list? "]"
 record_lit: "{" record_entry_list? "}"
 record_entry_list: record_entry ("," record_entry)* ","?
 record_entry: (FIELD_IDENT | STRING) ":" expr
+            | IDENT
 
 template_str: "\`" template_part* "\`"
 template_part: TEMPLATE_TEXT

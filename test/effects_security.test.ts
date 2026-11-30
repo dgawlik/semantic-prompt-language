@@ -10,7 +10,9 @@ import {
   OpenAiClientLike,
   SignatureCatalog,
   StreamingSplPrinter,
+  checkSource,
   createEmptyCatalog,
+  formatDiagnosticsForRepair,
   runProgram,
   translateProseToSpl,
   validateSignatureCatalog,
@@ -131,6 +133,7 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
           ok: string,
           ex: bool,
           listed: list<string>,
+          walked: list<string>,
           sz: int,
           trav: string,
           abs: string,
@@ -140,6 +143,8 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
           fs.write("ws", "b.txt", "hello");
           fs.append("ws", "b.txt", " world");
           fs.write("ws", "a.txt", "first");
+          fs.write("ws", "sub/nested.txt", "deep");
+          fs.write("ws", "sub/deeper/z.txt", "leaf");
           let st = fs.stat("ws", "b.txt");
           let mut tooBig = "ok";
           try {
@@ -151,6 +156,7 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
             ok: fs.read("ws", "b.txt"),
             ex: fs.exists("ws", "a.txt"),
             listed: fs.list("ws", "."),
+            walked: fs.walk("ws", "."),
             sz: st.size_bytes,
             trav: tryRead("../secret.txt"),
             abs: tryRead("/etc/passwd"),
@@ -172,6 +178,8 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
       assert.equal(val.tooBig, "FS_LIMIT_EXCEEDED");
       assert.ok((val.listed as string[]).includes("a.txt"));
       assert.ok((val.listed as string[]).includes("b.txt"));
+      // fs.walk returns sorted recursive relative file paths and skips escaping symlinks
+      assert.deepStrictEqual(val.walked, ["a.txt", "b.txt", "sub/deeper/z.txt", "sub/nested.txt"]);
       if (symlinkCreated) {
         assert.equal(val.sym, "ERR:POLICY_DENIED");
       }
@@ -454,9 +462,9 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
               output: [{ type: "custom_tool_call", name: "emit_spl", input: "fn main() -> float { return 1 + 2.5; }" }],
             };
           }
-          // Attempt 2: repaired after receiving structured diagnostic
+          // Attempt 2: repaired after receiving formatted source-line + caret diagnostic
           const msgs = params.input as Array<{ content: string }>;
-          assert.ok(msgs.some((m) => m.content.includes("E_TYPE_MISMATCH")));
+          assert.ok(msgs.some((m) => m.content.includes("Line 1:") && m.content.includes("[E_TYPE_MISMATCH]") && m.content.includes("^")));
           return {
             output: [
               { type: "custom_tool_call", name: "emit_spl", input: "fn main() -> float { return (1 as float) + 2.5; }" },
@@ -478,6 +486,19 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
     assert.equal(res.attempts, 2);
     assert.equal(res.diagnosticsHistory.length, 1);
     assert.equal(res.diagnosticsHistory[0][0].code, "E_TYPE_MISMATCH");
+
+    // Verify formatDiagnosticsForRepair renders line/col, source line, caret, and targeted hint
+    const unusedSrc = "fn main() -> list<int> {\n  let mut xs = list<int>();\n  list.push(xs, 1);\n  return xs;\n}";
+    let formattedRepair = "";
+    try {
+      checkSource(unusedSrc, catalog);
+    } catch (e: unknown) {
+      formattedRepair = formatDiagnosticsForRepair((e as { diagnostics: Parameters<typeof formatDiagnosticsForRepair>[0] }).diagnostics, unusedSrc);
+    }
+    assert.ok(formattedRepair.includes("Line 3:3 [E_UNUSED_RESULT]:"));
+    assert.ok(formattedRepair.includes("  3 |   list.push(xs, 1);"));
+    assert.ok(formattedRepair.includes("    |   ^"));
+    assert.ok(formattedRepair.includes("Hint: SPL values are immutable"));
 
     const trace = await runProgram({ checked: res.checked.checked, sourceSha256: res.checked.sha256, catalog });
     assert.equal(trace.result.status, "ok");

@@ -24,7 +24,7 @@ import {
   UnaryOp,
 } from "./types.js";
 
-const FS_OPS = new Set<FsOp>(["read", "write", "append", "exists", "list", "stat"]);
+const FS_OPS = new Set<FsOp>(["read", "write", "append", "exists", "list", "stat", "walk"]);
 const PRIM_TYPES = new Set(["null", "bool", "int", "float", "string", "json", "void", "Error"]);
 const EFFECT_ROOTS = new Set(["model", "web", "fs", "shell", "tool", "mcp"]);
 
@@ -707,6 +707,33 @@ class Parser {
       return this.parseEffectExpr();
     }
 
+    // Typed empty collection constructors: list<T>() and map<T>() / map<string, T>()
+    if (t.kind === "IDENT" && t.value === "list" && this.isPunct("<", 1)) {
+      this.advance(); // 'list'
+      this.expectPunct("<");
+      const elemTypeAst = this.parseTypeExpr();
+      this.expectTypeCloseAngle();
+      this.expectPunct("(");
+      const end = this.expectPunct(")").span;
+      return { kind: "typed_empty_list", elemTypeAst, span: this.mergeSpan(t.span, end) };
+    }
+    if (t.kind === "IDENT" && t.value === "map" && this.isPunct("<", 1)) {
+      this.advance(); // 'map'
+      this.expectPunct("<");
+      let valueTypeAst: TypeAst;
+      if (this.isKw("string") && this.isPunct(",", 1)) {
+        this.advance(); // 'string'
+        this.advance(); // ','
+        valueTypeAst = this.parseTypeExpr();
+      } else {
+        valueTypeAst = this.parseTypeExpr();
+      }
+      this.expectTypeCloseAngle();
+      this.expectPunct("(");
+      const end = this.expectPunct(")").span;
+      return { kind: "typed_empty_map", valueTypeAst, span: this.mergeSpan(t.span, end) };
+    }
+
     if (this.isKw("null")) {
       this.advance();
       return { kind: "lit_null", span: t.span };
@@ -894,8 +921,20 @@ class Parser {
         } else {
           this.fail("E_PARSE_RECORD_KEY", `Expected identifier or string key, found '${kt.value || kt.kind}'`, kt.span);
         }
-        this.expectPunct(":");
-        const value = this.parseExpr();
+        let value: Expr;
+        if (kt.kind === "IDENT" && !this.isPunct(":")) {
+          if (KEYWORDS.has(kt.value)) {
+            this.fail(
+              "E_PARSE_RECORD_KEY",
+              `Shorthand record field cannot be keyword '${kt.value}'; use '${kt.value}: <expr>'`,
+              kt.span
+            );
+          }
+          value = { kind: "var_ref", name: kt.value, span: kt.span };
+        } else {
+          this.expectPunct(":");
+          value = this.parseExpr();
+        }
         entries.push({ key, value, span: this.mergeSpan(kt.span, value.span) });
         if (this.isPunct(",")) {
           this.advance();

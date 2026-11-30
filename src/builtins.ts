@@ -8,6 +8,7 @@ import {
   checkInt64,
   codePointLength,
   codePointSlice,
+  compareCodePoints,
   deepCloneSpl,
   deepEqualSpl,
   formatFloatCanonical,
@@ -160,6 +161,40 @@ export function callBuiltin(id: string, args: SplValue[], hooks?: BuiltinHooks):
       }
       return { value: false, workUnits: work };
     }
+    case "list.sort_by": {
+      const xs = args[0] as SplValue[];
+      const fieldPath = (args[1] as string).split(".");
+      const order = args[2] as string;
+      const desc = order === "desc";
+      const readField = (item: SplValue): SplValue => {
+        let cur: SplValue = item;
+        for (const seg of fieldPath) {
+          if (cur === null || typeof cur !== "object" || Array.isArray(cur)) {
+            throw new SplTrapError("VM_INVARIANT_VIOLATION", `list.sort_by field '${seg}' on non-record`);
+          }
+          cur = cur[seg];
+        }
+        return cur;
+      };
+      const indexed = xs.map((val, idx) => ({ val: deepCloneSpl(val), key: readField(val), idx }));
+      indexed.sort((a, b) => {
+        let cmp = 0;
+        if (typeof a.key === "bigint" && typeof b.key === "bigint") {
+          cmp = a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+        } else if (typeof a.key === "number" && typeof b.key === "number") {
+          cmp = a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+        } else if (typeof a.key === "string" && typeof b.key === "string") {
+          cmp = compareCodePoints(a.key, b.key);
+        } else if (typeof a.key === "boolean" && typeof b.key === "boolean") {
+          cmp = a.key === b.key ? 0 : a.key ? 1 : -1;
+        }
+        if (cmp !== 0) return desc ? -cmp : cmp;
+        return a.idx - b.idx;
+      });
+      const n = xs.length;
+      const work = n <= 1 ? 1 : n * Math.ceil(Math.log2(n));
+      return { value: indexed.map((x) => x.val), workUnits: work };
+    }
 
     // --- map.* (value-semantic, canonical code-point order) ---
     case "map.has": {
@@ -212,6 +247,29 @@ export function callBuiltin(id: string, args: SplValue[], hooks?: BuiltinHooks):
     }
 
     // --- math.* ---
+    case "math.abs": {
+      const x = args[0];
+      if (typeof x === "bigint") {
+        return { value: checkInt64(x < 0n ? -x : x), workUnits: 1 };
+      }
+      return { value: normalizeFloat(Math.abs(x as number)), workUnits: 1 };
+    }
+    case "math.min": {
+      const a = args[0];
+      const b = args[1];
+      if (typeof a === "bigint") {
+        return { value: a < (b as bigint) ? a : (b as bigint), workUnits: 1 };
+      }
+      return { value: normalizeFloat(Math.min(normalizeFloat(a as number), normalizeFloat(b as number))), workUnits: 1 };
+    }
+    case "math.max": {
+      const a = args[0];
+      const b = args[1];
+      if (typeof a === "bigint") {
+        return { value: a > (b as bigint) ? a : (b as bigint), workUnits: 1 };
+      }
+      return { value: normalizeFloat(Math.max(normalizeFloat(a as number), normalizeFloat(b as number))), workUnits: 1 };
+    }
     case "math.abs_i": {
       const x = args[0] as bigint;
       return { value: checkInt64(x < 0n ? -x : x), workUnits: 1 };

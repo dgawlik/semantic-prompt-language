@@ -153,6 +153,9 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
     for (const kw of RESERVED_IDENT_WORDS) {
       assert.equal(identRx.test(kw), false, `IDENT regex must reject reserved word '${kw}'`);
     }
+    for (const reservedRoot of ["str", "list", "map", "math", "json", "len", "log", "main"]) {
+      assert.equal(identRx.test(reservedRoot), false, `IDENT regex must reject built-in/entry root '${reservedRoot}'`);
+    }
     for (const valid of [
       "i",
       "in_x",
@@ -166,18 +169,34 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
       "for_each",
       "try_count",
       "type_name",
-      "str",
-      "list",
-      "map",
-      "math",
-      "json",
-      "len",
-      "log",
+      "str_val",
+      "list_items",
+      "map_data",
+      "math_score",
+      "json_text",
+      "length",
+      "logger",
+      "main_fn",
       "Review",
       "_tmp",
     ]) {
       assert.equal(identRx.test(valid), true, `IDENT regex must accept valid identifier '${valid}'`);
     }
+
+    // Structural CFG hardening checks
+    const postfixBlock = /postfix_op:[\s\S]*?\n\n/.exec(fileGrammar)?.[0] ?? "";
+    assert.ok(!postfixBlock.includes('"("'), "postfix_op must not allow arbitrary method calls");
+    assert.ok(fileGrammar.includes("builtin_call:"));
+    assert.ok(fileGrammar.includes('list" "." "sort_by" "(" expr "," STRING "," ("\\"asc\\"" | "\\"desc\\"") ")"'));
+    assert.ok(fileGrammar.includes("typed_empty_ctor:"));
+    assert.ok(fileGrammar.includes('main_fn_decl: "fn" "main" "(" ")" "->" type_expr block'));
+    assert.ok(fileGrammar.includes("str_union_type: STRING (\"|\" STRING)+ \"?\"?"));
+    assert.ok(fileGrammar.includes("strict_type_expr:"));
+    assert.ok(fileGrammar.includes('input_decl: "input" IDENT ":" type_expr ("=" pure_expr)? ";"'));
+    assert.ok(fileGrammar.includes('state_decl: "state" IDENT ":" type_expr "=" pure_expr ";"'));
+    const stmtBlock = /^stmt:[\s\S]*?\n\n/m.exec(fileGrammar)?.[0] ?? "";
+    assert.ok(!stmtBlock.includes("break_stmt") && !stmtBlock.includes("continue_stmt"), "stmt must not allow break/continue outside loops");
+    assert.ok(fileGrammar.includes("loop_stmt:") && fileGrammar.includes("break_stmt") && fileGrammar.includes("continue_stmt"));
 
     // Bare '$' inside TEMPLATE_TEXT regex (no lookarounds)
     const tmplMatch = /TEMPLATE_TEXT: \/(.+)\//.exec(fileGrammar);
@@ -208,7 +227,11 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
 
   it("generates catalog-specialized llguidance-compatible Lark CFG locking profiles, FS roots/ops, and tools", () => {
     const catalog = validateSignatureCatalog({
-      models: { default: "gpt-5", fast: "gpt-4.1-mini" },
+      models: {
+        default: "gpt-5",
+        fast: "gpt-4.1-mini",
+        loose: { model: "gpt-4.1", strict_schema: false },
+      },
       decisions: { router: "gpt-4.1-mini" },
       fs: { workspace: "read", output: "write" },
       web: { search: false, fetch: ["docs.rs"] },
@@ -217,13 +240,18 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
           cmd: ["git", "status"],
           cwd: "workspace",
         },
+        git_show: {
+          cmd: ["git", "show", "${rev}"],
+          cwd: "workspace",
+          args: { rev: "string" },
+        },
       },
       tools: {
-        parse_csv: { params: { raw: "string" }, returns: "int" },
+        parse_csv: { args: { raw: "string" }, returns: "int" },
       },
       mcp: {
         github: {
-          list_issues: { params: { repo: "string" }, returns: "json" },
+          list_issues: { args: { repo: "string", state: "string" }, returns: "json" },
         },
       },
     });
@@ -235,23 +263,60 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
     assert.ok(!/^\?/m.test(specialized));
     assert.ok(!/\s->\s[a-z_]+$/m.test(specialized));
 
-    // Exact model & decision profiles locked
-    assert.ok(specialized.includes('"\\"default\\"" | "\\"fast\\""'));
+    // Exact model & decision profiles locked, separating strict vs non-strict model.ask
+    assert.ok(specialized.includes('"model" "." "ask" "<" strict_type_expr ">" "(" ("\\"default\\"" | "\\"fast\\"")'));
+    assert.ok(specialized.includes('"model" "." "ask" "<" type_expr ">" "(" ("\\"loose\\"")'));
     assert.ok(specialized.includes('"\\"router\\""'));
     // web.search disabled -> omitted; web.fetch enabled -> included
     assert.ok(!specialized.includes("eff_web_search"));
     assert.ok(specialized.includes("eff_web_fetch"));
-    // FS read-only workspace vs write-only output separated with exact arities
-    assert.ok(specialized.includes('"fs" "." ("exists" | "list" | "read" | "stat") "(" "\\"workspace\\"" "," expr ")"'));
+    // FS read-only workspace (including walk!) vs write-only output separated with exact arities
+    assert.ok(specialized.includes('"fs" "." ("exists" | "list" | "read" | "stat" | "walk") "(" "\\"workspace\\"" "," expr ")"'));
     assert.ok(specialized.includes('"fs" "." ("append" | "write") "(" "\\"output\\"" "," expr "," expr ")"'));
-    // Shell, tool, and MCP names locked
-    assert.ok(specialized.includes('"shell" "." "run" "(" ("\\"git_status\\"") "," expr ")"'));
-    assert.ok(specialized.includes('"tool" "." ("parse_csv") "(" expr ")"'));
-    assert.ok(specialized.includes('"mcp" "." "github" "." ("list_issues") "(" expr ")"'));
+    // Shell, tool, and MCP names AND parameter keys locked from params_schema.properties
+    assert.ok(specialized.includes('"shell" "." "run" "(" "\\"git_show\\"" "," shell_args_0_git_show ")"'));
+    assert.ok(specialized.includes('shell_args_0_git_show_entry: "rev" ":" expr | "rev"'));
+    assert.ok(specialized.includes('"shell" "." "run" "(" "\\"git_status\\"" "," shell_args_1_git_status ")"'));
+    assert.ok(specialized.includes('shell_args_1_git_status: "{" "}" | IDENT'));
+    assert.ok(specialized.includes('"tool" "." "parse_csv" "(" tool_args_0_parse_csv ")"'));
+    assert.ok(specialized.includes('tool_args_0_parse_csv_entry: "raw" ":" expr | "raw"'));
+    assert.ok(specialized.includes('"mcp" "." "github" "." "list_issues" "(" mcp_args_0_github_list_issues ")"'));
+    // "repo" allows record shorthand, whereas reserved keyword "state" requires explicit "state": expr
+    assert.ok(specialized.includes('mcp_args_0_github_list_issues_entry: "repo" ":" expr | "repo" | "state" ":" expr'));
 
     // Empty catalog produces clean grammar with no empty effect_expr rule
     const emptyCfg = buildCatalogLarkGrammar(createEmptyCatalog());
     assert.ok(!emptyCfg.includes("effect_expr:"));
     assert.ok(emptyCfg.includes("try_expr:"));
+  });
+
+  it("parses record field shorthand and typed empty collection constructors", async () => {
+    const src = `
+      type Item = { path: string, score: int };
+      fn main() -> { items: list<Item>, counts: map<string, int>, flags: map<string, bool> } {
+        let mut items = list<Item>();
+        let mut counts = map<int>();
+        let mut flags = map<string, bool>();
+        let path = "src/a.ts";
+        let score = 42;
+        items = list.push(items, { path, score });
+        counts = map.set(counts, path, score);
+        flags = map.set(flags, "ok", true);
+        return { items, counts, flags };
+      }
+    `;
+    const trace = await runProgram({ source: src });
+    assert.equal(trace.result.status, "ok");
+    assert.deepStrictEqual(trace.result.value, {
+      counts: { "src/a.ts": 42n },
+      flags: { ok: true },
+      items: [{ path: "src/a.ts", score: 42n }],
+    });
+
+    // Keywords cannot be used as record shorthand
+    assert.throws(
+      () => parse("fn main() -> { return: int } { return { return }; }"),
+      (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_PARSE_RECORD_KEY")
+    );
   });
 });

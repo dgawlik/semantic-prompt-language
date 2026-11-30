@@ -338,4 +338,66 @@ describe("§11.5.4 AST Interpreter Semantics, Value Isolation, Built-ins, Traps 
       { empty_files: [], mixed: [1n, "two", { empty: [] }] },
     ]);
   });
+
+  it("executes list.sort_by (nested paths, asc/desc, stability, value isolation) and overloaded math.abs/min/max", async () => {
+    const src = `
+      type Review = { score: int, tag: string };
+      type Entry = { path: string, review: Review };
+      fn main() -> {
+        desc_paths: list<string>,
+        asc_paths: list<string>,
+        orig_first: string,
+        ai: int,
+        af: float,
+        mini: int,
+        maxi: int,
+        minf: float,
+        maxf: float
+      } {
+        let mut items = list<Entry>();
+        items = list.push(items, { path: "b.ts", review: { score: 50, tag: "mid" } });
+        items = list.push(items, { path: "a.ts", review: { score: 90, tag: "high" } });
+        items = list.push(items, { path: "c.ts", review: { score: 50, tag: "mid2" } });
+        items = list.push(items, { path: "d.ts", review: { score: 10, tag: "low" } });
+
+        let byDesc = list.sort_by(items, "review.score", "desc");
+        let byAsc = list.sort_by(items, "review.score", "asc");
+
+        let mut desc_paths = list<string>();
+        for (e in byDesc) { desc_paths = list.push(desc_paths, e.path); }
+        let mut asc_paths = list<string>();
+        for (e in byAsc) { asc_paths = list.push(asc_paths, e.path); }
+
+        return {
+          desc_paths,
+          asc_paths,
+          orig_first: items[0].path,
+          ai: math.abs(-42),
+          af: math.abs(-0.0),
+          mini: math.min(-10, 5),
+          maxi: math.max(-10, 5),
+          minf: math.min(-1.5, 2.5),
+          maxf: math.max(-1.5, -0.0)
+        };
+      }
+    `;
+    const trace = await evalSpl(src);
+    assert.equal(trace.result.status, "ok");
+    const val = trace.result.value as Record<string, unknown>;
+    // Stability check: "b.ts" and "c.ts" tie on score 50, so "b.ts" stays before "c.ts" in both asc and desc
+    assert.deepStrictEqual(val.desc_paths, ["a.ts", "b.ts", "c.ts", "d.ts"]);
+    assert.deepStrictEqual(val.asc_paths, ["d.ts", "b.ts", "c.ts", "a.ts"]);
+    assert.equal(val.orig_first, "b.ts");
+    assert.equal(val.ai, 42n);
+    assert.ok(Object.is(val.af, 0));
+    assert.equal(val.mini, -10n);
+    assert.equal(val.maxi, 5n);
+    assert.equal(val.minf, -1.5);
+    assert.ok(Object.is(val.maxf, 0));
+
+    // math.abs(INT64_MIN) traps on checked i64 overflow
+    const ovf = await evalSpl("fn main() -> int { return math.abs(-9223372036854775808); }");
+    assert.equal(ovf.result.status, "trap");
+    assert.equal(ovf.result.trap_code, "NUM_OVERFLOW");
+  });
 });

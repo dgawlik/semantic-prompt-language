@@ -431,22 +431,46 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
       role: "system",
       content: [
         "Translate the user's natural-language specification into valid SPL v5 source code via the emit_spl tool.",
-        "The VM owns all control flow. Push open-ended extraction/generation to model.ask<T>(...) and closed classification to model.decide(...).",
+        "The runtime owns all control flow. Push open-ended extraction/generation to model.ask<T>(...) and closed classification to model.decide(...).",
         "",
-        "SPL v5 Language & Effect Reference (STRICT — do not invent option keys or fields):",
+        "SPL v5 Language & Effect Reference (STRICT — do not invent option keys, methods, or fields):",
         "- Module header: `type Name = ...;`, `input name: Type;`, `state name: Type = pure_init;`, `fn helper(...) -> Ret { ... }`, `fn main() -> Ret { ... }` (0 params on main; do NOT mix `fn main` with top-level statements).",
         "- Types: `null`, `bool`, `int`, `float`, `string`, `json`, `void`, `Error`, `T?`, `list<T>`, `map<string, T>`, `{ field: T, ... }`, `\"a\" | \"b\"` (>=2 distinct string literals). No recursive types, no `int | string` unions, no implicit int/float coercion (use `as float` / `as int`).",
+        "- Constructors & records: Use `list<T>()` or `map<T>()` for empty collections (or annotate `let mut xs: list<T> = [];`). Record shorthand `{ path, review }` is supported.",
+        "- Value semantics: Lists/maps/strings are immutable values—NEVER call methods like `xs.push(v)` or discard pure built-ins. Always reassign: `xs = list.push(xs, v);`.",
         "- Mutability & Nullability: `let` is immutable, `let mut` is mutable. Access `T?` via `?.`, `??`, or narrow immutable bindings with `if (x == null) { return ...; }` / `if (x != null) { ... }`.",
         "- Error handling: Use `try? <expr>` (returns `T?`, turning any recoverable Error into `null`; pairs cleanly with `??` or `if (x == null) { continue; }`) for simple skip/fallback error handling without dummy sentinel values. Use `try { ... } catch (err) { ... }` when you need `err: Error` (`{ code: string, message: string, retryable: bool, details: json? }`).",
         "- model.ask<T>(profile_lit, prompt: string, opts?: { system?: string, input?: json }) -> T  [ONLY `system` and `input` are valid keys in opts! Any non-void SPL value (records, lists, primitives) widens directly to `json` — pass `{ input: findings }` directly without `json.parse(json.stringify(...))`.]",
         "- model.decide(profile_lit, prompt: string, [\"opt1\", \"opt2\", ...], opts?: { min_confidence?: float, system?: string, context?: json }) -> (\"opt1\" | \"opt2\" | ...) or nullable if `min_confidence` is set  [ONLY `min_confidence`, `system`, `context` are valid keys in opts! Any non-void SPL value widens directly to `json`.]",
         "- web.search(query: string, opts?: { max_results?: int, domain?: string }) -> list<{ title: string, url: string, snippet: string }>",
         "- web.fetch(url: string, opts?: { method?: \"GET\" | \"HEAD\" | \"POST\", headers?: map<string, string>, body?: string }) -> { status: int, url: string, content_type: string, headers: map<string, string>, body: string, truncated: bool }",
-        "- fs.read/exists/list/stat(root_lit, path) and fs.write/append(root_lit, path, content). IMPORTANT: fs.list(root, dir) returns bare entry basenames (NOT prefixed with dir) and includes subdirectories; when dir is not \".\", build child paths as `${dir}/${entry}` and check `fs.stat(root, fullPath).is_file` before calling `fs.read`.",
+        "- fs.read/exists/list/stat/walk(root_lit, path) and fs.write/append(root_lit, path, content). Prefer `fs.walk(root, dir)` to list all files recursively as sorted relative paths (ready for `fs.read`); `fs.list(root, dir)` returns bare direct entry names only.",
         "- shell.run(profile_lit, args_record) -> { exit_code: int, stdout: string, stderr: string, truncated: bool }",
         "- tool.<name>(args_record), mcp.<server>.<tool>(args_record)",
-        "- Pure built-ins: `len(x)`, `str.slice/split/join/trim/lower/upper/contains/starts_with/ends_with/replace`, `list.push/slice/concat/contains`, `map.has/get/set/delete/keys/values`, `math.abs_i/abs_f/min_i/max_i/min_f/max_f/floor/ceil/round`, `json.parse`, `json.stringify`.",
-        "- Logging built-in: `log(value, ...)` -> `void` (prints one or more non-void values to stderr during VM execution for progress/debugging; requires no capability and does not alter trace effects or return values). Use `log(...)` as a statement to report key milestones in multi-step workflows.",
+        "- Pure built-ins: `len(x)`, `str.slice/split/join/trim/lower/upper/contains/starts_with/ends_with/replace`, `list.push/slice/concat/contains`, `list.sort_by(xs, \"field_or_nested.field\", \"asc\" | \"desc\")`, `map.has/get/set/delete/keys/values`, `math.abs/min/max/floor/ceil/round`, `json.parse`, `json.stringify`.",
+        "- Logging built-in: `log(value, ...)` -> `void` (prints progress/debug lines to stderr without altering trace effects). Use `log(...)` as a statement to report key milestones.",
+        "",
+        "Idiomatic Example:",
+        "```spl",
+        "type Review = { score: int, summary: string };",
+        "type Finding = { path: string, review: Review };",
+        "fn main() -> void {",
+        "  let files = try? fs.walk(\"workspace\", \"src\") ?? list<string>();",
+        "  let mut findings = list<Finding>();",
+        "  for (path in files) {",
+        "    let content = try? fs.read(\"workspace\", path);",
+        "    if (content == null) { continue; }",
+        "    let review = try? model.ask<Review>(\"default\", \"Review file\", { input: { path, content } });",
+        "    if (review == null) { continue; }",
+        "    log(`Reviewed ${path}: ${review.score}`);",
+        "    findings = list.push(findings, { path, review });",
+        "  }",
+        "  let ranked = list.sort_by(findings, \"review.score\", \"desc\");",
+        "  let top3 = list.slice(ranked, 0, math.min(3, len(ranked)));",
+        "  let report = model.ask<string>(\"default\", \"Write Markdown report\", { input: top3 });",
+        "  fs.write(\"output\", \"report.md\", report);",
+        "}",
+        "```",
         "",
         `Available Signature Catalog: ${catalogSummary}`,
       ].join("\n"),
@@ -564,9 +588,10 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
         messages.push({ role: "assistant", content: code });
         messages.push({
           role: "user",
-          content: `Compilation failed on attempt ${attempt} with diagnostics:\n${canonicalJsonStringify(
-            err.diagnostics
-          )}\nFix all errors and emit valid SPL v5 source code.`,
+          content: `Static check failed on attempt ${attempt}:\n\n${formatDiagnosticsForRepair(
+            err.diagnostics,
+            code
+          )}\n\nFix all errors above and emit valid SPL v5 source code via emit_spl.`,
         });
         continue;
       }
@@ -575,6 +600,51 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
   }
 
   throw lastError ?? new Error("Translation failed after maximum attempts");
+}
+
+export function formatDiagnosticsForRepair(diagnostics: SplDiagnostic[], source: string): string {
+  const lines = source.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const blocks: string[] = [];
+
+  for (const d of diagnostics) {
+    const loc = d.span ? `Line ${d.span.line}:${d.span.col}` : "Program";
+    const parts = [`${loc} [${d.code}]: ${d.message}`];
+    if (d.expected || d.found) {
+      parts.push(`  expected: ${d.expected ?? "?"} | found: ${d.found ?? "?"}`);
+    }
+    if (d.span && lines[d.span.line - 1] !== undefined) {
+      const lineNum = String(d.span.line);
+      const srcLine = lines[d.span.line - 1];
+      parts.push(`  ${lineNum} | ${srcLine}`);
+      parts.push(`  ${" ".repeat(lineNum.length)} | ${" ".repeat(Math.max(0, d.span.col - 1))}^`);
+    }
+    const hint = repairHintForDiagnostic(d);
+    if (hint) {
+      parts.push(`  Hint: ${hint}`);
+    }
+    blocks.push(parts.join("\n"));
+  }
+
+  return blocks.join("\n\n");
+}
+
+function repairHintForDiagnostic(d: SplDiagnostic): string | null {
+  switch (d.code) {
+    case "E_NULLABLE_ACCESS":
+      return "Narrow immutable bindings with `if (x == null) { continue; }` / `if (x != null) { ... }`, or use `?.` / `??`.";
+    case "E_AMBIGUOUS_EMPTY_LIST":
+      return "Use `list<T>()` or add an explicit type annotation `let mut xs: list<T> = [];`.";
+    case "E_UNUSED_RESULT":
+      return "SPL values are immutable; assign the result (e.g. `xs = list.push(xs, item);`).";
+    case "E_IMMUTABLE_BINDING":
+      return "Declare mutable variables with `let mut name = ...;`.";
+    case "E_SCHEMA_NOT_STRICT":
+      return "Strict `model.ask<T>` requires closed records, lists, primitives, or string unions (not `json` or `map<string, T>`).";
+    case "E_MISSING_RETURN":
+      return "Ensure every branch of a non-void function ends with `return ...;`.";
+    default:
+      return null;
+  }
 }
 
 function extractResponseText(resp: {

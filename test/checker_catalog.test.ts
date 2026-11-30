@@ -238,4 +238,103 @@ describe("§11.5.2 Static Type Checker & Catalog Verification", () => {
     expectCompileError('fn main() -> void { let x = log("hi"); }', "E_INVALID_TYPE");
     expectCompileError('state s: int = log("bad"); fn main() -> int { return s; }', "E_IMPURE_INIT");
   });
+
+  it("rejects discarded pure expression statements with E_UNUSED_RESULT while allowing side-effecting calls", () => {
+    expectCompileError(
+      `fn main() -> list<int> {
+        let mut xs = list<int>();
+        list.push(xs, 1);
+        return xs;
+      }`,
+      "E_UNUSED_RESULT"
+    );
+    expectCompileError(
+      `fn main() -> string {
+        let s = " hi ";
+        str.trim(s);
+        return s;
+      }`,
+      "E_UNUSED_RESULT"
+    );
+    expectCompileError("fn main() -> int { 1 + 2; return 3; }", "E_UNUSED_RESULT");
+
+    // Side-effecting calls, try? effects, log(...), and user fn calls remain allowed
+    const cat = validateSignatureCatalog({ fs: { out: "write" } });
+    const checked = checkSource(
+      `
+      fn sideEffect() -> int {
+        log("side");
+        return 1;
+      }
+      fn main() -> int {
+        log("start");
+        sideEffect();
+        fs.write("out", "a.txt", "hello");
+        try? fs.write("out", "b.txt", "world");
+        return 0;
+      }
+      `,
+      cat
+    );
+    assert.ok(checked.capabilities.includes("fs:out:write"));
+  });
+
+  it("type-checks list.sort_by, overloaded math.abs/min/max, and fs.walk permissions", () => {
+    // Valid list.sort_by with nested dotted path + overloaded math
+    const valid = checkSource(
+      `
+      type Review = { score: int, tags: list<string> };
+      type Entry = { path: string, review: Review };
+      fn main() -> { sorted: list<Entry>, ai: int, af: float, mi: int, mf: float } {
+        let items = list<Entry>();
+        let sorted = list.sort_by(items, "review.score", "desc");
+        return {
+          sorted,
+          ai: math.abs(-5),
+          af: math.abs(-2.5),
+          mi: math.min(1, math.max(2, 3)),
+          mf: math.max(1.5, math.min(2.5, 0.5))
+        };
+      }
+      `,
+      createEmptyCatalog()
+    );
+    assert.ok(valid.ast.functions.length === 1);
+
+    // Invalid list.sort_by: unknown field, non-sortable field, invalid order, dynamic field expr
+    expectCompileError(
+      `type Entry = { path: string };
+       fn main() -> list<Entry> { return list.sort_by(list<Entry>(), "missing", "asc"); }`,
+      "E_UNKNOWN_FIELD"
+    );
+    expectCompileError(
+      `type Entry = { tags: list<string> };
+       fn main() -> list<Entry> { return list.sort_by(list<Entry>(), "tags", "asc"); }`,
+      "E_TYPE_MISMATCH"
+    );
+    expectCompileError(
+      `type Entry = { path: string };
+       fn main() -> list<Entry> { return list.sort_by(list<Entry>(), "path", "up"); }`,
+      "E_TYPE_MISMATCH"
+    );
+    expectCompileError(
+      `type Entry = { path: string };
+       fn main() -> list<Entry> { let k = "path"; return list.sort_by(list<Entry>(), k, "asc"); }`,
+      "E_LITERAL_REQUIRED"
+    );
+
+    // Invalid math overloads: mixed int/float or wrong type
+    expectCompileError("fn main() -> float { return math.min(1, 2.0); }", "E_TYPE_MISMATCH");
+    expectCompileError('fn main() -> int { return math.abs("no"); }', "E_TYPE_MISMATCH");
+
+    // fs.walk allowed on read root (has list+stat) and explicit walk root, denied on write-only or list-only root
+    const readCat = validateSignatureCatalog({ fs: { ws: "read", out: ["write"], walker: ["walk"] } });
+    const walked = checkSource('fn main() -> list<string> { return fs.walk("ws", "."); }', readCat);
+    assert.ok(walked.capabilities.includes("fs:ws:walk"));
+    const explicitWalk = checkSource('fn main() -> list<string> { return fs.walk("walker", "."); }', readCat);
+    assert.ok(explicitWalk.capabilities.includes("fs:walker:walk"));
+    expectCompileError('fn main() -> list<string> { return fs.walk("out", "."); }', "E_CAPABILITY_DENIED", readCat);
+    // makeCatalog() has ro with ["read", "list"] (no stat/walk) -> denied
+    expectCompileError('fn main() -> list<string> { return fs.walk("ro", "."); }', "E_CAPABILITY_DENIED");
+  });
 });
