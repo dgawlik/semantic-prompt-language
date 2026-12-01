@@ -1,14 +1,18 @@
-input a: int;
-input b: int;
+module calc_ops;
 
-fn main() -> { sum: int, product: int, combined: int } {
-  let added = mcp.calc.add({ a, b });
-  let multiplied = mcp.calc.multiply({ a, b });
-  let combined = mcp.calc.multiply({ a: added.result, b });
+async fn add_numbers(a: Int, b: Int) -> Int {
+  let added = await mcp.calc.add(#{ a, b });
+  return added.result;
+}
 
-  return {
-    sum: added.result,
-    product: multiplied.result,
-    combined: combined.result
-  };
+async fn multiply_numbers(a: Int, b: Int) -> Int {
+  let multiplied = await mcp.calc.multiply(#{ a, b });
+  return multiplied.result;
+}
+
+async fn compute_all(a: Int, b: Int) -> { sum: Int, product: Int, combined: Int } {
+  let sum = await add_numbers(a, b);
+  let product = await multiply_numbers(a, b);
+  let combined = await multiply_numbers(sum, b);
+  return #{ sum, product, combined };
 }

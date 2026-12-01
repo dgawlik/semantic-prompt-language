@@ -47,7 +47,8 @@ export type SplType =
   | { kind: "map"; value: SplType }
   | { kind: "record"; fields: Array<{ name: string; type: SplType }> }
   | { kind: "str_union"; literals: string[] }
-  | { kind: "nullable"; inner: SplType };
+  | { kind: "nullable"; inner: SplType }
+  | { kind: "fn"; params: SplType[]; ret: SplType };
 
 export const T_NULL: SplType = { kind: "null" };
 export const T_BOOL: SplType = { kind: "bool" };
@@ -79,6 +80,10 @@ export function makeStrUnion(literals: string[]): SplType {
 export function makeNullable(inner: SplType): SplType {
   if (inner.kind === "null" || inner.kind === "nullable") return inner;
   return { kind: "nullable", inner };
+}
+
+export function makeFnType(params: SplType[], ret: SplType): SplType {
+  return { kind: "fn", params, ret };
 }
 
 export const T_WEB_SEARCH_RESULT: SplType = makeRecord([
@@ -148,6 +153,8 @@ export function canonicalTypeString(t: SplType): string {
       return `(${t.literals.map((l) => escapeJsonString(l)).join("|")})`;
     case "nullable":
       return `${canonicalTypeString(t.inner)}?`;
+    case "fn":
+      return `(${t.params.map(canonicalTypeString).join(",")})->${canonicalTypeString(t.ret)}`;
   }
 }
 
@@ -346,6 +353,8 @@ export function splTypeToJsonSchema(
       return { ok: true, schema: { type: "string" } };
     case "void":
       return { ok: false, reason: "void cannot be converted to a JSON Schema" };
+    case "fn":
+      return { ok: false, reason: "function values cannot be converted to a JSON Schema" };
     case "json":
       if (strict) {
         return { ok: false, reason: "json type is not allowed in OpenAI strict JSON Schema mode" };
@@ -528,6 +537,9 @@ export function validateRuntimeValue(
 
     case "json":
       return validateJsonValue(val, path);
+
+    case "fn":
+      return { ok: false, message: `${path}: function values are not valid runtime JSON boundary values` };
   }
 }
 
@@ -669,9 +681,17 @@ export type TypeAst =
   | { kind: "t_nullable"; inner: TypeAst; span: Span }
   | { kind: "t_union"; members: TypeAst[]; span: Span };
 
+export interface UseDecl {
+  kind: "use_decl";
+  modulePath: string[];
+  items?: string[];
+  span: Span;
+}
+
 export interface TypeDecl {
   kind: "type_decl";
   name: string;
+  isPub?: boolean;
   typeAst: TypeAst;
   span: Span;
 }
@@ -701,13 +721,23 @@ export interface FnParam {
 export interface FnDecl {
   kind: "fn_decl";
   name: string;
+  isPub?: boolean;
+  isAsync?: boolean;
   params: FnParam[];
   retTypeAst: TypeAst;
   body: BlockStmt;
   span: Span;
 }
 
+export interface LambdaParam {
+  name: string;
+  typeAst?: TypeAst;
+  span: Span;
+}
+
 export interface ProgramAst {
+  moduleName?: string;
+  uses?: UseDecl[];
   types: TypeDecl[];
   inputs: InputDecl[];
   states: StateDecl[];
@@ -749,6 +779,7 @@ export type Stmt =
   | { kind: "if"; cond: Expr; thenBlock: BlockStmt; elseBranch?: BlockStmt | Extract<Stmt, { kind: "if" }>; span: Span }
   | { kind: "switch"; discriminant: Expr; cases: SwitchCase[]; defaultBlock?: BlockStmt; span: Span }
   | { kind: "while"; cond: Expr; body: BlockStmt; span: Span }
+  | { kind: "loop"; body: BlockStmt; span: Span }
   | { kind: "for"; itemName: string; iterable: Expr; body: BlockStmt; span: Span }
   | { kind: "try"; tryBlock: BlockStmt; errName: string; catchBlock: BlockStmt; span: Span }
   | { kind: "return"; value?: Expr; span: Span }
@@ -800,6 +831,9 @@ export type Expr =
   | { kind: "var_ref"; name: string; span: Span }
   | { kind: "unary"; op: UnaryOp; operand: Expr; span: Span }
   | { kind: "binary"; op: BinaryOp; left: Expr; right: Expr; span: Span }
+  | { kind: "range"; start: Expr; end: Expr; inclusive: boolean; span: Span }
+  | { kind: "await"; expr: Expr; span: Span }
+  | { kind: "lambda"; params: LambdaParam[]; body: Expr; span: Span }
   | { kind: "cast"; expr: Expr; targetTypeAst: TypeAst; span: Span }
   | { kind: "try_opt"; expr: Expr; span: Span }
   | { kind: "prop_access"; object: Expr; property: string; optional: boolean; span: Span }

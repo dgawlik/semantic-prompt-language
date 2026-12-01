@@ -36,6 +36,16 @@ export function Navbar() {
             Overview
           </Link>
           <Link
+            href="/docs"
+            className={`px-3 py-1.5 font-mono text-xs font-medium uppercase tracking-wider transition ${
+              pathname === "/docs"
+                ? "border-b-2 border-red-600 text-neutral-950"
+                : "text-neutral-500 hover:text-neutral-950"
+            }`}
+          >
+            Docs
+          </Link>
+          <Link
             href="/playground"
             className={`px-3 py-1.5 font-mono text-xs font-medium uppercase tracking-wider transition ${
               pathname === "/playground"

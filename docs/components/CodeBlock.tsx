@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import { Check, Copy } from "lucide-react";
 
-type Language = "spl" | "bash" | "json" | "toml" | "text";
+type Language = "spl" | "bash" | "json" | "toml" | "ts" | "py" | "text";
 
 interface Token {
   text: string;
@@ -11,6 +11,11 @@ interface Token {
 }
 
 const SPL_KEYWORDS = new Set([
+  "module",
+  "use",
+  "pub",
+  "async",
+  "await",
   "type",
   "input",
   "state",
@@ -23,6 +28,7 @@ const SPL_KEYWORDS = new Set([
   "case",
   "default",
   "while",
+  "loop",
   "for",
   "in",
   "break",
@@ -31,17 +37,38 @@ const SPL_KEYWORDS = new Set([
   "try",
   "catch",
   "as",
+  "and",
+  "or",
 ]);
 
-const SPL_TYPES = new Set(["bool", "int", "float", "string", "json", "void", "Error", "list", "map"]);
+const SPL_TYPES = new Set([
+  "Null",
+  "Bool",
+  "Int",
+  "Float",
+  "Str",
+  "Json",
+  "Void",
+  "Error",
+  "List",
+  "Map",
+  "bool",
+  "int",
+  "float",
+  "string",
+  "json",
+  "void",
+  "list",
+  "map",
+]);
 const SPL_CONSTANTS = new Set(["true", "false", "null"]);
 const SPL_EFFECT_NS = new Set(["model", "web", "fs", "shell", "tool", "mcp"]);
-const SPL_BUILTINS = new Set(["str", "list", "map", "math", "json", "len", "log"]);
+const SPL_BUILTINS = new Set(["seq", "rec", "str", "list", "map", "math", "json", "sys", "len", "log"]);
 
 function tokenizeSplLine(line: string): Token[] {
   const tokens: Token[] = [];
   const regex =
-    /(\/\/.*$|`(?:\\.|[^`])*`|"(?:\\.|[^"\\])*"|\b(?:model|web|fs|shell|tool|mcp)\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?|\b(?:str|list|map|math|json)\.[A-Za-z_][A-Za-z0-9_]*|\b0[xX][0-9a-fA-F_]+\b|\b\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b|\?\?|\?\.\[|\?\.|->|>>>|<<|>>|==|!=|<=|>=|&&|\|\|)/g;
+    /(\/\/.*$|`(?:\\.|[^`])*`|"(?:\\.|[^"\\])*"|\b(?:model|web|fs|shell|tool|mcp)\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?|\b(?:seq|rec|str|list|map|math|json|sys)\.[A-Za-z_][A-Za-z0-9_]*|\b0[xX][0-9a-fA-F_]+\b|\b\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b|\|>|=>|::|\.\.=|\.\.|#\{|\?\?|\?\.\[|\?\.|->|>>>|<<|>>|==|!=|<=|>=|&&|\|\|)/g;
 
   let last = 0;
   let m: RegExpExecArray | null;
@@ -70,7 +97,18 @@ function tokenizeSplLine(line: string): Token[] {
       tokens.push({ text: word, className: "font-medium text-neutral-950" });
     } else if (/^[A-Z][A-Za-z0-9_]*$/.test(word)) {
       tokens.push({ text: word, className: "font-semibold text-neutral-900" });
-    } else if (word === "??" || word === "?." || word === "?.[" || word === "->") {
+    } else if (
+      word === "??" ||
+      word === "?." ||
+      word === "?.[" ||
+      word === "->" ||
+      word === "|>" ||
+      word === "=>" ||
+      word === "::" ||
+      word === ".." ||
+      word === "..=" ||
+      word === "#{"
+    ) {
       tokens.push({ text: word, className: "font-bold text-red-600" });
     } else {
       tokens.push({ text: word, className: "text-neutral-950" });
@@ -83,8 +121,79 @@ function tokenizeSplLine(line: string): Token[] {
   return tokens;
 }
 
+const TS_KEYWORDS = new Set([
+  "export",
+  "import",
+  "from",
+  "interface",
+  "type",
+  "async",
+  "await",
+  "function",
+  "const",
+  "let",
+  "return",
+  "if",
+  "else",
+  "for",
+  "of",
+  "while",
+  "try",
+  "catch",
+  "true",
+  "false",
+  "null",
+]);
+
+const PY_KEYWORDS = new Set([
+  "from",
+  "import",
+  "class",
+  "async",
+  "await",
+  "def",
+  "return",
+  "if",
+  "elif",
+  "else",
+  "for",
+  "in",
+  "while",
+  "try",
+  "except",
+  "lambda",
+  "True",
+  "False",
+  "None",
+  "and",
+  "or",
+  "not",
+]);
+
+function tokenizeGenericCode(line: string, keywords: Set<string>, commentPrefix: string): Token[] {
+  const commentRe = commentPrefix === "#" ? "#.*$" : "\\/\\/.*$";
+  const rx = new RegExp(`(${commentRe}|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\\b[A-Za-z_][A-Za-z0-9_]*\\b|\\b\\d+(?:\\.\\d+)?\\b)`, "g");
+  const out: Token[] = [];
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = rx.exec(line)) !== null) {
+    if (m.index > last) out.push({ text: line.slice(last, m.index), className: "text-neutral-600" });
+    const w = m[0];
+    if (w.startsWith(commentPrefix)) out.push({ text: w, className: "text-neutral-400 italic" });
+    else if (w.startsWith('"') || w.startsWith("'")) out.push({ text: w, className: "text-neutral-600" });
+    else if (keywords.has(w)) out.push({ text: w, className: "font-bold text-red-600" });
+    else if (/^[0-9]/.test(w)) out.push({ text: w, className: "font-medium text-neutral-950" });
+    else out.push({ text: w, className: "text-neutral-950" });
+    last = rx.lastIndex;
+  }
+  if (last < line.length) out.push({ text: line.slice(last), className: "text-neutral-600" });
+  return out;
+}
+
 function tokenizeLine(line: string, lang: Language): Token[] {
   if (lang === "spl") return tokenizeSplLine(line);
+  if (lang === "ts") return tokenizeGenericCode(line, TS_KEYWORDS, "//");
+  if (lang === "py") return tokenizeGenericCode(line, PY_KEYWORDS, "#");
   if (lang === "bash") {
     if (line.trimStart().startsWith("#")) return [{ text: line, className: "text-neutral-400 italic" }];
     return [{ text: line, className: "text-neutral-950" }];

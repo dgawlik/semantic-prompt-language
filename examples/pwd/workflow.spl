@@ -1,19 +1,34 @@
-fn main() -> int? {
+module workspace_path_directories;
+
+fn count_workspace_directories() -> int? {
   let result = shell.run("pwd", {});
   if (result.exit_code != 0 || result.truncated) {
-    log("Could not determine the workspace path", result.stderr);
+    log("Unable to determine workspace absolute path.", result.stderr);
     return null;
   }
-  let mut path = result.stdout;
-  if (str.ends_with(path, "\n")) {
-    path = str.slice(path, 0, len(path) - 1);
+  let path = str.trim(result.stdout);
+  if (path == "") {
+    log("Workspace path is empty.");
+    return null;
   }
-  log(path);
-  let parts = str.split(path, "/");
+  log("Workspace absolute path:", path);
+  let normalized = str.replace(path, "\\", "/");
+  let is_unc = str.starts_with(normalized, "//");
+  let parts = str.split(normalized, "/");
   let mut count = 0;
+  let mut position = 0;
   for (part in parts) {
     if (part != "") {
+      if (is_unc && position < 2) {
+        position = position + 1;
+        continue;
+      }
+      if (position == 0 && str.ends_with(part, ":")) {
+        position = position + 1;
+        continue;
+      }
       count = count + 1;
+      position = position + 1;
     }
   }
   return count;

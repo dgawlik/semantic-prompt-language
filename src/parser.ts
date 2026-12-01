@@ -11,6 +11,7 @@ import {
   InputDecl,
   LValue,
   LValueSeg,
+  LambdaParam,
   ProgramAst,
   Span,
   SplCompileError,
@@ -22,10 +23,27 @@ import {
   TypeAst,
   TypeDecl,
   UnaryOp,
+  UseDecl,
 } from "./types.js";
 
 const FS_OPS = new Set<FsOp>(["read", "write", "append", "exists", "list", "stat", "walk"]);
-const PRIM_TYPES = new Set(["null", "bool", "int", "float", "string", "json", "void", "Error"]);
+const PRIM_TYPE_MAP: Record<string, "null" | "bool" | "int" | "float" | "string" | "json" | "void" | "Error"> = {
+  null: "null",
+  Null: "null",
+  bool: "bool",
+  Bool: "bool",
+  int: "int",
+  Int: "int",
+  float: "float",
+  Float: "float",
+  string: "string",
+  Str: "string",
+  json: "json",
+  Json: "json",
+  void: "void",
+  Void: "void",
+  Error: "Error",
+};
 const EFFECT_ROOTS = new Set(["model", "web", "fs", "shell", "tool", "mcp"]);
 
 export function parse(source: string): ProgramAst {
@@ -37,8 +55,19 @@ export function parse(source: string): ProgramAst {
 class Parser {
   private pos = 0;
   private diagnostics: SplDiagnostic[] = [];
+  private noBareRecordBrace = false;
 
   constructor(private readonly tokens: Token[]) {}
+
+  private parseConditionExpr(): Expr {
+    const prev = this.noBareRecordBrace;
+    this.noBareRecordBrace = true;
+    try {
+      return this.parseExpr();
+    } finally {
+      this.noBareRecordBrace = prev;
+    }
+  }
 
   private peek(offset = 0): Token {
     return this.tokens[Math.min(this.pos + offset, this.tokens.length - 1)];
@@ -127,31 +156,74 @@ class Parser {
 
   parseProgram(): ProgramAst {
     const startSpan = this.peek().span;
+    let moduleName: string | undefined;
+    const uses: UseDecl[] = [];
     const types: TypeDecl[] = [];
     const inputs: InputDecl[] = [];
     const states: StateDecl[] = [];
     const functions: FnDecl[] = [];
     const topStmts: Stmt[] = [];
 
+    if (this.isKw("module")) {
+      this.advance();
+      const nameTok = this.expectIdent();
+      this.expectPunct(";");
+      moduleName = nameTok.value;
+    }
+
     while (this.peek().kind !== "EOF") {
-      if (this.isKw("type")) {
-        types.push(this.parseTypeDecl());
+      if (this.isKw("module")) {
+        this.fail(
+          "E_PARSE_TOP_DECL_ORDER",
+          "Module declaration must appear at most once at the very start of the file",
+          this.peek().span
+        );
+      } else if (this.isKw("use")) {
+        uses.push(this.parseUseDecl());
+      } else if (this.isKw("pub")) {
+        this.advance();
+        if (this.isKw("type")) {
+          types.push(this.parseTypeDecl(true));
+        } else if (this.isKw("async") && this.isKw("fn", 1)) {
+          functions.push(this.parseFnDecl(true, true));
+        } else if (this.isKw("fn")) {
+          functions.push(this.parseFnDecl(false, true));
+        } else {
+          this.fail(
+            "E_PARSE_EXPECTED",
+            `Expected 'type', 'fn', or 'async fn' after 'pub', found '${this.peek().value || this.peek().kind}'`,
+            this.peek().span
+          );
+        }
+      } else if (this.isKw("type")) {
+        types.push(this.parseTypeDecl(false));
       } else if (this.isKw("input")) {
         inputs.push(this.parseInputDecl());
       } else if (this.isKw("state")) {
         states.push(this.parseStateDecl());
+      } else if (this.isKw("async") && this.isKw("fn", 1)) {
+        functions.push(this.parseFnDecl(true, false));
       } else if (this.isKw("fn")) {
-        functions.push(this.parseFnDecl());
+        functions.push(this.parseFnDecl(false, false));
       } else {
         break;
       }
     }
 
     while (this.peek().kind !== "EOF") {
-      if (this.isKw("type") || this.isKw("input") || this.isKw("state") || this.isKw("fn")) {
+      if (
+        this.isKw("module") ||
+        this.isKw("use") ||
+        this.isKw("pub") ||
+        this.isKw("type") ||
+        this.isKw("input") ||
+        this.isKw("state") ||
+        this.isKw("fn") ||
+        (this.isKw("async") && this.isKw("fn", 1))
+      ) {
         this.fail(
           "E_PARSE_TOP_DECL_ORDER",
-          "Top-level declarations (type, input, state, fn) must appear before top-level statements",
+          "Top-level declarations (module, use, pub, type, input, state, fn, async fn) must appear before top-level statements",
           this.peek().span
         );
       }
@@ -159,6 +231,8 @@ class Parser {
     }
 
     return {
+      ...(moduleName !== undefined ? { moduleName } : {}),
+      ...(uses.length > 0 ? { uses } : {}),
       types,
       inputs,
       states,
@@ -168,13 +242,61 @@ class Parser {
     };
   }
 
-  private parseTypeDecl(): TypeDecl {
+  private parseUseDecl(): UseDecl {
+    const start = this.expectKw("use").span;
+    const modulePath: string[] = [this.expectIdent().value];
+    let items: string[] | undefined;
+
+    while (this.isPunct("::")) {
+      this.advance(); // '::'
+      if (this.isPunct("{")) {
+        this.advance(); // '{'
+        items = [];
+        if (!this.isPunct("}")) {
+          while (true) {
+            items.push(this.expectIdent().value);
+            if (this.isPunct(",")) {
+              this.advance();
+              if (this.isPunct("}")) break;
+              continue;
+            }
+            break;
+          }
+        }
+        this.expectPunct("}");
+        break;
+      } else {
+        modulePath.push(this.expectIdent().value);
+      }
+    }
+
+    // `use pkg::symbol;` -> modulePath = ["pkg"], items = ["symbol"]
+    if (!items && modulePath.length >= 2) {
+      items = [modulePath.pop()!];
+    }
+
+    const end = this.expectPunct(";").span;
+    return {
+      kind: "use_decl",
+      modulePath,
+      ...(items ? { items } : {}),
+      span: this.mergeSpan(start, end),
+    };
+  }
+
+  private parseTypeDecl(isPub = false): TypeDecl {
     const start = this.expectKw("type").span;
     const nameTok = this.expectIdent();
     this.expectPunct("=");
     const typeAst = this.parseTypeExpr();
-    const end = this.expectPunct(";").span;
-    return { kind: "type_decl", name: nameTok.value, typeAst, span: this.mergeSpan(start, end) };
+    const end = this.isPunct(";") ? this.advance().span : typeAst.span;
+    return {
+      kind: "type_decl",
+      name: nameTok.value,
+      ...(isPub ? { isPub: true } : {}),
+      typeAst,
+      span: this.mergeSpan(start, end),
+    };
   }
 
   private parseInputDecl(): InputDecl {
@@ -202,8 +324,9 @@ class Parser {
     return { kind: "state_decl", name: nameTok.value, typeAst, initExpr, span: this.mergeSpan(start, end) };
   }
 
-  private parseFnDecl(): FnDecl {
-    const start = this.expectKw("fn").span;
+  private parseFnDecl(isAsync = false, isPub = false): FnDecl {
+    const start = isAsync ? this.expectKw("async").span : this.peek().span;
+    this.expectKw("fn");
     const nameTok = this.expectIdent();
     this.expectPunct("(");
     const params: FnParam[] = [];
@@ -215,6 +338,7 @@ class Parser {
         params.push({ name: pName.value, typeAst: pType, span: this.mergeSpan(pName.span, pType.span) });
         if (this.isPunct(",")) {
           this.advance();
+          if (this.isPunct(")")) break;
           continue;
         }
         break;
@@ -227,6 +351,8 @@ class Parser {
     return {
       kind: "fn_decl",
       name: nameTok.value,
+      ...(isPub ? { isPub: true } : {}),
+      ...(isAsync ? { isAsync: true } : {}),
       params,
       retTypeAst,
       body,
@@ -285,28 +411,43 @@ class Parser {
       return { kind: "t_record", fields, span: this.mergeSpan(start, end) };
     }
     if (t.kind === "IDENT") {
-      if (t.value === "list") {
+      if (t.value === "List" || t.value === "list") {
         this.advance();
-        this.expectPunct("<");
+        const useBrackets = this.isPunct("[");
+        if (useBrackets) {
+          this.expectPunct("[");
+        } else {
+          this.expectPunct("<");
+        }
         const elem = this.parseTypeExpr();
-        const end = this.expectTypeCloseAngle().span;
+        const end = useBrackets ? this.expectPunct("]").span : this.expectTypeCloseAngle().span;
         return { kind: "t_list", elem, span: this.mergeSpan(t.span, end) };
       }
-      if (t.value === "map") {
+      if (t.value === "Map" || t.value === "map") {
         this.advance();
-        this.expectPunct("<");
-        const keyTok = this.expectKw("string");
-        void keyTok;
+        const useBrackets = this.isPunct("[");
+        if (useBrackets) {
+          this.expectPunct("[");
+        } else {
+          this.expectPunct("<");
+        }
+        const keyTok = this.peek();
+        if (keyTok.kind === "IDENT" && (keyTok.value === "Str" || keyTok.value === "string")) {
+          this.advance();
+        } else {
+          this.fail("E_PARSE_EXPECTED", `Expected 'Str' or 'string' map key type, found '${keyTok.value || keyTok.kind}'`, keyTok.span);
+        }
         this.expectPunct(",");
         const val = this.parseTypeExpr();
-        const end = this.expectTypeCloseAngle().span;
+        const end = useBrackets ? this.expectPunct("]").span : this.expectTypeCloseAngle().span;
         return { kind: "t_map", value: val, span: this.mergeSpan(t.span, end) };
       }
-      if (PRIM_TYPES.has(t.value)) {
+      const mappedPrim = PRIM_TYPE_MAP[t.value];
+      if (mappedPrim) {
         this.advance();
         return {
           kind: "t_prim",
-          name: t.value as "null" | "bool" | "int" | "float" | "string" | "json" | "void" | "Error",
+          name: mappedPrim,
           span: t.span,
         };
       }
@@ -335,6 +476,7 @@ class Parser {
     if (this.isKw("if")) return this.parseIfStmt();
     if (this.isKw("switch")) return this.parseSwitchStmt();
     if (this.isKw("while")) return this.parseWhileStmt();
+    if (this.isKw("loop")) return this.parseLoopStmt();
     if (this.isKw("for")) return this.parseForStmt();
     if (this.isKw("try") && !this.isPunct("?", 1)) return this.parseTryStmt();
     if (this.isKw("return")) return this.parseReturnStmt();
@@ -412,9 +554,7 @@ class Parser {
 
   private parseIfStmt(): Extract<Stmt, { kind: "if" }> {
     const start = this.expectKw("if").span;
-    this.expectPunct("(");
-    const cond = this.parseExpr();
-    this.expectPunct(")");
+    const cond = this.parseConditionExpr();
     const thenBlock = this.parseBlock();
     let elseBranch: BlockStmt | Extract<Stmt, { kind: "if" }> | undefined;
     let endSpan = thenBlock.span;
@@ -433,9 +573,7 @@ class Parser {
 
   private parseSwitchStmt(): Stmt {
     const start = this.expectKw("switch").span;
-    this.expectPunct("(");
-    const discriminant = this.parseExpr();
-    this.expectPunct(")");
+    const discriminant = this.parseConditionExpr();
     this.expectPunct("{");
     const cases: SwitchCase[] = [];
     let defaultBlock: BlockStmt | undefined;
@@ -491,20 +629,25 @@ class Parser {
 
   private parseWhileStmt(): Stmt {
     const start = this.expectKw("while").span;
-    this.expectPunct("(");
-    const cond = this.parseExpr();
-    this.expectPunct(")");
+    const cond = this.parseConditionExpr();
     const body = this.parseBlock();
     return { kind: "while", cond, body, span: this.mergeSpan(start, body.span) };
   }
 
+  private parseLoopStmt(): Stmt {
+    const start = this.expectKw("loop").span;
+    const body = this.parseBlock();
+    return { kind: "loop", body, span: this.mergeSpan(start, body.span) };
+  }
+
   private parseForStmt(): Stmt {
     const start = this.expectKw("for").span;
-    this.expectPunct("(");
+    const hasParen = this.isPunct("(");
+    if (hasParen) this.advance();
     const itemTok = this.expectIdent();
     this.expectKw("in");
-    const iterable = this.parseExpr();
-    this.expectPunct(")");
+    const iterable = hasParen ? this.parseExpr() : this.parseConditionExpr();
+    if (hasParen) this.expectPunct(")");
     const body = this.parseBlock();
     return { kind: "for", itemName: itemTok.value, iterable, body, span: this.mergeSpan(start, body.span) };
   }
@@ -513,9 +656,10 @@ class Parser {
     const start = this.expectKw("try").span;
     const tryBlock = this.parseBlock();
     this.expectKw("catch");
-    this.expectPunct("(");
+    const hasParen = this.isPunct("(");
+    if (hasParen) this.advance();
     const errTok = this.expectIdent();
-    this.expectPunct(")");
+    if (hasParen) this.expectPunct(")");
     const catchBlock = this.parseBlock();
     return {
       kind: "try",
@@ -539,7 +683,29 @@ class Parser {
   // --- Expressions (lowest to highest precedence) ---
 
   private parseExpr(): Expr {
-    return this.parseCoalesce();
+    return this.parsePipe();
+  }
+
+  private parsePipe(): Expr {
+    let left = this.parseCoalesce();
+    while (this.isPunct("|>")) {
+      this.advance(); // '|>'
+      const rhs = this.parsePostfix();
+      if (rhs.kind !== "call") {
+        this.fail(
+          "E_PARSE_PIPE",
+          "Right-hand side of '|>' must be a call expression (e.g., `|> seq.map(...)` or `|> fn_name(...)`)",
+          rhs.span
+        );
+      }
+      left = {
+        kind: "call",
+        callee: rhs.callee,
+        args: [left, ...rhs.args],
+        span: this.mergeSpan(left.span, rhs.span),
+      };
+    }
+    return left;
   }
 
   private parseLeftBinary(next: () => Expr, ops: BinaryOp[]): Expr {
@@ -556,10 +722,22 @@ class Parser {
     return this.parseLeftBinary(() => this.parseOr(), ["??"]);
   }
   private parseOr(): Expr {
-    return this.parseLeftBinary(() => this.parseAnd(), ["||"]);
+    let left = this.parseAnd();
+    while (this.isPunct("||") || this.isKw("or")) {
+      this.advance();
+      const right = this.parseAnd();
+      left = { kind: "binary", op: "||", left, right, span: this.mergeSpan(left.span, right.span) };
+    }
+    return left;
   }
   private parseAnd(): Expr {
-    return this.parseLeftBinary(() => this.parseBitOr(), ["&&"]);
+    let left = this.parseBitOr();
+    while (this.isPunct("&&") || this.isKw("and")) {
+      this.advance();
+      const right = this.parseBitOr();
+      left = { kind: "binary", op: "&&", left, right, span: this.mergeSpan(left.span, right.span) };
+    }
+    return left;
   }
   private parseBitOr(): Expr {
     return this.parseLeftBinary(() => this.parseBitXor(), ["|"]);
@@ -574,7 +752,16 @@ class Parser {
     return this.parseLeftBinary(() => this.parseRel(), ["==", "!="]);
   }
   private parseRel(): Expr {
-    return this.parseLeftBinary(() => this.parseShift(), ["<=", ">=", "<", ">"]);
+    return this.parseLeftBinary(() => this.parseRange(), ["<=", ">=", "<", ">"]);
+  }
+  private parseRange(): Expr {
+    const start = this.parseShift();
+    if (this.isPunct("..") || this.isPunct("..=")) {
+      const inclusive = this.advance().value === "..=";
+      const end = this.parseShift();
+      return { kind: "range", start, end, inclusive, span: this.mergeSpan(start.span, end.span) };
+    }
+    return start;
   }
   private parseShift(): Expr {
     return this.parseLeftBinary(() => this.parseAdd(), [">>>", "<<", ">>"]);
@@ -607,6 +794,11 @@ class Parser {
   }
 
   private parseUnary(): Expr {
+    if (this.isKw("await")) {
+      const awTok = this.advance();
+      const inner = this.parseUnary();
+      return { kind: "await", expr: inner, span: this.mergeSpan(awTok.span, inner.span) };
+    }
     if (this.isPunct("!") || this.isPunct("-") || this.isPunct("~")) {
       const opTok = this.advance();
       const op = opTok.value as UnaryOp;
@@ -682,21 +874,73 @@ class Parser {
   }
 
   private parseCallArgs(): { args: Expr[]; endSpan: Span } {
-    this.expectPunct("(");
-    const args: Expr[] = [];
+    const prevNoBrace = this.noBareRecordBrace;
+    this.noBareRecordBrace = false;
+    try {
+      this.expectPunct("(");
+      const args: Expr[] = [];
+      if (!this.isPunct(")")) {
+        while (true) {
+          args.push(this.parseExpr());
+          if (this.isPunct(",")) {
+            this.advance();
+            if (this.isPunct(")")) break;
+          } else {
+            break;
+          }
+        }
+      }
+      const endSpan = this.expectPunct(")").span;
+      return { args, endSpan };
+    } finally {
+      this.noBareRecordBrace = prevNoBrace;
+    }
+  }
+
+  private isLambdaAhead(): boolean {
+    if (!this.isPunct("(")) return false;
+    let depth = 0;
+    let i = 0;
+    while (true) {
+      const tok = this.peek(i);
+      if (tok.kind === "EOF") return false;
+      if (tok.kind === "PUNCT" && tok.value === "(") depth++;
+      else if (tok.kind === "PUNCT" && tok.value === ")") {
+        depth--;
+        if (depth === 0) {
+          return this.isPunct("=>", i + 1);
+        }
+      }
+      i++;
+    }
+  }
+
+  private parseLambdaExpr(): Expr {
+    const start = this.expectPunct("(").span;
+    const params: LambdaParam[] = [];
     if (!this.isPunct(")")) {
       while (true) {
-        args.push(this.parseExpr());
+        const pName = this.expectIdent();
+        let typeAst: TypeAst | undefined;
+        let endSpan = pName.span;
+        if (this.isPunct(":")) {
+          this.advance();
+          typeAst = this.parseTypeExpr();
+          endSpan = typeAst.span;
+        }
+        params.push({ name: pName.value, typeAst, span: this.mergeSpan(pName.span, endSpan) });
         if (this.isPunct(",")) {
           this.advance();
           if (this.isPunct(")")) break;
-        } else {
-          break;
+          continue;
         }
+        break;
       }
     }
-    const endSpan = this.expectPunct(")").span;
-    return { args, endSpan };
+    this.expectPunct(")");
+    this.expectPunct("=>");
+    const body = this.parseExpr();
+    return { kind: "lambda", params, body, span: this.mergeSpan(start, body.span) };
   }
 
   private parsePrimary(): Expr {
@@ -707,28 +951,35 @@ class Parser {
       return this.parseEffectExpr();
     }
 
-    // Typed empty collection constructors: list<T>() and map<T>() / map<string, T>()
-    if (t.kind === "IDENT" && t.value === "list" && this.isPunct("<", 1)) {
-      this.advance(); // 'list'
-      this.expectPunct("<");
+    // Typed empty collection constructors: List[T]() / list<T>() and Map[Str, T]() / map<T>()
+    if (t.kind === "IDENT" && (t.value === "List" || t.value === "list") && (this.isPunct("[", 1) || this.isPunct("<", 1))) {
+      this.advance();
+      const useBrackets = this.isPunct("[");
+      if (useBrackets) this.expectPunct("[");
+      else this.expectPunct("<");
       const elemTypeAst = this.parseTypeExpr();
-      this.expectTypeCloseAngle();
+      if (useBrackets) this.expectPunct("]");
+      else this.expectTypeCloseAngle();
       this.expectPunct("(");
       const end = this.expectPunct(")").span;
       return { kind: "typed_empty_list", elemTypeAst, span: this.mergeSpan(t.span, end) };
     }
-    if (t.kind === "IDENT" && t.value === "map" && this.isPunct("<", 1)) {
-      this.advance(); // 'map'
-      this.expectPunct("<");
+    if (t.kind === "IDENT" && (t.value === "Map" || t.value === "map") && (this.isPunct("[", 1) || this.isPunct("<", 1))) {
+      this.advance();
+      const useBrackets = this.isPunct("[");
+      if (useBrackets) this.expectPunct("[");
+      else this.expectPunct("<");
       let valueTypeAst: TypeAst;
-      if (this.isKw("string") && this.isPunct(",", 1)) {
-        this.advance(); // 'string'
+      const nextTok = this.peek();
+      if (nextTok.kind === "IDENT" && (nextTok.value === "Str" || nextTok.value === "string") && this.isPunct(",", 1)) {
+        this.advance();
         this.advance(); // ','
         valueTypeAst = this.parseTypeExpr();
       } else {
         valueTypeAst = this.parseTypeExpr();
       }
-      this.expectTypeCloseAngle();
+      if (useBrackets) this.expectPunct("]");
+      else this.expectTypeCloseAngle();
       this.expectPunct("(");
       const end = this.expectPunct(")").span;
       return { kind: "typed_empty_map", valueTypeAst, span: this.mergeSpan(t.span, end) };
@@ -768,14 +1019,23 @@ class Parser {
     if (this.isPunct("[")) {
       return this.parseListLit();
     }
-    if (this.isPunct("{")) {
+    if (this.isPunct("#{") || (!this.noBareRecordBrace && this.isPunct("{"))) {
       return this.parseRecordLit();
     }
     if (this.isPunct("(")) {
-      this.advance();
-      const inner = this.parseExpr();
-      this.expectPunct(")");
-      return inner;
+      if (this.isLambdaAhead()) {
+        return this.parseLambdaExpr();
+      }
+      const prevNoBrace = this.noBareRecordBrace;
+      this.noBareRecordBrace = false;
+      try {
+        this.advance();
+        const inner = this.parseExpr();
+        this.expectPunct(")");
+        return inner;
+      } finally {
+        this.noBareRecordBrace = prevNoBrace;
+      }
     }
     if (t.kind === "IDENT" && !KEYWORDS.has(t.value)) {
       this.advance();
@@ -792,9 +1052,12 @@ class Parser {
 
     if (rootTok.value === "model") {
       if (memberTok.value === "ask") {
-        this.expectPunct("<");
+        const useBrackets = this.isPunct("[");
+        if (useBrackets) this.expectPunct("[");
+        else this.expectPunct("<");
         const typeAst = this.parseTypeExpr();
-        this.expectTypeCloseAngle();
+        if (useBrackets) this.expectPunct("]");
+        else this.expectTypeCloseAngle();
         const { args, endSpan } = this.parseCallArgs();
         return { kind: "eff_ask", typeAst, args, span: this.mergeSpan(rootTok.span, endSpan) };
       }
@@ -888,63 +1151,75 @@ class Parser {
   }
 
   private parseListLit(): Expr {
-    const start = this.expectPunct("[").span;
-    const items: Expr[] = [];
-    if (!this.isPunct("]")) {
-      while (true) {
-        items.push(this.parseExpr());
-        if (this.isPunct(",")) {
-          this.advance();
-          if (this.isPunct("]")) break;
-        } else {
-          break;
+    const prevNoBrace = this.noBareRecordBrace;
+    this.noBareRecordBrace = false;
+    try {
+      const start = this.expectPunct("[").span;
+      const items: Expr[] = [];
+      if (!this.isPunct("]")) {
+        while (true) {
+          items.push(this.parseExpr());
+          if (this.isPunct(",")) {
+            this.advance();
+            if (this.isPunct("]")) break;
+          } else {
+            break;
+          }
         }
       }
+      const end = this.expectPunct("]").span;
+      return { kind: "list_lit", items, span: this.mergeSpan(start, end) };
+    } finally {
+      this.noBareRecordBrace = prevNoBrace;
     }
-    const end = this.expectPunct("]").span;
-    return { kind: "list_lit", items, span: this.mergeSpan(start, end) };
   }
 
   private parseRecordLit(): Expr {
-    const start = this.expectPunct("{").span;
-    const entries: Array<{ key: string; value: Expr; span: Span }> = [];
-    if (!this.isPunct("}")) {
-      while (true) {
-        const kt = this.peek();
-        let key: string;
-        if (kt.kind === "STRING") {
-          this.advance();
-          key = kt.value;
-        } else if (kt.kind === "IDENT") {
-          this.advance();
-          key = kt.value;
-        } else {
-          this.fail("E_PARSE_RECORD_KEY", `Expected identifier or string key, found '${kt.value || kt.kind}'`, kt.span);
-        }
-        let value: Expr;
-        if (kt.kind === "IDENT" && !this.isPunct(":")) {
-          if (KEYWORDS.has(kt.value)) {
-            this.fail(
-              "E_PARSE_RECORD_KEY",
-              `Shorthand record field cannot be keyword '${kt.value}'; use '${kt.value}: <expr>'`,
-              kt.span
-            );
+    const prevNoBrace = this.noBareRecordBrace;
+    this.noBareRecordBrace = false;
+    try {
+      const start = this.isPunct("#{") ? this.advance().span : this.expectPunct("{").span;
+      const entries: Array<{ key: string; value: Expr; span: Span }> = [];
+      if (!this.isPunct("}")) {
+        while (true) {
+          const kt = this.peek();
+          let key: string;
+          if (kt.kind === "STRING") {
+            this.advance();
+            key = kt.value;
+          } else if (kt.kind === "IDENT") {
+            this.advance();
+            key = kt.value;
+          } else {
+            this.fail("E_PARSE_RECORD_KEY", `Expected identifier or string key, found '${kt.value || kt.kind}'`, kt.span);
           }
-          value = { kind: "var_ref", name: kt.value, span: kt.span };
-        } else {
-          this.expectPunct(":");
-          value = this.parseExpr();
-        }
-        entries.push({ key, value, span: this.mergeSpan(kt.span, value.span) });
-        if (this.isPunct(",")) {
-          this.advance();
-          if (this.isPunct("}")) break;
-        } else {
-          break;
+          let value: Expr;
+          if (kt.kind === "IDENT" && !this.isPunct(":")) {
+            if (KEYWORDS.has(kt.value)) {
+              this.fail(
+                "E_PARSE_RECORD_KEY",
+                `Shorthand record field cannot be keyword '${kt.value}'; use '${kt.value}: <expr>'`,
+                kt.span
+              );
+            }
+            value = { kind: "var_ref", name: kt.value, span: kt.span };
+          } else {
+            this.expectPunct(":");
+            value = this.parseExpr();
+          }
+          entries.push({ key, value, span: this.mergeSpan(kt.span, value.span) });
+          if (this.isPunct(",")) {
+            this.advance();
+            if (this.isPunct("}")) break;
+          } else {
+            break;
+          }
         }
       }
+      const end = this.expectPunct("}").span;
+      return { kind: "record_lit", entries, span: this.mergeSpan(start, end) };
+    } finally {
+      this.noBareRecordBrace = prevNoBrace;
     }
-    const end = this.expectPunct("}").span;
-    return { kind: "record_lit", entries, span: this.mergeSpan(start, end) };
   }
 }

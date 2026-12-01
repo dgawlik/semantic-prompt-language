@@ -1,14 +1,14 @@
-# SPL v5 Signature Catalog (`catalog.toml`) Reference
+# SPL v5 Manifest & Signature Catalog (`spl.toml` / `catalog.toml`) Reference
 
-The **Signature Catalog** (`catalog.toml`) is the capability manifest and type contract for every SPL v5 program. It declares which models, classifiers, filesystem roots, web policies, shell command templates, host JS tools, and MCP tools a workflow is allowed to call.
+The **Manifest & Signature Catalog** (`spl.toml` or `catalog.toml`) is the capability manifest, dependency policy, embedded workflow config, and type contract for every SPL v5 project. It declares which models, classifiers, filesystem roots, web policies, shell command templates, host JS tools, MCP tools, and capability-audited dependencies a workflow is allowed to call.
 
-**Deny by default:** Anything omitted from `catalog.toml` does not exist to the program—it is stripped from the Lark CFG during translation, rejected by the static checker before execution, and blocked again by the runtime adapters.
+**Deny by default:** Anything omitted from `spl.toml` / `catalog.toml` does not exist to the program—it is stripped from the Lark CFG during translation, rejected by the static checker before execution, and blocked again by the runtime adapters. Dependencies also receive **zero capabilities by default (pure computation only)** unless explicitly granted under `[dependencies.<name>.grant]`.
 
 ---
 
 ## Table of Contents
 
-1. [How the Catalog Is Loaded & Enforced](#1-how-the-catalog-is-loaded--enforced)
+1. [How the Manifest Is Loaded & Enforced](#1-how-the-catalog-is-loaded--enforced)
 2. [Minimal & Complete Examples](#2-minimal--complete-examples)
 3. [Top-Level Fields](#3-top-level-fields)
 4. [Type Shorthand Reference (`args` / `returns`)](#4-type-shorthand-reference-args--returns)
@@ -19,9 +19,10 @@ The **Signature Catalog** (`catalog.toml`) is the capability manifest and type c
 9. [Shell Profiles (`[shell]` / `[shell_profiles]`)](#9-shell-profiles-shell--shell_profiles)
 10. [Host JS Tools (`[tools]` / `[js_tools]`)](#10-host-js-tools-tools--js_tools)
 11. [External MCP Tools (`[mcp]` / `[mcp_tools]`)](#11-external-mcp-tools-mcp--mcp_tools)
-12. [Canonical Normalization & `catalog_sha256`](#12-canonical-normalization--catalog_sha256)
-13. [Programmatic Loading & Legacy JSON Support](#13-programmatic-loading--legacy-json-support)
-14. [Common Errors & Troubleshooting](#14-common-errors--troubleshooting)
+12. [Packages, Dependencies & Capability Grants (`[package]`, `[exports]`, `[dependencies]`, `[workflow]`)](#12-packages-dependencies--capability-grants)
+13. [Canonical Normalization, `catalog_sha256` & `lock_sha256`](#13-canonical-normalization--catalog_sha256)
+14. [Programmatic Loading & Legacy JSON Support](#14-programmatic-loading--legacy-json-support)
+15. [Common Errors & Troubleshooting](#15-common-errors--troubleshooting)
 
 ---
 
@@ -38,9 +39,10 @@ spl run workflow.spl -c catalog.toml --mount workspace=.
 ```
 
 If `-c` is omitted, the CLI searches in order:
-1. `./catalog.toml` in the current working directory.
-2. `./catalog.json` (legacy fallback if no `catalog.toml` exists).
-3. An empty catalog (pure computation only — all effects disabled).
+1. `./spl.toml` in the current working directory.
+2. `./catalog.toml` in the current working directory.
+3. `./catalog.json` (legacy fallback if no `.toml` manifest exists).
+4. An empty catalog (pure computation only — all effects disabled).
 
 Run `spl init` to scaffold a starter `catalog.toml` and `workflow.txt`.
 
@@ -165,6 +167,10 @@ timeout_ms = 10_000
 | `shell` / `shell_profiles` | table | No | `{}` | Named argv-only shell templates for `shell.run`. `shell_profiles` takes precedence if both are present. |
 | `tools` / `js_tools` | table | No | `{}` | Typed host JS tool signatures for `tool.<name>`. `js_tools` takes precedence if both are present. |
 | `mcp` / `mcp_tools` | table | No | `{}` | Typed external MCP tool signatures for `mcp.<server>.<tool>`. `mcp_tools` takes precedence if both are present. |
+| `package` | table | No | *(omitted)* | Package metadata (`name`, `version`, `spl_version = "5"`, optional `description`, `license`, `entry`). |
+| `exports` | table | No | auto-discovered | Exported `.spl` module paths (`modules = ["src/stats.spl"]`). Defaults to `src/*.spl` or `*.spl`. |
+| `dependencies` | table | No | `{}` | Path, Git, or sparse-registry dependencies with optional `[dependencies.<name>.grant]` capability attenuation. |
+| `workflow` | table | No | *(omitted)* | Embedded `prompt`, `output`, `model`, `max_attempts`, `temperature`, and `[workflow.inputs]` for single-file `spl translate` / `spl run`. |
 
 > **TOML Tip:** You can write nested tables either as inline tables (`args = { id = "string" }`) or as subtable headers (`[tools.my_tool.args]`), and you can use `_` separators in numbers (`1_048_576`) and `#` comments anywhere.
 
@@ -539,7 +545,61 @@ spl run triage.spl -c catalog.toml --mcp-config mcp_servers.json
 
 ---
 
-## 12. Canonical Normalization & `catalog_sha256`
+## 12. Packages, Dependencies & Capability Grants
+
+A unified `spl.toml` adds package metadata, module exports, embedded workflow prompts, and capability-audited dependencies alongside the Signature Catalog:
+
+```toml
+[package]
+name = "invoice_pipeline"
+version = "0.1.0"
+spl_version = "5"
+description = "Extract and validate invoices"
+
+[exports]
+modules = ["src/pipeline.spl"]
+
+[workflow]
+output = "src/pipeline.spl"
+prompt = "Extract invoice totals and clamp scores using math_utils."
+
+[workflow.inputs]
+document = "Invoice #1042: $50 USD"
+
+[models]
+fast = "gpt-4.1-mini"
+
+[fs]
+workspace = "read"
+
+[dependencies]
+# Pure by default (0 capabilities)
+math_utils = { path = "../math_utils" }
+text_clean = { version = "1.2.3", registry = "./registry" }
+helper = { git = "https://github.com/org/spl-helper.git", tag = "v1.0.0" }
+
+# Explicit attenuated grant with profile remapping
+[dependencies.summarizer]
+path = "../summarizer"
+
+[dependencies.summarizer.grant.models]
+extractor = "fast"               # remaps dep's "extractor" -> host's "fast"
+
+[dependencies.summarizer.grant.fs]
+workspace = "read"               # must be a subset of host's [fs].workspace
+
+[dependencies.summarizer.grant.web]
+search = 5                       # capped to host's max_results_cap
+fetch = ["docs.rs"]              # must match host's allowed_domains
+```
+
+- **Default pure:** Any dependency without a `.grant` table receives an empty `SignatureCatalog` and fails static checking (`spl audit` / `spl install` / `spl check`) if it attempts any effect.
+- **Strict attenuation:** Every granted model, decision, FS root/permission, web search cap, web fetch domain, shell profile, JS tool, or MCP tool must be a strict subset of the host catalog. Transitive dependencies are attenuated against their parent's attenuated catalog.
+- **`pub` visibility:** Only `pub fn`, `pub async fn`, and `pub type` symbols can be imported via `use <pkg>::{ ... };`. Non-`pub` symbols raise `E_PRIVATE_SYMBOL`.
+
+---
+
+## 13. Canonical Normalization, `catalog_sha256` & `lock_sha256`
 
 Whether you write concise shorthand TOML (`[fs]`, `[shell]`, `[tools]`, `[mcp]`, `args`, `returns`) or verbose canonical form (`[fs_roots]`, `[shell_profiles]`, `[js_tools]`, `[mcp_tools]`, `params_schema`, `result_schema`), `validateSignatureCatalog` deterministically normalizes the catalog into the exact same canonical `SignatureCatalog` object before computing `catalog_sha256`:
 
@@ -548,52 +608,70 @@ catalog_sha256 = sha256(canonicalJsonStringify(normalizedCatalog))
 ```
 
 This means:
-- Comments, key order, whitespace, and TOML formatting choices **never** change `catalog_sha256`.
+- Comments, key order, whitespace, TOML formatting choices, and non-capability sections (`[package]`, `[exports]`, `[workflow]`, `[dependencies]`) **never** change `catalog_sha256`.
 - Shorthand and equivalent canonical definitions produce the **exact same** `catalog_sha256`.
 - Any change to permissions, model IDs, byte/timeout limits, domain policies, or tool schemas immediately changes `catalog_sha256` so audits and replay checks detect drift.
+- Resolved dependency trees are pinned separately in canonical `spl.lock`, and `lock_sha256` is recorded on `NormativeTrace` whenever dependencies are linked.
 
-Inspect a program's `catalog_sha256` and resolved capabilities anytime:
+Inspect a program's `catalog_sha256`, `lock_sha256`, and resolved capabilities anytime:
 
 ```bash
-spl inspect workflow.spl -c catalog.toml
+spl inspect workflow.spl -c spl.toml
+spl audit
 ```
 
 ---
 
-## 13. Programmatic Loading & Legacy JSON Support
+## 14. Programmatic Loading & Legacy JSON Support
 
 From TypeScript / Node.js (`spl-lang-v5`):
 
 ```ts
 import * as fs from "node:fs";
-import { parseCatalogToml, parseCatalogText, parseToml, validateSignatureCatalog } from "spl-lang-v5";
+import {
+  auditAndLinkProject,
+  buildSplTarget,
+  parseCatalogToml,
+  parseCatalogText,
+  parsePackageManifestText,
+  validateSignatureCatalog,
+} from "spl-lang-v5";
 
-// Parse a TOML catalog string directly
+// Parse a full spl.toml manifest (package, exports, dependencies, catalog, workflow)
+const manifest = parsePackageManifestText(fs.readFileSync("spl.toml", "utf8"), "spl.toml");
+
+// Audit dependencies, link `use` imports, and check source
+const linked = await auditAndLinkProject(fs.readFileSync("src/app.spl", "utf8"), ".", manifest);
+
+// Transpile to TypeScript or Python
+await buildSplTarget(".", "ts", "./dist/ts");
+await buildSplTarget(".", "py", "./dist/py");
+
+// Or parse just a Signature Catalog
 const catalog = parseCatalogToml(fs.readFileSync("catalog.toml", "utf8"));
-
-// Auto-detect TOML (default) or JSON (if path ends with .json or starts with '{')
 const autoCatalog = parseCatalogText(fs.readFileSync(filePath, "utf8"), filePath);
-
-// Or validate an in-memory JS object
 const inlineCatalog = validateSignatureCatalog({
   models: { default: "gpt-5" },
   fs: { workspace: "read" },
 });
 ```
 
-Legacy `.json` catalog files remain supported when explicitly passed via `-c catalog.json` or when `./catalog.json` exists without a `./catalog.toml`.
+Legacy `.json` catalog files remain supported when explicitly passed via `-c catalog.json` or when `./catalog.json` exists without a `./spl.toml` or `./catalog.toml`.
 
 ---
 
-## 14. Common Errors & Troubleshooting
+## 15. Common Errors & Troubleshooting
 
 | Error | Cause | Fix |
 |---|---|---|
 | `TOML parse error at L:C: Expected '=' after key` | Unquoted `?` in an optional key like `path? = "string"`. | Quote keys containing `?`: `"path?" = "string"`. |
 | `TOML parse error at L:C: Duplicate table header` | Defining `[models]` twice in the same file. | Merge keys under one `[models]` table, or use distinct subtables `[models.default]` and `[models.fast]`. |
 | `TOML parse error at L:C: Cannot extend inline table` | Defining `[web]` with `fetch = { ... }` and later adding `[web.fetch]`. | Pick either inline table syntax or `[web.fetch]` subtable syntax, not both. |
-| `E_UNKNOWN_CAPABILITY` | SPL calls a model/decision/fs/shell/tool name not declared in `catalog.toml`. | Add the entry to `catalog.toml` (or fix the profile name). |
+| `E_UNKNOWN_CAPABILITY` | SPL calls a model/decision/fs/shell/tool name not declared in `spl.toml` / `catalog.toml` (or ungranted to a dependency). | Add the entry to the manifest (or grant it under `[dependencies.<name>.grant]`). |
 | `E_CAPABILITY_DENIED` | SPL calls `fs.write` or `fs.walk` on a root without that permission. | Grant the needed permission in `[fs]` (e.g. `"readwrite"` or `permissions = ["write"]`). |
-| `E_SCHEMA_NOT_STRICT` | `model.ask<json>` or `model.ask<map<string, T>>` used with a `strict_schema = true` profile. | Use a closed record type `model.ask<{ ... }>`, or set `strict_schema = false` on that model profile. |
+| `Capability grant error for '<dep>'` | `[dependencies.<dep>.grant]` tries to grant a model/root/permission/domain the host catalog does not have. | Declare the capability on the host catalog first, or narrow the dependency grant. |
+| `E_PRIVATE_SYMBOL` | `use pkg::sym;` imports a function or type not marked `pub` in the dependency. | Mark the symbol `pub fn` / `pub async fn` / `pub type` in the library package. |
+| `E_UNRESOLVED_IMPORT` | Running `checkSource` directly on a file with `use` declarations without a project manifest. | Run with `spl.toml` (`spl check` / `spl run`) or call `auditAndLinkProject(...)`. |
+| `E_SCHEMA_NOT_STRICT` | `model.ask[Json]` or `model.ask[Map[Str, T]]` used with a `strict_schema = true` profile. | Use a closed record type `model.ask[{ ... }]`, or set `strict_schema = false` on that model profile. |
 | `POLICY_DENIED: Shell profile cwd_root 'workspace' is not mounted` | A shell profile ran without `--mount workspace=<dir>`. | Pass `--mount workspace=.` (or the target directory) to `spl run`. |
-| `POLICY_DENIED: Unknown or unmounted fs root` | An `fs.*` call referenced a root declared in `catalog.toml` that wasn't mounted. | Pass `--mount <root>=<dir>` to `spl run`. |
+| `POLICY_DENIED: Unknown or unmounted fs root` | An `fs.*` call referenced a root declared in `spl.toml` that wasn't mounted. | Pass `--mount <root>=<dir>` to `spl run`. |

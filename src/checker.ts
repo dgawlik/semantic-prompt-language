@@ -27,6 +27,7 @@ import {
   TypeAst,
   canonicalTypeString,
   isAssignable,
+  makeFnType,
   makeList,
   makeMap,
   makeNullable,
@@ -51,6 +52,7 @@ export interface ExprMeta {
   decideHasOpts?: boolean;
   isMapLiteral?: boolean;
   castKind?: "i2f" | "f2i" | "json" | "noop";
+  lambdaParamSlots?: number[];
 }
 
 export interface StmtMeta {
@@ -81,6 +83,8 @@ export interface CheckedState {
 
 export interface CheckedFunction {
   name: string;
+  isPub?: boolean;
+  isAsync?: boolean;
   params: Array<{ name: string; type: SplType; slot: number }>;
   retType: SplType;
   body: BlockStmt;
@@ -89,6 +93,7 @@ export interface CheckedFunction {
 }
 
 export interface CheckedProgram {
+  moduleName?: string;
   inputs: CheckedInput[];
   states: CheckedState[];
   functions: CheckedFunction[];
@@ -97,7 +102,7 @@ export interface CheckedProgram {
   stmtMeta: Map<Stmt, StmtMeta>;
 }
 
-const RESERVED_BUILTIN_NS = new Set(["str", "list", "map", "math", "json"]);
+const RESERVED_BUILTIN_NS = new Set(["str", "list", "map", "math", "json", "seq", "rec", "sys"]);
 const EFFECT_NS = new Set(["model", "web", "fs", "shell", "tool", "mcp"]);
 
 export function checkProgram(ast: ProgramAst, catalog: SignatureCatalog): CheckedProgram {
@@ -132,13 +137,15 @@ class Checker {
 
   private inputs = new Map<string, CheckedInput>();
   private states = new Map<string, CheckedState>();
-  private fnSigs = new Map<string, { params: SplType[]; retType: SplType; decl: FnDecl }>();
+  private fnSigs = new Map<string, { params: SplType[]; retType: SplType; isAsync: boolean; decl: FnDecl }>();
   private capabilities = new Set<string>();
 
   private exprMeta = new Map<Expr, ExprMeta>();
   private stmtMeta = new Map<Stmt, StmtMeta>();
 
   private currentFnRetType: SplType = T_VOID;
+  private currentFnIsAsync = false;
+  private inAwaitExpr = false;
   private currentLocalTypes: SplType[] = [];
   private loopDepth = 0;
   private pureMode = false;
@@ -159,6 +166,15 @@ class Checker {
   }
 
   run(): CheckedProgram {
+    // 0. Reject unresolved `use` imports when checked standalone (must be linked via spl.toml)
+    for (const u of this.ast.uses ?? []) {
+      this.err(
+        "E_UNRESOLVED_IMPORT",
+        `Unresolved 'use ${u.modulePath.join("::")}' import; link dependencies using spl.toml`,
+        u.span
+      );
+    }
+
     // 1. Register type aliases
     for (const td of this.ast.types) {
       if (this.typeAliases.has(td.name)) {
@@ -203,11 +219,28 @@ class Checker {
       checkedStates.push(cs);
     }
 
-    // 4. Normalize entry point (§3.3)
+    // 4. Normalize entry point (§3.3) or verify named module
     const allFns: FnDecl[] = [...this.ast.functions];
+    const isNamedModule = this.ast.moduleName !== undefined;
     const hasMain = allFns.some((f) => f.name === "main");
     const hasTopStmts = this.ast.topStmts.length > 0;
-    if (hasMain && hasTopStmts) {
+
+    if (isNamedModule) {
+      if (hasTopStmts) {
+        this.err(
+          "E_MODULE_TOP_STMTS",
+          `Named module '${this.ast.moduleName}' cannot contain top-level statements; define functions instead`,
+          this.ast.topStmts[0].span
+        );
+      }
+      if (allFns.length === 0) {
+        this.err(
+          "E_MISSING_ENTRY",
+          `Named module '${this.ast.moduleName}' must define at least one function`,
+          this.ast.span
+        );
+      }
+    } else if (hasMain && hasTopStmts) {
       this.err(
         "E_DUPLICATE_ENTRY",
         "Program cannot declare both fn main and top-level executable statements",
@@ -218,7 +251,7 @@ class Checker {
     }
 
     let syntheticMainBody: BlockStmt | null = null;
-    if (!hasMain && hasTopStmts) {
+    if (!isNamedModule && !hasMain && hasTopStmts) {
       syntheticMainBody = {
         kind: "block",
         stmts: this.ast.topStmts,
@@ -241,7 +274,7 @@ class Checker {
       if (fn.name === "main" && params.length > 0) {
         this.err("E_MAIN_SIGNATURE", "fn main must take 0 parameters (use `input` declarations)", fn.span);
       }
-      this.fnSigs.set(fn.name, { params, retType, decl: fn });
+      this.fnSigs.set(fn.name, { params, retType, isAsync: Boolean(fn.isAsync), decl: fn });
     }
 
     // 6. Check pure input defaults & state initializers
@@ -295,6 +328,7 @@ class Checker {
     }
 
     return {
+      ...(this.ast.moduleName !== undefined ? { moduleName: this.ast.moduleName } : {}),
       inputs: checkedInputs,
       states: checkedStates,
       functions: checkedFunctions,
@@ -445,6 +479,8 @@ class Checker {
     const fnScope = new Scope(modScope);
     this.currentLocalTypes = [];
     this.currentFnRetType = retType;
+    this.currentFnIsAsync = Boolean(fn.isAsync);
+    this.inAwaitExpr = false;
     this.loopDepth = 0;
 
     const checkedParams: Array<{ name: string; type: SplType; slot: number }> = [];
@@ -470,6 +506,8 @@ class Checker {
 
     return {
       name: fn.name,
+      ...(fn.isPub ? { isPub: true } : {}),
+      ...(fn.isAsync ? { isAsync: true } : {}),
       params: checkedParams,
       retType,
       body: fn.body,
@@ -765,6 +803,14 @@ class Checker {
         return false;
       }
 
+      case "loop": {
+        this.loopDepth++;
+        this.checkBlock(stmt.body, scope, true);
+        this.loopDepth--;
+        // An unconditional loop without a `break` targeting it never falls through
+        return !this.blockHasDirectBreak(stmt.body);
+      }
+
       case "for": {
         const iterType = this.checkExpr(stmt.iterable, scope);
         let elemType: SplType = T_JSON;
@@ -860,6 +906,26 @@ class Checker {
     }
   }
 
+  private blockHasDirectBreak(block: BlockStmt): boolean {
+    for (const s of block.stmts) {
+      if (s.kind === "break") return true;
+      if (s.kind === "if") {
+        if (this.blockHasDirectBreak(s.thenBlock)) return true;
+        if (s.elseBranch) {
+          if (s.elseBranch.kind === "block" && this.blockHasDirectBreak(s.elseBranch)) return true;
+          if (s.elseBranch.kind === "if" && this.blockHasDirectBreak({ kind: "block", stmts: [s.elseBranch], span: s.elseBranch.span })) return true;
+        }
+      } else if (s.kind === "switch") {
+        if (s.cases.some((c) => this.blockHasDirectBreak(c.body))) return true;
+        if (s.defaultBlock && this.blockHasDirectBreak(s.defaultBlock)) return true;
+      } else if (s.kind === "try") {
+        if (this.blockHasDirectBreak(s.tryBlock) || this.blockHasDirectBreak(s.catchBlock)) return true;
+      }
+      // Nested while/loop/for swallow their own breaks
+    }
+    return false;
+  }
+
   private isSideEffectingExpr(expr: Expr): boolean {
     switch (expr.kind) {
       case "eff_ask":
@@ -873,9 +939,17 @@ class Checker {
         return true;
       case "try_opt":
         return this.isSideEffectingExpr(expr.expr);
+      case "await":
+        return true;
       case "call": {
         const meta = this.exprMeta.get(expr);
-        return !meta?.builtinId || meta.builtinId === "log";
+        return (
+          !meta?.builtinId ||
+          meta.builtinId === "log" ||
+          meta.builtinId === "sys.log" ||
+          meta.builtinId === "sys.sleep_ms" ||
+          meta.builtinId === "sys.http_req"
+        );
       }
       default:
         return false;
@@ -1230,6 +1304,78 @@ class Checker {
           expr.span
         );
         return finish(lt.kind === "float" ? T_FLOAT : T_INT);
+      }
+
+      case "range": {
+        const st = this.checkExpr(expr.start, scope, T_INT);
+        const en = this.checkExpr(expr.end, scope, T_INT);
+        if (st.kind !== "int" || en.kind !== "int") {
+          this.err(
+            "E_TYPE_MISMATCH",
+            `Range bounds must be int; got '${canonicalTypeString(st)}' and '${canonicalTypeString(en)}'`,
+            expr.span
+          );
+        }
+        return finish(makeList(T_INT));
+      }
+
+      case "await": {
+        if (this.pureMode) {
+          this.err("E_IMPURE_INIT", "'await' is forbidden in state/input initializers", expr.span);
+        }
+        if (!this.currentFnIsAsync) {
+          this.err(
+            "E_AWAIT_OUTSIDE_ASYNC",
+            "'await' can only be used inside an 'async fn' function",
+            expr.span
+          );
+        }
+        const prevAwait = this.inAwaitExpr;
+        this.inAwaitExpr = true;
+        const innerT = this.checkExpr(expr.expr, scope, expected);
+        this.inAwaitExpr = prevAwait;
+        return finish(innerT);
+      }
+
+      case "lambda": {
+        const expFn = expected?.kind === "fn" ? expected : undefined;
+        const lamScope = new Scope(scope);
+        const paramTypes: SplType[] = [];
+        const paramSlots: number[] = [];
+
+        for (let i = 0; i < expr.params.length; i++) {
+          const p = expr.params[i];
+          if (lamScope.vars.has(p.name)) {
+            this.err("E_DUPLICATE_BINDING", `Duplicate lambda parameter '${p.name}'`, p.span);
+          }
+          let pt: SplType;
+          if (p.typeAst) {
+            pt = this.resolveTypeAst(p.typeAst);
+          } else if (expFn && expFn.params[i]) {
+            pt = expFn.params[i];
+          } else {
+            this.err(
+              "E_TYPE_MISMATCH",
+              `Cannot infer type for lambda parameter '${p.name}'; add a type annotation or pass to a typed higher-order builtin`,
+              p.span
+            );
+            pt = T_JSON;
+          }
+          const slot = this.allocLocalSlot(pt);
+          lamScope.vars.set(p.name, { kind: "local", slot, mutable: false, type: pt });
+          paramTypes.push(pt);
+          paramSlots.push(slot);
+        }
+
+        const prevAsync = this.currentFnIsAsync;
+        const prevAwait = this.inAwaitExpr;
+        this.currentFnIsAsync = false;
+        this.inAwaitExpr = false;
+        const bodyType = this.checkExpr(expr.body, lamScope, expFn?.ret);
+        this.currentFnIsAsync = prevAsync;
+        this.inAwaitExpr = prevAwait;
+
+        return finish(makeFnType(paramTypes, bodyType), { lambdaParamSlots: paramSlots });
       }
 
       case "cast": {
@@ -1734,6 +1880,17 @@ class Checker {
       if (this.pureMode) {
         this.err("E_IMPURE_INIT", `Cannot call user function '${name}' in state/input initializer`, expr.span);
       }
+      if (sig.isAsync) {
+        if (!this.currentFnIsAsync) {
+          this.err(
+            "E_ASYNC_CALL_IN_SYNC",
+            `Cannot call async function '${name}' from a non-async function; declare the caller as 'async fn' and use 'await'`,
+            expr.span
+          );
+        } else if (!this.inAwaitExpr) {
+          this.err("E_MISSING_AWAIT", `Async function '${name}' must be called with 'await'`, expr.span);
+        }
+      }
       if (expr.args.length !== sig.params.length) {
         this.err(
           "E_ARITY",
@@ -1837,6 +1994,301 @@ class Checker {
       case "str.replace":
         checkArgs([T_STRING, T_STRING, T_STRING]);
         return finish(T_STRING, { builtinId: id });
+      case "str.len":
+        checkArgs([T_STRING]);
+        return finish(T_INT, { builtinId: id });
+      case "str.match":
+        checkArgs([T_STRING, T_STRING]);
+        return finish(makeList(T_STRING), { builtinId: id });
+      case "str.fmt": {
+        if (args.length < 1) {
+          this.err("E_ARITY", "str.fmt expects at least 1 argument (template, ...values)", span);
+          return finish(T_STRING, { builtinId: id });
+        }
+        const tpl = this.checkExpr(args[0], scope, T_STRING);
+        if (tpl.kind !== "string" && tpl.kind !== "str_union") {
+          this.err("E_TYPE_MISMATCH", "str.fmt first argument must be string", args[0].span);
+        }
+        for (let i = 1; i < args.length; i++) {
+          const vt = this.checkExpr(args[i], scope);
+          if (vt.kind === "void") {
+            this.err("E_TYPE_MISMATCH", `Argument ${i} to 'str.fmt' cannot have type void`, args[i].span);
+          }
+        }
+        return finish(T_STRING, { builtinId: id });
+      }
+
+      // --- NEW-LARK-SPEC `seq.*` (pipe-friendly list transforms) ---
+      case "seq.len": {
+        if (args.length !== 1) {
+          this.err("E_ARITY", "seq.len expects 1 argument", span);
+          return finish(T_INT, { builtinId: id });
+        }
+        const lt = this.checkExpr(args[0], scope);
+        if (lt.kind !== "list") {
+          this.err("E_TYPE_MISMATCH", "seq.len argument must be List[T]", args[0].span);
+        }
+        return finish(T_INT, { builtinId: id });
+      }
+      case "seq.slice": {
+        if (args.length !== 3) {
+          this.err("E_ARITY", "seq.slice expects 3 arguments (list, start, end)", span);
+          return finish(makeList(T_JSON), { builtinId: id });
+        }
+        const lt = this.checkExpr(args[0], scope);
+        const s = this.checkExpr(args[1], scope, T_INT);
+        const e = this.checkExpr(args[2], scope, T_INT);
+        if (lt.kind !== "list") this.err("E_TYPE_MISMATCH", "seq.slice first argument must be List[T]", args[0].span);
+        if (s.kind !== "int" || e.kind !== "int") this.err("E_TYPE_MISMATCH", "seq.slice bounds must be Int", span);
+        return finish(lt.kind === "list" ? lt : makeList(T_JSON), { builtinId: id });
+      }
+      case "seq.concat": {
+        if (args.length !== 2) {
+          this.err("E_ARITY", "seq.concat expects 2 arguments", span);
+          return finish(makeList(T_JSON), { builtinId: id });
+        }
+        const a = this.checkExpr(args[0], scope);
+        const b = this.checkExpr(args[1], scope, a.kind === "list" ? a : undefined);
+        if (a.kind !== "list" || b.kind !== "list" || !typesEqual(a.elem, b.elem)) {
+          this.err("E_TYPE_MISMATCH", "seq.concat requires two List[T] of the same element type", span);
+        }
+        return finish(a.kind === "list" ? a : makeList(T_JSON), { builtinId: id });
+      }
+      case "seq.unique": {
+        if (args.length !== 1) {
+          this.err("E_ARITY", "seq.unique expects 1 argument", span);
+          return finish(makeList(T_JSON), { builtinId: id });
+        }
+        const lt = this.checkExpr(args[0], scope);
+        if (lt.kind !== "list") {
+          this.err("E_TYPE_MISMATCH", "seq.unique argument must be List[T]", args[0].span);
+          return finish(makeList(T_JSON), { builtinId: id });
+        }
+        return finish(lt, { builtinId: id });
+      }
+      case "seq.map": {
+        if (args.length !== 2) {
+          this.err("E_ARITY", "seq.map expects 2 arguments (list, (x) => ...)", span);
+          for (const a of args) this.checkExpr(a, scope);
+          return finish(makeList(T_JSON), { builtinId: id });
+        }
+        const lt = this.checkExpr(args[0], scope);
+        const elemT = lt.kind === "list" ? lt.elem : T_JSON;
+        if (lt.kind !== "list") this.err("E_TYPE_MISMATCH", "seq.map first argument must be List[T]", args[0].span);
+        const fnT = this.checkExpr(args[1], scope, makeFnType([elemT], T_JSON));
+        if (fnT.kind !== "fn" || fnT.params.length !== 1) {
+          this.err("E_TYPE_MISMATCH", "seq.map second argument must be a 1-arg lambda `(x) => expr`", args[1].span);
+          return finish(makeList(T_JSON), { builtinId: id });
+        }
+        return finish(makeList(fnT.ret), { builtinId: id });
+      }
+      case "seq.flat_map": {
+        if (args.length !== 2) {
+          this.err("E_ARITY", "seq.flat_map expects 2 arguments (list, (x) => List[U])", span);
+          for (const a of args) this.checkExpr(a, scope);
+          return finish(makeList(T_JSON), { builtinId: id });
+        }
+        const lt = this.checkExpr(args[0], scope);
+        const elemT = lt.kind === "list" ? lt.elem : T_JSON;
+        if (lt.kind !== "list") this.err("E_TYPE_MISMATCH", "seq.flat_map first argument must be List[T]", args[0].span);
+        const fnT = this.checkExpr(args[1], scope, makeFnType([elemT], makeList(T_JSON)));
+        if (fnT.kind !== "fn" || fnT.params.length !== 1 || fnT.ret.kind !== "list") {
+          this.err("E_TYPE_MISMATCH", "seq.flat_map callback must be `(x) => List[U]`", args[1].span);
+          return finish(makeList(T_JSON), { builtinId: id });
+        }
+        return finish(fnT.ret, { builtinId: id });
+      }
+      case "seq.filter":
+      case "seq.find": {
+        if (args.length !== 2) {
+          this.err("E_ARITY", `${id} expects 2 arguments (list, (x) => Bool)`, span);
+          for (const a of args) this.checkExpr(a, scope);
+          return finish(id === "seq.find" ? makeNullable(T_JSON) : makeList(T_JSON), { builtinId: id });
+        }
+        const lt = this.checkExpr(args[0], scope);
+        const elemT = lt.kind === "list" ? lt.elem : T_JSON;
+        if (lt.kind !== "list") this.err("E_TYPE_MISMATCH", `${id} first argument must be List[T]`, args[0].span);
+        const fnT = this.checkExpr(args[1], scope, makeFnType([elemT], T_BOOL));
+        if (fnT.kind !== "fn" || fnT.params.length !== 1 || fnT.ret.kind !== "bool") {
+          this.err("E_TYPE_MISMATCH", `${id} predicate must be '(x) => Bool'`, args[1].span);
+        }
+        return finish(id === "seq.find" ? makeNullable(elemT) : lt.kind === "list" ? lt : makeList(T_JSON), {
+          builtinId: id,
+        });
+      }
+      case "seq.reduce": {
+        if (args.length !== 3) {
+          this.err("E_ARITY", "seq.reduce expects 3 arguments (list, init, (acc, x) => ...)", span);
+          for (const a of args) this.checkExpr(a, scope);
+          return finish(T_JSON, { builtinId: id });
+        }
+        const lt = this.checkExpr(args[0], scope);
+        const elemT = lt.kind === "list" ? lt.elem : T_JSON;
+        if (lt.kind !== "list") this.err("E_TYPE_MISMATCH", "seq.reduce first argument must be List[T]", args[0].span);
+        const initT = this.checkExpr(args[1], scope);
+        const fnT = this.checkExpr(args[2], scope, makeFnType([initT, elemT], initT));
+        if (fnT.kind !== "fn" || fnT.params.length !== 2) {
+          this.err("E_TYPE_MISMATCH", "seq.reduce callback must be '(acc, x) => U'", args[2].span);
+          return finish(initT, { builtinId: id });
+        }
+        if (!isAssignable(fnT.ret, initT)) {
+          this.err(
+            "E_TYPE_MISMATCH",
+            `seq.reduce callback returned '${canonicalTypeString(fnT.ret)}', expected '${canonicalTypeString(initT)}'`,
+            args[2].span
+          );
+        }
+        return finish(initT, { builtinId: id });
+      }
+      case "seq.sort_by": {
+        if (args.length !== 2) {
+          this.err("E_ARITY", "seq.sort_by expects 2 arguments (list, (x) => key)", span);
+          for (const a of args) this.checkExpr(a, scope);
+          return finish(makeList(T_JSON), { builtinId: id });
+        }
+        const lt = this.checkExpr(args[0], scope);
+        const elemT = lt.kind === "list" ? lt.elem : T_JSON;
+        if (lt.kind !== "list") this.err("E_TYPE_MISMATCH", "seq.sort_by first argument must be List[T]", args[0].span);
+        const fnT = this.checkExpr(args[1], scope, makeFnType([elemT], T_JSON));
+        if (
+          fnT.kind !== "fn" ||
+          fnT.params.length !== 1 ||
+          (fnT.ret.kind !== "int" &&
+            fnT.ret.kind !== "float" &&
+            fnT.ret.kind !== "string" &&
+            fnT.ret.kind !== "str_union" &&
+            fnT.ret.kind !== "bool")
+        ) {
+          this.err("E_TYPE_MISMATCH", "seq.sort_by key function must return Int, Float, Str, or Bool", args[1].span);
+        }
+        return finish(lt.kind === "list" ? lt : makeList(T_JSON), { builtinId: id });
+      }
+      case "seq.group_by": {
+        if (args.length !== 2) {
+          this.err("E_ARITY", "seq.group_by expects 2 arguments (list, (x) => Str)", span);
+          for (const a of args) this.checkExpr(a, scope);
+          return finish(makeMap(makeList(T_JSON)), { builtinId: id });
+        }
+        const lt = this.checkExpr(args[0], scope);
+        const elemT = lt.kind === "list" ? lt.elem : T_JSON;
+        if (lt.kind !== "list") this.err("E_TYPE_MISMATCH", "seq.group_by first argument must be List[T]", args[0].span);
+        const fnT = this.checkExpr(args[1], scope, makeFnType([elemT], T_STRING));
+        if (
+          fnT.kind !== "fn" ||
+          fnT.params.length !== 1 ||
+          (fnT.ret.kind !== "string" && fnT.ret.kind !== "str_union")
+        ) {
+          this.err("E_TYPE_MISMATCH", "seq.group_by key function must return Str", args[1].span);
+        }
+        return finish(makeMap(makeList(elemT)), { builtinId: id });
+      }
+
+      // --- NEW-LARK-SPEC `rec.*` (map/record helpers) ---
+      case "rec.has": {
+        if (args.length !== 2) {
+          this.err("E_ARITY", "rec.has expects 2 arguments", span);
+          return finish(T_BOOL, { builtinId: id });
+        }
+        const mt = this.checkExpr(args[0], scope);
+        const kt = this.checkExpr(args[1], scope, T_STRING);
+        if (mt.kind !== "map" && mt.kind !== "record") {
+          this.err("E_TYPE_MISMATCH", "rec.has first argument must be Map or record", args[0].span);
+        }
+        if (kt.kind !== "string" && kt.kind !== "str_union") this.err("E_TYPE_MISMATCH", "rec.has key must be Str", args[1].span);
+        return finish(T_BOOL, { builtinId: id });
+      }
+      case "rec.get": {
+        if (args.length !== 2) {
+          this.err("E_ARITY", "rec.get expects 2 arguments", span);
+          return finish(makeNullable(T_JSON), { builtinId: id });
+        }
+        const mt = this.checkExpr(args[0], scope);
+        const kt = this.checkExpr(args[1], scope, T_STRING);
+        if (kt.kind !== "string" && kt.kind !== "str_union") this.err("E_TYPE_MISMATCH", "rec.get key must be Str", args[1].span);
+        if (mt.kind === "map") return finish(makeNullable(mt.value), { builtinId: id });
+        if (mt.kind === "record") return finish(makeNullable(T_JSON), { builtinId: id });
+        this.err("E_TYPE_MISMATCH", "rec.get first argument must be Map or record", args[0].span);
+        return finish(makeNullable(T_JSON), { builtinId: id });
+      }
+      case "rec.set": {
+        if (args.length !== 3) {
+          this.err("E_ARITY", "rec.set expects 3 arguments", span);
+          return finish(makeMap(T_JSON), { builtinId: id });
+        }
+        const mt = this.checkExpr(args[0], scope);
+        const kt = this.checkExpr(args[1], scope, T_STRING);
+        if (kt.kind !== "string" && kt.kind !== "str_union") this.err("E_TYPE_MISMATCH", "rec.set key must be Str", args[1].span);
+        if (mt.kind !== "map") {
+          this.err("E_TYPE_MISMATCH", "rec.set first argument must be Map[Str, T]", args[0].span);
+          this.checkExpr(args[2], scope);
+          return finish(makeMap(T_JSON), { builtinId: id });
+        }
+        const vt = this.checkExpr(args[2], scope, mt.value);
+        if (!this.isExprAssignable(args[2], vt, mt.value)) {
+          this.err("E_TYPE_MISMATCH", `rec.set value expected '${canonicalTypeString(mt.value)}', got '${canonicalTypeString(vt)}'`, args[2].span);
+        }
+        return finish(mt, { builtinId: id });
+      }
+      case "rec.del": {
+        if (args.length !== 2) {
+          this.err("E_ARITY", "rec.del expects 2 arguments", span);
+          return finish(makeMap(T_JSON), { builtinId: id });
+        }
+        const mt = this.checkExpr(args[0], scope);
+        const kt = this.checkExpr(args[1], scope, T_STRING);
+        if (mt.kind !== "map") this.err("E_TYPE_MISMATCH", "rec.del first argument must be Map[Str, T]", args[0].span);
+        if (kt.kind !== "string" && kt.kind !== "str_union") this.err("E_TYPE_MISMATCH", "rec.del key must be Str", args[1].span);
+        return finish(mt.kind === "map" ? mt : makeMap(T_JSON), { builtinId: id });
+      }
+      case "rec.keys": {
+        if (args.length !== 1) {
+          this.err("E_ARITY", "rec.keys expects 1 argument", span);
+          return finish(makeList(T_STRING), { builtinId: id });
+        }
+        const mt = this.checkExpr(args[0], scope);
+        if (mt.kind !== "map" && mt.kind !== "record") {
+          this.err("E_TYPE_MISMATCH", "rec.keys argument must be Map or record", args[0].span);
+        }
+        return finish(makeList(T_STRING), { builtinId: id });
+      }
+      case "rec.values": {
+        if (args.length !== 1) {
+          this.err("E_ARITY", "rec.values expects 1 argument", span);
+          return finish(makeList(T_JSON), { builtinId: id });
+        }
+        const mt = this.checkExpr(args[0], scope);
+        if (mt.kind !== "map") {
+          this.err("E_TYPE_MISMATCH", "rec.values argument must be Map[Str, T]", args[0].span);
+          return finish(makeList(T_JSON), { builtinId: id });
+        }
+        return finish(makeList(mt.value), { builtinId: id });
+      }
+      case "rec.entries": {
+        if (args.length !== 1) {
+          this.err("E_ARITY", "rec.entries expects 1 argument", span);
+          return finish(makeList(makeRecord([{ name: "key", type: T_STRING }, { name: "value", type: T_JSON }])), { builtinId: id });
+        }
+        const mt = this.checkExpr(args[0], scope);
+        if (mt.kind !== "map") {
+          this.err("E_TYPE_MISMATCH", "rec.entries argument must be Map[Str, T]", args[0].span);
+          return finish(makeList(makeRecord([{ name: "key", type: T_STRING }, { name: "value", type: T_JSON }])), { builtinId: id });
+        }
+        return finish(makeList(makeRecord([{ name: "key", type: T_STRING }, { name: "value", type: mt.value }])), {
+          builtinId: id,
+        });
+      }
+      case "rec.merge": {
+        if (args.length !== 2) {
+          this.err("E_ARITY", "rec.merge expects 2 arguments", span);
+          return finish(makeMap(T_JSON), { builtinId: id });
+        }
+        const a = this.checkExpr(args[0], scope);
+        const b = this.checkExpr(args[1], scope, a.kind === "map" ? a : undefined);
+        if (a.kind !== "map" || b.kind !== "map" || !typesEqual(a.value, b.value)) {
+          this.err("E_TYPE_MISMATCH", "rec.merge requires two Map[Str, T] with matching value types", span);
+        }
+        return finish(a.kind === "map" ? a : makeMap(T_JSON), { builtinId: id });
+      }
 
       case "list.push": {
         if (args.length !== 2) {
@@ -2062,6 +2514,38 @@ class Checker {
       case "math.round":
         checkArgs([T_FLOAT]);
         return finish(T_FLOAT, { builtinId: id });
+      case "math.pow": {
+        if (args.length !== 2) {
+          this.err("E_ARITY", "math.pow expects 2 arguments", span);
+          for (const a of args) this.checkExpr(a, scope);
+          return finish(T_FLOAT, { builtinId: id });
+        }
+        const a = this.checkExpr(args[0], scope);
+        const b = this.checkExpr(args[1], scope, a.kind === "int" || a.kind === "float" ? a : undefined);
+        if ((a.kind === "int" && b.kind === "int") || (a.kind === "float" && b.kind === "float")) {
+          return finish(a, { builtinId: id });
+        }
+        this.err("E_TYPE_MISMATCH", "math.pow expects two matching Int or Float arguments", span);
+        return finish(T_FLOAT, { builtinId: id });
+      }
+      case "math.clamp": {
+        if (args.length !== 3) {
+          this.err("E_ARITY", "math.clamp expects 3 arguments (value, min, max)", span);
+          for (const a of args) this.checkExpr(a, scope);
+          return finish(T_INT, { builtinId: id });
+        }
+        const v = this.checkExpr(args[0], scope);
+        const lo = this.checkExpr(args[1], scope, v.kind === "int" || v.kind === "float" ? v : undefined);
+        const hi = this.checkExpr(args[2], scope, v.kind === "int" || v.kind === "float" ? v : undefined);
+        if (
+          (v.kind === "int" && lo.kind === "int" && hi.kind === "int") ||
+          (v.kind === "float" && lo.kind === "float" && hi.kind === "float")
+        ) {
+          return finish(v, { builtinId: id });
+        }
+        this.err("E_TYPE_MISMATCH", "math.clamp expects three matching Int or Float arguments", span);
+        return finish(v.kind === "float" ? T_FLOAT : T_INT, { builtinId: id });
+      }
       case "math.min_i":
       case "math.max_i":
         checkArgs([T_INT, T_INT]);
@@ -2070,6 +2554,55 @@ class Checker {
       case "math.max_f":
         checkArgs([T_FLOAT, T_FLOAT]);
         return finish(T_FLOAT, { builtinId: id });
+
+      // --- NEW-LARK-SPEC `sys.*` ---
+      case "sys.log": {
+        if (this.pureMode) this.err("E_IMPURE_INIT", "sys.log() is forbidden in state/input initializers", span);
+        if (args.length < 1) {
+          this.err("E_ARITY", "sys.log() expects at least 1 argument", span);
+          return finish(T_VOID, { builtinId: id });
+        }
+        for (let i = 0; i < args.length; i++) {
+          const t = this.checkExpr(args[i], scope);
+          if (t.kind === "void") this.err("E_TYPE_MISMATCH", `Argument ${i} to 'sys.log' cannot be void`, args[i].span);
+        }
+        return finish(T_VOID, { builtinId: id });
+      }
+      case "sys.now_ms": {
+        if (this.pureMode) this.err("E_IMPURE_INIT", "sys.now_ms() is forbidden in state/input initializers", span);
+        checkArgs([]);
+        return finish(T_INT, { builtinId: id });
+      }
+      case "sys.iso_date": {
+        if (this.pureMode) this.err("E_IMPURE_INIT", "sys.iso_date() is forbidden in state/input initializers", span);
+        checkArgs([]);
+        return finish(T_STRING, { builtinId: id });
+      }
+      case "sys.env": {
+        if (this.pureMode) this.err("E_IMPURE_INIT", "sys.env() is forbidden in state/input initializers", span);
+        checkArgs([T_STRING]);
+        return finish(makeNullable(T_STRING), { builtinId: id });
+      }
+      case "sys.sleep_ms": {
+        if (this.pureMode) this.err("E_IMPURE_INIT", "sys.sleep_ms() is forbidden in state/input initializers", span);
+        if (!this.currentFnIsAsync) {
+          this.err("E_ASYNC_CALL_IN_SYNC", "sys.sleep_ms() must be called inside an 'async fn' with 'await'", span);
+        } else if (!this.inAwaitExpr) {
+          this.err("E_MISSING_AWAIT", "sys.sleep_ms() must be called with 'await'", span);
+        }
+        checkArgs([T_INT]);
+        return finish(T_NULL, { builtinId: id });
+      }
+      case "sys.http_req": {
+        if (this.pureMode) this.err("E_IMPURE_INIT", "sys.http_req() is forbidden in state/input initializers", span);
+        if (!this.catalog.web.fetch.enabled) {
+          this.err("E_UNKNOWN_CAPABILITY", "sys.http_req requires web.fetch enabled in Signature Catalog", span);
+        } else {
+          this.capabilities.add("web:fetch");
+        }
+        checkArgs([makeStrUnion(["GET", "HEAD", "POST"]), T_STRING, makeMap(T_STRING), makeNullable(T_STRING)]);
+        return finish(T_WEB_FETCH_RESPONSE, { builtinId: id });
+      }
 
       case "json.stringify": {
         if (args.length !== 1) {

@@ -11,6 +11,7 @@ import {
   parseCatalogText,
   parseCatalogToml,
   parseToml,
+  parseWorkflowCatalogToml,
   runProgram,
   validateSignatureCatalog,
 } from "../src/index.js";
@@ -495,5 +496,55 @@ line1\\nliteral'''
     const allowAllFetch = validateSignatureCatalog({ web: { fetch: true } });
     assert.equal(allowAllFetch.web.fetch.enabled, true);
     assert.deepStrictEqual(allowAllFetch.web.fetch.allowed_domains, ["*"]);
+  });
+
+  it("extracts embedded [workflow] prompt, output, and inputs from TOML without altering catalog_sha256", () => {
+    const baseToml = `
+      [models]
+      default = "gpt-5"
+    `;
+    const withWorkflowToml = `
+      [workflow]
+      output = "workflow.spl"
+      model = "gpt-5"
+      max_attempts = 4
+      prompt = """
+Take inputs a and b and return their sum.
+"""
+
+      [workflow.inputs]
+      a = 6
+      b = 7
+
+      [models]
+      default = "gpt-5"
+    `;
+
+    const baseCat = parseCatalogToml(baseToml);
+    const parsed = parseWorkflowCatalogToml(withWorkflowToml);
+
+    assert.equal(computeCatalogSha256(parsed.catalog), computeCatalogSha256(baseCat));
+    assert.deepStrictEqual(parsed.workflow, {
+      inputs: { a: 6, b: 7 },
+      max_attempts: 4,
+      model: "gpt-5",
+      output: "workflow.spl",
+      prompt: "Take inputs a and b and return their sum.",
+    });
+
+    // Top-level [inputs] and `out` alias also work
+    const alt = parseWorkflowCatalogToml(`
+      [workflow]
+      out = "gen/out.spl"
+      prompt = "Do the thing."
+
+      [inputs]
+      topic = "spl"
+    `);
+    assert.deepStrictEqual(alt.workflow, {
+      inputs: { topic: "spl" },
+      output: "gen/out.spl",
+      prompt: "Do the thing.",
+    });
   });
 });

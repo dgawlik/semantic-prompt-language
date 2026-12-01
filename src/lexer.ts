@@ -22,7 +22,10 @@ export interface Token {
 }
 
 export const KEYWORDS = new Set([
+  "and",
   "as",
+  "async",
+  "await",
   "break",
   "case",
   "catch",
@@ -36,22 +39,33 @@ export const KEYWORDS = new Set([
   "in",
   "input",
   "let",
+  "loop",
+  "module",
   "mut",
   "null",
+  "or",
+  "pub",
   "return",
   "state",
   "switch",
   "true",
   "try",
   "type",
+  "use",
   "while",
 ]);
 
 const MULTI_CHAR_PUNCTS = [
   ">>>",
   "?.[",
+  "..=",
   "?.",
   "??",
+  "|>",
+  "=>",
+  "..",
+  "#{",
+  "::",
   "||",
   "&&",
   "==",
@@ -469,6 +483,9 @@ export function lex(rawSource: string): Token[] {
       }
     }
     if (matchedPunct) {
+      if (matchedPunct === "#{" && templateStack.length > 0) {
+        templateStack[templateStack.length - 1].braceDepth++;
+      }
       advance(matchedPunct.length);
       tokens.push({
         kind: "PUNCT",

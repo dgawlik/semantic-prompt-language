@@ -45,6 +45,9 @@ export default function RootLayout({
               <a href="/" className="transition hover:text-red-600">
                 Overview
               </a>
+              <a href="/docs" className="transition hover:text-red-600">
+                Docs
+              </a>
               <a href="/playground" className="transition hover:text-red-600">
                 Playground
               </a>

@@ -8,5 +8,8 @@ export * from "./parser.js";
 export * from "./checker.js";
 export * from "./builtins.js";
 export * from "./interpreter.js";
+export * from "./package.js";
+export * from "./linker.js";
+export * from "./transpile.js";
 export * from "./cli_highlight.js";
 export * from "./host/index.js";

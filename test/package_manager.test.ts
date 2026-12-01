@@ -1,0 +1,482 @@
+import * as assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
+import {
+  SplCompileError,
+  auditAndLinkProject,
+  auditProjectDependencies,
+  buildCatalogLarkGrammar,
+  buildSplTarget,
+  checkSource,
+  formatAuditTree,
+  packSplPackage,
+  parseLockfile,
+  parsePackageManifestText,
+  publishSplPackage,
+  runProgram,
+  serializeLockfile,
+  transpileToPython,
+  transpileToTypeScript,
+} from "../src/index.js";
+import { parse } from "../src/parser.js";
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+describe("SPL Packaging, Capability-Audited Dependencies, Sparse Registry & Dual-Target Build", () => {
+  it("parses, links, and executes pub exports via use imports and rejects private/unknown symbols", async () => {
+    const root = makeTempDir("spl-pkg-use-");
+    const libDir = path.join(root, "math_utils");
+    const appDir = path.join(root, "app");
+    fs.mkdirSync(path.join(libDir, "src"), { recursive: true });
+    fs.mkdirSync(appDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(libDir, "spl.toml"),
+      [
+        "[package]",
+        'name = "math_utils"',
+        'version = "1.0.0"',
+        'spl_version = "5"',
+        "",
+        "[exports]",
+        'modules = ["src/stats.spl"]',
+      ].join("\n"),
+      "utf8"
+    );
+
+    fs.writeFileSync(
+      path.join(libDir, "src", "stats.spl"),
+      [
+        "module stats;",
+        "",
+        "pub type ScoreBox = { raw: Int, clamped: Int };",
+        "",
+        "fn secret_offset() -> Int {",
+        "  return 10;",
+        "}",
+        "",
+        "pub fn clamp_score(x: Int) -> ScoreBox {",
+        "  let c = math.clamp(x + secret_offset(), 0, 100);",
+        "  return #{ raw: x, clamped: c };",
+        "}",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const appToml = [
+      "[package]",
+      'name = "app"',
+      'version = "0.1.0"',
+      'spl_version = "5"',
+      "",
+      "[dependencies]",
+      'math_utils = { path = "../math_utils" }',
+    ].join("\n");
+    fs.writeFileSync(path.join(appDir, "spl.toml"), appToml, "utf8");
+
+    const appSource = [
+      "module app;",
+      "use math_utils::{ clamp_score, ScoreBox };",
+      "",
+      "pub fn score_many(xs: List[Int]) -> List[ScoreBox] {",
+      "  return xs |> seq.map((x) => clamp_score(x));",
+      "}",
+    ].join("\n");
+
+    const manifest = parsePackageManifestText(appToml, path.join(appDir, "spl.toml"));
+
+    // Standalone checkSource must reject unresolved `use`
+    assert.throws(
+      () => checkSource(appSource, manifest.catalog),
+      (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_UNRESOLVED_IMPORT")
+    );
+
+    // Linked check + execution succeeds and produces deterministic lock_sha256
+    const linked = await auditAndLinkProject(appSource, appDir, manifest);
+    assert.equal(linked.audit.audited.get("math_utils")?.pure, true);
+    assert.deepEqual(linked.capabilities, []);
+
+    const trace = await runProgram({
+      checked: linked.checked,
+      sourceSha256: linked.sha256,
+      lockSha256: linked.audit.lockSha256,
+      catalog: manifest.catalog,
+      entryFn: "score_many",
+      entryArgs: { xs: [-20n, 50n, 999n] },
+    });
+    assert.equal(trace.result.status, "ok");
+    assert.equal(trace.lock_sha256, linked.audit.lockSha256);
+    assert.deepEqual(trace.result.value, [
+      { clamped: 0n, raw: -20n },
+      { clamped: 60n, raw: 50n },
+      { clamped: 100n, raw: 999n },
+    ]);
+
+    // Importing a non-pub helper must fail with E_PRIVATE_SYMBOL
+    const privateUseSrc = `module bad;\nuse math_utils::secret_offset;\nfn f() -> Int { return secret_offset(); }`;
+    await assert.rejects(
+      () => auditAndLinkProject(privateUseSrc, appDir, manifest),
+      (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_PRIVATE_SYMBOL")
+    );
+
+    // Importing an unknown symbol must fail with E_UNKNOWN_SYMBOL
+    const missingSymSrc = `module bad;\nuse math_utils::does_not_exist;\nfn f() -> Int { return 1; }`;
+    await assert.rejects(
+      () => auditAndLinkProject(missingSymSrc, appDir, manifest),
+      (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_UNKNOWN_SYMBOL")
+    );
+
+    // Catalog-specialized Lark CFG locks `use` declarations to installed pub exports
+    const cfg = buildCatalogLarkGrammar(manifest.catalog, {
+      importedModules: linked.audit.importedModules,
+    });
+    assert.ok(cfg.includes('"math_utils"'));
+    assert.ok(cfg.includes('"clamp_score"'));
+    assert.ok(cfg.includes('"ScoreBox"'));
+    assert.ok(!cfg.includes('"secret_offset"'));
+  });
+
+  it("enforces strict capability attenuation, forbids privilege escalation, and remaps model profiles", async () => {
+    const root = makeTempDir("spl-pkg-cap-");
+    const depDir = path.join(root, "summarizer");
+    const appDir = path.join(root, "app");
+    fs.mkdirSync(path.join(depDir, "src"), { recursive: true });
+    fs.mkdirSync(appDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(depDir, "spl.toml"),
+      `[package]\nname = "summarizer"\nversion = "0.2.0"\nspl_version = "5"\n`,
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(depDir, "src", "lib.spl"),
+      [
+        "module summarizer;",
+        "",
+        "pub async fn summarize(text: Str) -> Str {",
+        '  return await model.ask[Str]("extractor", `Summarize: ${text}`);',
+        "}",
+      ].join("\n"),
+      "utf8"
+    );
+
+    // 1. Without a grant, dependency defaults to pure and MUST fail static audit
+    const ungrantedToml = [
+      "[package]",
+      'name = "app"',
+      'version = "0.1.0"',
+      'spl_version = "5"',
+      "",
+      "[models]",
+      'fast = "gpt-4.1-mini"',
+      "",
+      "[dependencies]",
+      'summarizer = { path = "../summarizer" }',
+    ].join("\n");
+    const ungrantedManifest = parsePackageManifestText(ungrantedToml, path.join(appDir, "spl.toml"));
+    await assert.rejects(
+      () => auditProjectDependencies(appDir, ungrantedManifest),
+      (err: unknown) => err instanceof SplCompileError && err.diagnostics[0].message.includes("[dependency summarizer")
+    );
+
+    // 2. Trying to grant a model profile the host doesn't have MUST throw Capability grant error
+    const escalatedToml = [
+      "[models]",
+      'fast = "gpt-4.1-mini"',
+      "",
+      "[dependencies.summarizer]",
+      'path = "../summarizer"',
+      "[dependencies.summarizer.grant.models]",
+      'extractor = "nonexistent_super_model"',
+    ].join("\n");
+    const escalatedManifest = parsePackageManifestText(escalatedToml, path.join(appDir, "spl.toml"));
+    await assert.rejects(
+      () => auditProjectDependencies(appDir, escalatedManifest),
+      /Capability grant error for 'summarizer'/
+    );
+
+    // 3. Granting & remapping dep's "extractor" -> host's "fast" succeeds and dispatches against "fast"!
+    const grantedToml = [
+      "[package]",
+      'name = "app"',
+      'version = "0.1.0"',
+      'spl_version = "5"',
+      "",
+      "[models]",
+      'fast = "gpt-4.1-mini"',
+      "",
+      "[dependencies.summarizer]",
+      'path = "../summarizer"',
+      "[dependencies.summarizer.grant.models]",
+      'extractor = "fast"',
+    ].join("\n");
+    const grantedManifest = parsePackageManifestText(grantedToml, path.join(appDir, "spl.toml"));
+    const appSrc = [
+      "module app;",
+      "use summarizer::summarize;",
+      "",
+      "pub async fn run_summary(s: Str) -> Str {",
+      "  return await summarize(s);",
+      "}",
+    ].join("\n");
+
+    const linked = await auditAndLinkProject(appSrc, appDir, grantedManifest);
+    assert.deepEqual(linked.capabilities, ["model:fast"]);
+    const tree = formatAuditTree("app v0.1.0", linked.audit.auditTree, linked.audit.lockSha256);
+    assert.ok(tree.includes("summarizer v0.2.0"));
+    assert.ok(tree.includes("model:extractor->fast"));
+
+    const dispatchedTargets: string[] = [];
+    const trace = await runProgram({
+      checked: linked.checked,
+      sourceSha256: linked.sha256,
+      lockSha256: linked.audit.lockSha256,
+      catalog: grantedManifest.catalog,
+      entryFn: "run_summary",
+      entryArgs: { s: "SPL packages are capability-audited." },
+      dispatcher: {
+        async dispatch(req) {
+          dispatchedTargets.push(req.target);
+          return { outcome: { status: "ok", value: "Short summary." } };
+        },
+      },
+    });
+    assert.equal(trace.result.status, "ok");
+    assert.equal(trace.result.value, "Short summary.");
+    assert.deepEqual(dispatchedTargets, ["fast"]);
+  });
+
+  it("packs, publishes to a sparse registry, and runs CLI add/install --frozen/audit/run/remove end-to-end", async () => {
+    const root = makeTempDir("spl-pkg-reg-");
+    const regDir = path.join(root, "registry");
+    const cacheDir = path.join(root, "cache");
+    const pkgDir = path.join(root, "text_clean");
+    const appDir = path.join(root, "consumer");
+    fs.mkdirSync(path.join(pkgDir, "src"), { recursive: true });
+    fs.mkdirSync(appDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(pkgDir, "spl.toml"),
+      [
+        "[package]",
+        'name = "text_clean"',
+        'version = "1.2.3"',
+        'spl_version = "5"',
+        'description = "Pure string cleaning helpers"',
+      ].join("\n"),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(pkgDir, "src", "clean.spl"),
+      [
+        "module clean;",
+        "",
+        "pub fn normalize_tag(s: Str) -> Str {",
+        '  return s |> str.trim() |> str.lower() |> str.replace(" ", "_");',
+        "}",
+      ].join("\n"),
+      "utf8"
+    );
+
+    // Deterministic pack + publish to local sparse registry
+    const packed1 = packSplPackage(pkgDir, path.join(root, "out1.splpkg"));
+    const packed2 = packSplPackage(pkgDir, path.join(root, "out2.splpkg"));
+    assert.equal(packed1.archive.sha256, packed2.archive.sha256);
+
+    const pub = await publishSplPackage(pkgDir, regDir);
+    assert.equal(pub.name, "text_clean");
+    assert.equal(pub.version, "1.2.3");
+    assert.equal(pub.sha256, packed1.archive.sha256);
+    assert.ok(fs.existsSync(path.join(regDir, "index", "text_clean.json")));
+    assert.ok(fs.existsSync(path.join(regDir, "packages", "text_clean-1.2.3.splpkg")));
+
+    // Consumer app using CLI commands
+    fs.writeFileSync(
+      path.join(appDir, "spl.toml"),
+      `[package]\nname = "consumer"\nversion = "0.1.0"\nspl_version = "5"\n`,
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(appDir, "app.spl"),
+      [
+        "module consumer;",
+        "use text_clean::normalize_tag;",
+        "",
+        "pub fn make_slug(raw: Str) -> Str {",
+        "  return normalize_tag(raw);",
+        "}",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const cliJs = path.resolve("dist", "src", "cli.js");
+    const env = { ...process.env, SPL_CACHE_DIR: cacheDir, NO_COLOR: "1" };
+
+    // 1. spl add text_clean@1.2.3 --registry <regDir>
+    const addOut = execFileSync(
+      process.execPath,
+      [cliJs, "add", "text_clean@1.2.3", "--registry", regDir],
+      { cwd: appDir, env, encoding: "utf8" }
+    );
+    assert.ok(addOut.includes("text_clean"));
+    assert.ok(addOut.includes("pure"));
+    assert.ok(fs.existsSync(path.join(appDir, "spl.lock")));
+
+    // Lockfile round-trip check
+    const lockText = fs.readFileSync(path.join(appDir, "spl.lock"), "utf8");
+    const parsedLock = parseLockfile(lockText);
+    assert.equal(parsedLock.packages.length, 1);
+    assert.equal(parsedLock.packages[0].sha256, pub.sha256);
+    assert.equal(serializeLockfile(parsedLock), lockText);
+
+    // 2. spl install --frozen
+    execFileSync(process.execPath, [cliJs, "install", "--frozen"], {
+      cwd: appDir,
+      env,
+      encoding: "utf8",
+    });
+
+    // 3. spl audit --json
+    const auditJson = JSON.parse(
+      execFileSync(process.execPath, [cliJs, "audit", "--json"], {
+        cwd: appDir,
+        env,
+        encoding: "utf8",
+      })
+    ) as { lock_sha256: string; dependencies: Array<{ name: string; pure: boolean }> };
+    assert.equal(auditJson.dependencies[0].name, "text_clean");
+    assert.equal(auditJson.dependencies[0].pure, true);
+
+    // 4. spl run app.spl --fn make_slug --arg raw="  Hello World  " --json
+    const runOut = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [cliJs, "run", "app.spl", "--fn", "make_slug", "--arg", "raw=  Hello World  ", "--json"],
+        { cwd: appDir, env, encoding: "utf8" }
+      )
+    ) as { lock_sha256?: string; result: { status: string; value: string } };
+    assert.equal(runOut.result.status, "ok");
+    assert.equal(runOut.result.value, "hello_world");
+    assert.equal(runOut.lock_sha256, auditJson.lock_sha256);
+
+    // 5. spl remove text_clean
+    execFileSync(process.execPath, [cliJs, "remove", "text_clean"], {
+      cwd: appDir,
+      env,
+      encoding: "utf8",
+    });
+    const afterRemoveToml = fs.readFileSync(path.join(appDir, "spl.toml"), "utf8");
+    assert.ok(!afterRemoveToml.includes("text_clean"));
+  });
+
+  it("transpiles SPL modules to executable TypeScript and idiomatic Python via spl build --target ts|py", async () => {
+    const root = makeTempDir("spl-build-");
+    const pkgDir = path.join(root, "pkg");
+    fs.mkdirSync(path.join(pkgDir, "src"), { recursive: true });
+
+    const splSource = [
+      "module analytics;",
+      "",
+      "pub type Order = { id: Str, total: Int };",
+      "",
+      "pub fn top_order_ids(orders: List[Order], min_total: Int) -> List[Str] {",
+      "  return orders",
+      "    |> seq.filter((o) => o.total >= min_total)",
+      "    |> seq.sort_by((o) => -o.total)",
+      "    |> seq.map((o) => o.id);",
+      "}",
+      "",
+      "pub fn sum_inclusive(n: Int) -> Int {",
+      "  let mut acc = 0;",
+      "  for i in 1..=n {",
+      "    acc = acc + i;",
+      "  }",
+      "  return acc;",
+      "}",
+    ].join("\n");
+
+    fs.writeFileSync(
+      path.join(pkgDir, "spl.toml"),
+      `[package]\nname = "analytics"\nversion = "1.0.0"\nspl_version = "5"\n`,
+      "utf8"
+    );
+    fs.writeFileSync(path.join(pkgDir, "src", "analytics.spl"), splSource, "utf8");
+
+    // Verify direct transpiler APIs
+    const ast = parse(splSource);
+    const tsCode = transpileToTypeScript(ast);
+    assert.ok(tsCode.includes("export interface Order"));
+    assert.ok(tsCode.includes("export function top_order_ids"));
+    assert.ok(tsCode.includes("_splRange(1, n, true)"));
+
+    const pyCode = transpileToPython(ast);
+    assert.ok(pyCode.includes("class Order(TypedDict):"));
+    assert.ok(pyCode.includes("def top_order_ids(orders: list[Order], min_total: int) -> list[str]:"));
+    assert.ok(pyCode.includes("for i in range(1, (n) + 1):"));
+
+    // Build TS package and compile + execute it with local tsc + Node!
+    const tsOut = path.join(root, "dist-ts");
+    const tsBuilt = await buildSplTarget(pkgDir, "ts", tsOut);
+    assert.ok(fs.existsSync(path.join(tsOut, "package.json")));
+    assert.ok(fs.existsSync(path.join(tsOut, "tsconfig.json")));
+    assert.ok(tsBuilt.files.some((f) => f.endsWith("analytics.ts")));
+
+    const tscCli = path.resolve("node_modules", "typescript", "bin", "tsc");
+    execFileSync(process.execPath, [tscCli, "-p", path.join(tsOut, "tsconfig.json")], {
+      stdio: "pipe",
+    });
+
+    const compiledMod = (await import(pathToFileURL(path.join(tsOut, "dist", "index.js")).href)) as {
+      top_order_ids: (orders: Array<{ id: string; total: number }>, min: number) => string[];
+      sum_inclusive: (n: number) => number;
+    };
+    assert.deepEqual(
+      compiledMod.top_order_ids(
+        [
+          { id: "a", total: 10 },
+          { id: "b", total: 50 },
+          { id: "c", total: 30 },
+        ],
+        20
+      ),
+      ["b", "c"]
+    );
+    assert.equal(compiledMod.sum_inclusive(10), 55);
+
+    // Build Python package and verify layout
+    const pyOut = path.join(root, "dist-py");
+    const pyBuilt = await buildSplTarget(pkgDir, "py", pyOut);
+    assert.ok(fs.existsSync(path.join(pyOut, "pyproject.toml")));
+    assert.ok(fs.existsSync(path.join(pyOut, "analytics", "__init__.py")));
+    assert.ok(pyBuilt.files.some((f) => f.endsWith("analytics.py")));
+
+    // If python3 / python is available on PATH, actually execute the generated Python!
+    let pyExe: string | null = null;
+    for (const cand of ["python", "python3"]) {
+      try {
+        execFileSync(cand, ["--version"], { stdio: "pipe" });
+        pyExe = cand;
+        break;
+      } catch {
+        // try next
+      }
+    }
+    if (pyExe) {
+      const pyResult = execFileSync(
+        pyExe,
+        [
+          "-c",
+          `import sys, json; sys.path.insert(0, ${JSON.stringify(pyOut)}); import analytics; print(json.dumps({"ids": analytics.top_order_ids([{"id":"a","total":10},{"id":"b","total":50},{"id":"c","total":30}], 20), "sum": analytics.sum_inclusive(10)}))`,
+        ],
+        { encoding: "utf8" }
+      ).trim();
+      assert.deepEqual(JSON.parse(pyResult), { ids: ["b", "c"], sum: 55 });
+    }
+  });
+});

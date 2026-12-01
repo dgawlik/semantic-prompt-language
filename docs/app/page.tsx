@@ -3,29 +3,49 @@ import { ArrowRight, Github, Play } from "lucide-react";
 import { CodeBlock } from "@/components/CodeBlock";
 import { PipelineDiagram, RuntimeSecurityDiagram } from "@/components/Diagrams";
 
-const PROSE_WALKTHROUGH = `Take a refund ticket input (id: int, text: string) and keep a persistent counter approved_count starting at 0.
-Use classifier_default to classify the ticket as "approve" or "reject" with min_confidence 0.8.
-- If below 0.8 (null), return "manual_review".
-- If "approve", increment approved_count and ask default to write a brief 1-sentence approval reply.
-- If "reject", return "rejected".`;
+const PROSE_WALKTHROUGH = `[workflow]
+output = "ticket.spl"
+prompt = """
+Classify a refund ticket ({ id: Int, text: Str }) using classifier_default
+as "approve" or "reject" with min_confidence 0.8.
+- If uncertain (null), return "manual_review".
+- If "approve", ask default for a brief 1-sentence approval reply.
+- If "reject", return "rejected".
+"""
 
-const CATALOG_WALKTHROUGH = `[models]
+[workflow.inputs]
+ticket = { id = 1042, text = "Charged twice on my April statement" }`;
+
+const CATALOG_WALKTHROUGH = `[package]
+name = "refund_triage"
+version = "0.1.0"
+spl_version = "5"
+
+[models]
 default = "gpt-6-luna"
 
 [decisions]
-classifier_default = "gpt-4.1-mini"`;
+classifier_default = "gpt-4.1-mini"
 
-const CLI_WALKTHROUGH = `# Translate natural language -> verified SPL source (streams live colorized SPL)
-spl translate ticket.txt -c catalog.toml -o ticket.spl
+[dependencies]
+text_clean = { path = "../text_clean" }   # pure — 0 capabilities by default`;
 
-# Audit source SHA-256, exact capabilities, inputs, and durable state before running
-spl inspect ticket.spl -c catalog.toml
+const CLI_WALKTHROUGH = `# 1. Translate directly from a self-contained spl.toml / catalog.toml
+spl translate spl.toml
 
-# Interpret the checked AST directly in Node.js with transactional state & trace recording
-spl run ticket.spl -c catalog.toml -i ticket_inputs.json -s state.json --commit-state --trace-out trace.json
+# 2. Audit dependency capabilities & inspect SHA-256 + lock_sha256
+spl audit
+spl inspect ticket.spl -c spl.toml
 
-# Verify byte-identical execution offline (0 API calls; traps on REPLAY_DIVERGENCE)
-spl replay ticket.spl -c catalog.toml --trace trace.json --strict`;
+# 3. Run interactively (module function menu + JSON / @file args) or call directly
+spl run ticket.spl spl.toml --fn triage_ticket --arg ticket=@./ticket.json --trace-out trace.json
+
+# 4. Verify byte-identical execution offline (0 API calls; traps on REPLAY_DIVERGENCE)
+spl replay ticket.spl -c spl.toml --trace trace.json --strict
+
+# 5. Transpile verified SPL + linked dependencies into standalone TypeScript or Python
+spl build . --target ts -o dist/ts
+spl build . --target py -o dist/py`;
 
 const QUICKSTART_CLI = `git clone https://github.com/dgawlik/semantic-prompt-language.git
 cd semantic-prompt-language
@@ -84,18 +104,18 @@ const FEATURES = [
   },
   {
     num: "04",
-    title: "Restricted Capabilities by Default",
-    body: "Everything omitted from catalog.toml is denied: argv-only shell.run (execFile, shell: false), SSRF-protected web.fetch, typed JS tools (--js-tools), and external stdio/HTTP MCP servers (--mcp-config).",
+    title: "Capability-Audited Packaging",
+    body: "Share modules with pub/use and spl.toml. Every dependency defaults to pure (0 capabilities) unless explicitly granted & remapped, verified statically by spl audit and pinned in spl.lock.",
   },
   {
     num: "05",
-    title: "Transactional State & WAL Recovery",
-    body: "Persistent state variables commit atomically only on clean return from main and roll back completely on any trap. Append-only WAL logs (--wal) resume crashed runs mid-flight.",
+    title: "Dual-Target TS & Python Build",
+    body: "Compile verified SPL modules and linked dependencies into standalone TypeScript (package.json + tsconfig) or Python 3.10+ (pyproject.toml + TypedDict) via spl build --target ts|py.",
   },
   {
     num: "06",
-    title: "Strict Replay & Logical Limits",
-    body: "Recorded runs replay offline with zero live calls and trap with uncatchable REPLAY_DIVERGENCE on any mismatch. Checked i64, finite f64, and integer step/memory budgets prevent runaway loops.",
+    title: "Strict Replay, WAL & Logical Limits",
+    body: "Recorded runs include lock_sha256, replay offline with zero live calls, commit durable state atomically, and trap with uncatchable REPLAY_DIVERGENCE or LIMIT_EXCEEDED on violations.",
   },
 ];
 
@@ -155,14 +175,21 @@ export default function LandingPage() {
               Open Live Playground
               <ArrowRight className="h-4 w-4" />
             </Link>
+            <Link
+              href="/docs"
+              className="inline-flex items-center gap-2 border border-neutral-950 bg-white px-6 py-3.5 font-mono text-xs font-bold uppercase tracking-wider text-neutral-950 transition hover:bg-neutral-950 hover:text-white"
+            >
+              Read Docs
+              <ArrowRight className="h-4 w-4" />
+            </Link>
             <a
               href="https://github.com/dgawlik/semantic-prompt-language"
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-2 border border-neutral-950 bg-white px-6 py-3.5 font-mono text-xs font-bold uppercase tracking-wider text-neutral-950 transition hover:bg-neutral-950 hover:text-white"
+              className="inline-flex items-center gap-2 border border-neutral-300 bg-white px-5 py-3.5 font-mono text-xs font-bold uppercase tracking-wider text-neutral-700 transition hover:border-neutral-950 hover:text-neutral-950"
             >
               <Github className="h-4 w-4" />
-              View on GitHub
+              GitHub
             </a>
             <a
               href="https://github.com/dgawlik/semantic-prompt-language/blob/main/SPEC.md"
@@ -285,11 +312,11 @@ export default function LandingPage() {
 
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
           <div className="space-y-5 lg:col-span-5">
-            <CodeBlock code={PROSE_WALKTHROUGH} language="text" title="1. ticket.txt (Natural Language)" />
-            <CodeBlock code={CATALOG_WALKTHROUGH} language="toml" title="2. catalog.toml (Minimal Permissions)" />
+            <CodeBlock code={PROSE_WALKTHROUGH} language="toml" title="1. [workflow] Embedded Prompt & Inputs" />
+            <CodeBlock code={CATALOG_WALKTHROUGH} language="toml" title="2. spl.toml (Permissions & Dependencies)" />
           </div>
           <div className="lg:col-span-7">
-            <CodeBlock code={CLI_WALKTHROUGH} language="bash" title="3. Translate, Inspect, Run & Strict Replay" />
+            <CodeBlock code={CLI_WALKTHROUGH} language="bash" title="3. Translate, Audit, Run, Replay & Build" />
           </div>
         </div>
       </section>

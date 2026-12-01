@@ -4,32 +4,35 @@
 
 You write plain-English workflow instructions + a compact `catalog.toml` declaring what models, folders, web domains, commands, or tools the workflow may use. The `spl` CLI translates your prose via **catalog-specialized OpenAI Lark CFG constrained decoding** and a **bounded check-repair loop** (streamed live with ANSI syntax coloring) into statically verified `.spl` source, then interprets its checked AST directly in Node.js while pushing model calls down to typed leaf effects (`model.decide` and `model.ask<T>`).
 
-See [SPEC.md](./SPEC.md) for the language specification and [docs-md/catalog.md](./docs-md/catalog.md) for the complete catalog configuration reference.
+See [NEW-LARK-SPEC.md](./NEW-LARK-SPEC.md) and [SPEC.md](./SPEC.md) for the language specification and [docs-md/catalog.md](./docs-md/catalog.md) for the complete `spl.toml` / `catalog.toml` reference.
 
 ---
 
 ## Architecture & Guarantees
 
 ```text
-Natural-language prose (.txt) + catalog.toml
-   │  spl translate: Catalog-specialized OpenAI Lark CFG decoding + live syntax-colored stream
-   │                 + static type/capability checker + bounded check-repair loop
+Natural-language prose (.txt) + spl.toml / catalog.toml (with optional [dependencies] & [workflow])
+   │  spl translate: Catalog- & dependency-locked OpenAI Lark CFG decoding + live syntax-colored stream
+   │                 + multi-module linker + static type/capability checker + bounded check-repair loop
    ▼
-Verified SPL v5 Source (.spl)
+Verified SPL v5 Module (.spl) + Content-Addressed Lockfile (spl.lock)
    │  ═══════════════ DETERMINISM BOUNDARY ═══════════════
-   │  spl run: Direct Node.js AST Interpreter + sandboxed effects + WAL + transactional state
-   ▼
-Result + Atomic Durable State Commit + Normative Trace (.json)
-   │  spl replay --strict: 0-API-call offline verification
-   ▼
-Byte-identical Normative Trace (or REPLAY_DIVERGENCE trap)
+   ├──► spl run:   Direct Node.js AST Interpreter + interactive module menu + sandboxed effects + WAL
+   │       ▼
+   │    Result + Atomic Durable State Commit + Normative Trace (.json, with lock_sha256)
+   │       │  spl replay --strict: 0-API-call offline verification
+   │       ▼
+   │    Byte-identical Normative Trace (or REPLAY_DIVERGENCE trap)
+   │
+   └──► spl build --target ts|py: Dual-Target Transpiler -> standalone TypeScript or Python package
 ```
 
-- **Runtime owns control flow:** Branching, exhaustive `switch`, `while`/`for` loops, recursion, `try`/`catch`, `try?`, checked 64-bit `int`, finite `float`, and data transforms execute deterministically inside the AST interpreter.
+- **Runtime owns control flow:** Named modules (`module <name>;`), `pub`/`use` imports, pipes (`|>`), lambdas (`(x) => expr`), ranges (`0..n`, `1..=n`), `loop {}`, `while`/`for`, exhaustive `switch`, `async`/`await`, `try`/`catch`, `try?`, checked 64-bit `Int`, finite `Float`, and orthogonal stdlib (`seq`, `rec`, `str`, `json`, `math`, `sys`) execute deterministically inside the AST interpreter.
 - **Models are typed leaf data effects:**
-  - `model.decide`: Closed-set judgment via OpenAI logprob-scored softmax classifier with optional `min_confidence` thresholds and full probability vectors in the trace.
-  - `model.ask<T>`: Plain text or strict JSON-Schema-constrained generation via OpenAI Responses API, runtime-validated against `T`.
-- **Auditable `.spl` artifacts & strict offline replay:** Once translated to `.spl`, identical `(source, catalog, inputs, initial_state, limits, effect_log)` always reproduces the identical output, state commit, and normative trace.
+  - `await model.decide`: Closed-set judgment via OpenAI logprob-scored softmax classifier with optional `min_confidence` thresholds and full probability vectors in the trace.
+  - `await model.ask[T]`: Plain text or strict JSON-Schema-constrained generation via OpenAI Responses API, runtime-validated against `T`.
+- **Capability-audited packages & strict offline replay:** Dependencies default to **pure (0 capabilities)** unless explicitly granted/remapped in `spl.toml`, verified statically before linking, and pinned by SHA-256 in `spl.lock` (`lock_sha256` recorded on every trace).
+- **Dual-target transpilation:** Compile any verified `.spl` module or package (including linked dependencies) into standalone TypeScript (`--target ts`) or Python 3.10+ (`--target py`) with zero external runtime dependencies.
 - **Transactional durable state:** `state` variables commit atomically only on clean exit and roll back on any trap.
 
 ---
@@ -326,17 +329,24 @@ spl run triage.spl -c catalog.toml --mcp-config mcp_servers.json --inputs inputs
 spl init
 ```
 
-Creates a minimal starter `catalog.toml` and `workflow.txt` in the current directory. When `./catalog.toml` exists, `-c` is optional—the CLI detects it automatically.
+Creates a self-contained starter `catalog.toml` (with embedded `[workflow]` prompt, output path, and `[workflow.inputs]`) in the current directory. When `./catalog.toml` exists, `-c` is optional—the CLI detects it automatically.
 
 ### 2. Translate Natural Language to Verified SPL (`spl translate`)
 
+With `[workflow]` embedded in `catalog.toml` (`prompt`, `output`, and optional `[workflow.inputs]`), you only need to pass the TOML file (or omit it entirely when `./catalog.toml` is in the current directory):
+
 ```bash
-spl translate examples/security_review.txt \
-  -c examples/security_review.catalog.toml \
+# Single-file TOML translation (reads prompt, catalog, inputs context, and writes workflow.output)
+spl translate examples/security_review/catalog.toml
+
+# Or translate a standalone prose file with an explicit catalog and output path
+spl translate examples/security_review/workflow.txt \
+  -c examples/security_review/catalog.toml \
   -m gpt-6-luna \
   -o security_review.spl
 ```
 
+- **Self-contained `[workflow]` TOML:** Put `prompt`, `output` (resolved relative to the `.toml` file), and `[workflow.inputs]` directly inside `catalog.toml`—these fields never affect `catalog_sha256`. CLI flags (`-o`, `-m`, `--max-attempts`, `--temperature`, `-i`, `--arg`) always override embedded values.
 - **Live colorized streaming:** Generated SPL code streams live to `stderr` with line numbers, pretty indentation, and ANSI syntax coloring (disable with `--no-stream` or `-q`).
 - **Bounded check-repair loop:** If the static checker catches any type, nullability, or capability error, structured diagnostics are automatically fed back to the model up to `--max-attempts` (default `3`).
 - **Stdin support:** Pipe prose directly with `-`:
@@ -383,9 +393,9 @@ Create a JSON object whose top-level keys match the declared `input` names:
 spl run ticket.spl -c catalog.toml -i ticket_inputs.json
 ```
 
-#### Option B: Typed `--arg key=value` Flags (Repeatable) — *Best for primitives & quick overrides*
+#### Option B: Typed `--arg key=value` Flags & `@file` Loading (Repeatable) — *Best for primitives, quick overrides & file payloads*
 
-Values are **automatically coerced** using the program's declared `input` types (no JSON quoting needed for strings, ints, floats, bools, or `null`):
+Values are **automatically coerced** using the program's declared `input` or function parameter types (no JSON quoting needed for strings, ints, floats, bools, or `null`). Prefix any value with `@<path>` to load plain text (for `Str`/`Json`) or JSON (for structured types) directly from a file (use `@@...` for a literal leading `@`):
 
 ```bash
 # Strings, integers, floats, booleans, and null
@@ -394,10 +404,25 @@ spl run routing.spl -c catalog.toml \
   --arg refund_cents=4500 \
   --arg reason="Duplicate invoice"
 
+# Load plain text or JSON directly from a file via @prefix
+spl run analyzer.spl -c spl.toml --fn summarize --arg document=@./notes.txt
+
 # Override a single field from a base JSON fixture
 spl run research.spl -c catalog.toml \
   -i research_inputs.json \
   --arg out_file="custom_report.md"
+```
+
+#### Named Modules & Interactive Function Menu
+
+When running a named module (`module <name>;` with one or more functions) without `--fn`, `spl run` opens an interactive menu listing each function signature and prompts for its arguments (accepting JSON, plain text, defaults from `[workflow.inputs]`, or `@<file>`):
+
+```bash
+# Interactive menu: choose function & enter args (JSON, plain text, or @file)
+spl run examples/recipe/workflow.spl examples/recipe/catalog.toml
+
+# Non-interactive direct function call
+spl run examples/recipe/workflow.spl examples/recipe/catalog.toml --fn generate_recipe --arg dish="Ramen"
 ```
 
 #### Option C: Inline JSON Object (`--input-json`)
@@ -464,6 +489,174 @@ spl replay ticket.spl \
 
 ---
 
+## Packaging & Capability-Audited Package Manager
+
+SPL v5 treats packages as **capability-audited, content-addressed libraries**. A single `spl.toml` manifest combines package metadata, exported modules, dependencies (with explicit capability grants), your Signature Catalog, and optional `[workflow]` settings. When present, `./spl.toml` is auto-discovered before `./catalog.toml` and `./catalog.json`.
+
+### 1. Exporting & Importing Modules (`pub` & `use`)
+
+Mark types and functions `pub` in library modules to expose them to consumers; non-`pub` symbols stay private (`E_PRIVATE_SYMBOL` if imported):
+
+```spl
+// packages/math_utils/src/stats.spl
+module stats;
+
+pub type ScoreBox = { raw: Int, clamped: Int };
+
+fn secret_offset() -> Int {
+  return 10;
+}
+
+pub fn clamp_score(x: Int) -> ScoreBox {
+  let c = math.clamp(x + secret_offset(), 0, 100);
+  return #{ raw: x, clamped: c };
+}
+```
+
+Import exported symbols in a consumer module using `use`:
+
+```spl
+// app.spl
+module app;
+use math_utils::{ clamp_score, ScoreBox };   // or: use math_utils::clamp_score;
+
+pub fn score_many(xs: List[Int]) -> List[ScoreBox] {
+  return xs |> seq.map((x) => clamp_score(x));
+}
+```
+
+When translating with `spl translate`, the Lark CFG automatically locks `use` declarations strictly to the `pub` symbols exported by your installed dependencies so the LLM can call library functions safely without hallucinating names.
+
+### 2. Package Manifest (`spl.toml`) & Capability Attenuation
+
+Every dependency receives **zero capabilities by default (pure computation only)**. If a dependency needs model, decision, FS, web, shell, JS tool, or MCP access, you must explicitly grant it under `[dependencies.<name>.grant]`. Grants can **never** exceed the host catalog (attempting privilege escalation fails with a `Capability grant error`) and can **remap** profile/root names:
+
+```toml
+[package]
+name = "invoice_pipeline"
+version = "0.1.0"
+spl_version = "5"
+
+[models]
+fast = "gpt-4.1-mini"
+
+[fs]
+workspace = "read"
+
+[dependencies]
+# Pure dependency — 0 capabilities granted (cannot touch fs, web, shell, or models)
+math_utils = { path = "../math_utils" }
+text_clean = { version = "1.2.3", registry = "./registry" }
+git_helper = { git = "https://github.com/org/spl-helper.git", tag = "v1.0.0" }
+
+# Effectful dependency — explicitly granted & remapped to host's "fast" model profile
+[dependencies.summarizer]
+path = "../summarizer"
+
+[dependencies.summarizer.grant.models]
+extractor = "fast"        # dependency's "extractor" profile executes on host's "fast" profile
+
+[dependencies.summarizer.grant.fs]
+workspace = "read"        # strict subset of host's [fs].workspace permissions
+```
+
+### 3. Package Manager Commands & Lockfile (`spl.lock`)
+
+Dependencies are fetched into `~/.spl/cache` (override with `SPL_CACHE_DIR`), statically type- and capability-checked against their attenuated catalogs, and pinned in canonical `spl.lock` (with `lock_sha256` automatically recorded on `spl run` traces):
+
+```bash
+# Add local path, git, or sparse-registry dependencies (auto-audits & updates spl.lock)
+spl add math_utils --path ../math_utils
+spl add helper --git https://github.com/org/spl-helper.git --tag v1.0.0
+spl add text_clean@1.2.3 --registry ./my-registry
+
+# Install & verify dependencies from spl.toml / spl.lock
+spl install
+spl install --frozen                # CI mode: fail if spl.lock is missing or any sha256 diverges
+
+# Refresh lockfile or remove a dependency
+spl update
+spl remove text_clean
+
+# Audit the statically verified capability tree of all dependencies
+spl audit
+spl audit --json
+```
+
+Example `spl audit` output:
+
+```text
+invoice_pipeline v0.1.0
+├── math_utils v1.0.0  [pure — 0 capabilities]
+└── summarizer v0.2.0  [model:extractor] (remapped: model:extractor->fast)
+lock_sha256: 9f4c...
+```
+
+### 4. Packing & Publishing to a Sparse Registry (`.splpkg`)
+
+SPL ships a Cargo-style sparse registry protocol that works with **either a local directory** (great for offline, monorepo, or CI artifact registries) **or an HTTP server** (`PUT /packages/<name>-<version>.splpkg`, `POST /index/<name>.json`):
+
+```bash
+# Create a deterministic, SHA-256-verified gzipped .splpkg archive
+spl pack                                  # writes ./dist/<name>-<version>.splpkg
+spl pack ./packages/text_clean -o out.splpkg
+
+# Publish directly to a local directory or HTTP sparse registry (or set $SPL_REGISTRY)
+spl publish ./packages/text_clean --registry ./my-registry
+spl publish ./packages/text_clean --registry https://registry.example.com
+```
+
+---
+
+## Dual-Target Transpilation (`spl build --target ts|py`)
+
+Once an SPL module or package is verified, compile it directly into standalone, human-readable **TypeScript** or **Python 3.10+** (with all linked dependencies bundled and a minimal inline runtime shim—zero external runtime dependencies):
+
+```bash
+# Transpile a package directory (or spl.toml) into a ready-to-build TypeScript npm package
+spl build . --target ts -o dist/ts
+# Emits: dist/ts/package.json, dist/ts/tsconfig.json, dist/ts/src/index.ts, dist/ts/src/<module>.ts
+
+# Transpile into a ready-to-install Python 3.10+ package (TypedDict + asyncio)
+spl build . --target py -o dist/py
+# Emits: dist/py/pyproject.toml, dist/py/<pkg>/__init__.py, dist/py/<pkg>/<module>.py
+
+# Or transpile a single .spl file directly
+spl build src/analytics.spl --target ts -o out_ts
+spl build src/analytics.spl --target py -o out_py
+```
+
+### 1:1 Language Mapping (`NEW-LARK-SPEC` → TS & Python)
+
+| SPL Construct | TypeScript (`--target ts`) | Python (`--target py`) |
+|---|---|---|
+| `pub type Order = { id: Str, total: Int };` | `export interface Order { id: string; total: number; }` | `class Order(TypedDict): id: str; total: int` |
+| `List[T]`, `Map[Str, T]`, `T?` | `T[]`, `Record<string, T>`, `T \| null` | `list[T]`, `dict[str, T]`, `T \| None` |
+| `pub fn f(...) -> R` / `pub async fn` | `export function f(...): R` / `export async function` | `def f(...) -> R:` / `async def f(...) -> R:` |
+| `xs \|> seq.filter((o) => o.total >= 20)` | `seq.filter(xs, ((o) => (o.total >= 20)))` | `_spl_seq.filter(xs, (lambda o: (_spl_get(o, "total") >= 20)))` |
+| `for i in 1..=n { ... }` / `loop { ... }` | `for (const i of _splRange(1, n, true))` / `while (true)` | `for i in range(1, (n) + 1):` / `while True:` |
+| `try? await expr` | `(await (async () => { try { return ... } catch { return null } })())` | `(await _spl_try_opt_async(...))` |
+
+### Running Effectful Transpiled Modules
+
+Pure modules run immediately in Node.js/browsers (TypeScript) or Python with no setup. If a compiled module uses catalog effects (`model.*`, `web.*`, `fs.*`, `shell.*`, `tool.*`, `mcp.*`), it exports `setSplHost(host)` (TypeScript) / `set_spl_host(host)` (Python) so your host application can wire its own runtime adapters:
+
+```ts
+// TypeScript consumer
+import { setSplHost, summarize_doc } from "./dist/ts/dist/index.js";
+setSplHost(myHostAdapter);
+const summary = await summarize_doc("...");
+```
+
+```python
+# Python consumer
+from my_pkg import set_spl_host, summarize_doc
+set_spl_host(my_host_adapter)
+summary = await summarize_doc("...")
+```
+
+---
+
 ## VS Code Extension & Docs Website
 
 - **VS Code Syntax Highlighting (`.spl`):**
@@ -473,7 +666,7 @@ spl replay ticket.spl \
   ```
 - **Interactive Documentation & Playground Website (`docs/` — Next.js + Vercel):**
   ```bash
-  npm --prefix docs run dev   # http://localhost:3000
+  npm --prefix docs run dev   # http://localhost:3000 (Overview, /docs, /playground)
   ```
   Deploy to Vercel by pointing the project's Root Directory to `docs` (optionally set `OPENAI_API_KEY` in Vercel Environment Variables for server-side Live CFG mode).
 
@@ -485,9 +678,17 @@ Run `spl <command> --help` for detailed flags and examples.
 
 | Command | Summary |
 |---|---|
-| `spl init [dir] [--force]` | Scaffold starter `catalog.toml` and `workflow.txt` |
-| `spl translate <prose.txt\|-> [-c cat.toml] [-m model] [--temperature n] [--max-attempts 3] [-o out.spl] [--no-stream]` | Translate natural language to verified `.spl` source via catalog-specialized OpenAI Lark CFG + live syntax-colored streaming |
-| `spl inspect <file.spl> [-c cat.toml] [--json]` | Audit source SHA-256, catalog digest, capabilities, inputs, state, and functions |
-| `spl check <file.spl\|-> [-c cat.toml]` | Parse and statically type/capability-check an `.spl` file without executing |
-| `spl run <file.spl\|.txt> [-c cat.toml] [-i inputs.json] [--arg k=v]... [-s state.json] [--commit-state] [--mount root=dir]... [--js-tools mod.mjs] [--mcp-config file.json] [--mcp-module mod.mjs] [--wal wal.jsonl] [--trace-out trace.json] [--json\|--result-only]` | Directly interpret `.spl` AST (or auto-translate `.txt`) in Node.js |
-| `spl replay <file.spl> [-c cat.toml] -t <trace.json> [--strict] [--wal wal.jsonl]` | Strictly verify a trace offline or resume from a WAL |
+| `spl init [dir] [--force]` | Scaffold starter self-contained `catalog.toml` with embedded `[workflow]` |
+| `spl translate [spl.toml\|catalog.toml\|prose.txt\|-] [-c cat.toml] [-m model] [--temperature n] [--max-attempts 3] [-o out.spl] [--no-stream]` | Translate a workflow `.toml` (or prose) into a verified `.spl` named module via catalog- & dependency-locked OpenAI Lark CFG |
+| `spl inspect <file.spl> [-c spl.toml] [--json]` | Audit source SHA-256, catalog digest, `lock_sha256`, capabilities, inputs, state, and functions |
+| `spl check <file.spl\|-> [-c spl.toml]` | Parse, link dependencies, and statically type/capability-check an `.spl` file without executing |
+| `spl run <file.spl\|spl.toml\|.txt> [spl.toml] [--fn name] [-i inputs.json] [--arg k=v\|@file]... [-s state.json] [--commit-state] [--mount root=dir]... [--js-tools mod.mjs] [--mcp-config file.json] [--wal wal.jsonl] [--trace-out trace.json] [--json\|--result-only]` | Interpret `.spl` AST in Node.js (opens interactive function menu for named modules when `--fn` is omitted) |
+| `spl replay <file.spl> [-c spl.toml] -t <trace.json> [--strict] [--wal wal.jsonl]` | Strictly verify a trace offline or resume from a WAL |
+| `spl add <name[@version]> [--path dir \| --git url [--tag\|--rev\|--branch] \| --registry dir\|url]` | Add a dependency to `spl.toml` (defaults to pure), audit capabilities, and update `spl.lock` |
+| `spl remove <name>` | Remove a dependency (and its `[dependencies.<name>.grant]` tables) from `spl.toml` and update `spl.lock` |
+| `spl install [--frozen] [--registry dir\|url]` | Fetch, cache (`~/.spl/cache`), statically audit capabilities, and verify/write `spl.lock` |
+| `spl update [name] [--registry dir\|url]` | Re-resolve dependencies, re-audit capabilities, and refresh `spl.lock` |
+| `spl audit [dir\|spl.toml] [--registry dir\|url] [--json]` | Statically verify capability attenuation across all dependencies and display the capability tree |
+| `spl pack [dir] [-o out.splpkg]` | Pack an SPL package into a deterministic, SHA-256-verified `.splpkg` archive |
+| `spl publish [dir] --registry <dir\|url>` | Pack and publish a `.splpkg` archive to a local or HTTP sparse registry |
+| `spl build <file.spl\|dir\|spl.toml> --target <ts\|py> [-o out_dir] [--registry dir\|url]` | Transpile an SPL file or package (with linked dependencies) into standalone TypeScript or Python |

@@ -1,3 +1,13 @@
+[workflow]
+output = "workflow.spl"
+prompt = """
+User will give you a string with wanted recipe.
+Generate this recipe in steps and with ingredients.
+"""
+
+[workflow.inputs]
+wanted_recipe = "chocolate cake"
+
 [models]
 default = "gpt-6.1-terra"
 

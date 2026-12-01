@@ -1,7 +1,12 @@
 const SPL_KEYWORDS = new Set([
+  "module",
+  "use",
+  "pub",
   "type",
   "input",
   "state",
+  "async",
+  "await",
   "fn",
   "let",
   "mut",
@@ -11,6 +16,7 @@ const SPL_KEYWORDS = new Set([
   "case",
   "default",
   "while",
+  "loop",
   "for",
   "in",
   "break",
@@ -19,12 +25,33 @@ const SPL_KEYWORDS = new Set([
   "try",
   "catch",
   "as",
+  "and",
+  "or",
 ]);
 
-const SPL_TYPES = new Set(["bool", "int", "float", "string", "json", "void", "Error", "list", "map"]);
+const SPL_TYPES = new Set([
+  "bool",
+  "int",
+  "float",
+  "string",
+  "json",
+  "void",
+  "Error",
+  "list",
+  "map",
+  "Bool",
+  "Int",
+  "Float",
+  "Str",
+  "Json",
+  "Void",
+  "Null",
+  "List",
+  "Map",
+]);
 const SPL_CONSTANTS = new Set(["true", "false", "null"]);
 const SPL_EFFECT_NS = new Set(["model", "web", "fs", "shell", "tool", "mcp"]);
-const SPL_BUILTINS = new Set(["str", "list", "map", "math", "json", "len", "log"]);
+const SPL_BUILTINS = new Set(["seq", "rec", "str", "list", "map", "math", "json", "sys", "len", "log"]);
 
 const GUTTER_VISIBLE_WIDTH = 8; // "│   1 │ "
 
@@ -33,7 +60,7 @@ function ansi(enabled: boolean, code: string, text: string): string {
 }
 
 const TOKEN_RX =
-  /(\/\/.*$|`(?:\\.|[^`])*`|"(?:\\.|[^"\\])*"|\b(?:model|web|fs|shell|tool|mcp)\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?|\b(?:str|list|map|math|json)\.[A-Za-z_][A-Za-z0-9_]*|\b0[xX][0-9a-fA-F_]+\b|\b\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b|\?\?|\?\.\[|\?\.|->|>>>|<<|>>|==|!=|<=|>=|&&|\|\|)/g;
+  /(\/\/.*$|`(?:\\.|[^`])*`|"(?:\\.|[^"\\])*"|\b(?:model|web|fs|shell|tool|mcp)\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?|\b(?:seq|rec|str|list|map|math|json|sys)\.[A-Za-z_][A-Za-z0-9_]*|\b0[xX][0-9a-fA-F_]+\b|\b\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b|\?\?|\?\.\[|\?\.|\|>|=>|\.\.=|\.\.|#\{|::|->|>>>|<<|>>|==|!=|<=|>=|&&|\|\|)/g;
 
 /**
  * Syntax-highlight a single line of SPL v5 source using ANSI escape codes.
@@ -70,7 +97,17 @@ export function highlightSplLine(line: string, useColor: boolean): string {
       out += ansi(true, "93", word);
     } else if (/^[A-Z][A-Za-z0-9_]*$/.test(word)) {
       out += ansi(true, "93", word);
-    } else if (word === "??" || word === "?." || word === "?.[" || word === "->") {
+    } else if (
+      word === "??" ||
+      word === "?." ||
+      word === "?.[" ||
+      word === "->" ||
+      word === "|>" ||
+      word === "=>" ||
+      word === ".." ||
+      word === "..=" ||
+      word === "#{"
+    ) {
       out += ansi(true, "95", word);
     } else {
       out += word;
@@ -203,13 +240,16 @@ export class StreamingSplPrinter {
 
       if (ch === "{") {
         const trimmed = this.currentLine.trimEnd();
+        const isHashRecord = trimmed.endsWith("#");
         const isBlockBrace =
+          !isHashRecord &&
           this.parenDepth === 0 &&
           (trimmed.endsWith(")") ||
             trimmed.endsWith("else") ||
             trimmed.endsWith("try") ||
+            trimmed.endsWith("loop") ||
             trimmed.endsWith(":") ||
-            /\b(fn|if|else|switch|while|for|try|catch)\b/.test(trimmed));
+            /\b(fn|if|else|switch|while|loop|for|try|catch)\b/.test(trimmed));
         this.writeChar(ch);
         this.braceDepth++;
         if (isBlockBrace) {
@@ -460,13 +500,16 @@ export function formatSplSource(source: string): string {
 
     if (ch === "{") {
       const trimmed = currentLine.trimEnd();
+      const isHashRecord = trimmed.endsWith("#");
       const isBlockBrace =
+        !isHashRecord &&
         parenDepth === 0 &&
         (trimmed.endsWith(")") ||
           trimmed.endsWith("else") ||
           trimmed.endsWith("try") ||
+          trimmed.endsWith("loop") ||
           trimmed.endsWith(":") ||
-          /\b(fn|if|else|switch|while|for|try|catch)\b/.test(trimmed));
+          /\b(fn|if|else|switch|while|loop|for|try|catch)\b/.test(trimmed));
       writeChar(ch);
       braceDepth++;
       if (isBlockBrace) {

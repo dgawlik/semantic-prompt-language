@@ -183,13 +183,23 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
       assert.equal(identRx.test(valid), true, `IDENT regex must accept valid identifier '${valid}'`);
     }
 
-    // Structural CFG hardening checks
+    // Structural CFG hardening checks (NEW-LARK-SPEC)
     const postfixBlock = /postfix_op:[\s\S]*?\n\n/.exec(fileGrammar)?.[0] ?? "";
     assert.ok(!postfixBlock.includes('"("'), "postfix_op must not allow arbitrary method calls");
     assert.ok(fileGrammar.includes("builtin_call:"));
-    assert.ok(fileGrammar.includes('list" "." "sort_by" "(" expr "," STRING "," ("\\"asc\\"" | "\\"desc\\"") ")"'));
+    assert.ok(fileGrammar.includes("pipe_builtin_call:"));
+    assert.ok(fileGrammar.includes('pipe_expr: coalesce_expr ("|>" pipe_target)*'));
+    assert.ok(fileGrammar.includes('range_expr: shift_expr (("..=" | "..") shift_expr)?'));
+    assert.ok(fileGrammar.includes('loop_ctrl_stmt: "loop" loop_block'));
+    assert.ok(fileGrammar.includes('fn_decl: "pub"? "async"? "fn" IDENT "(" param_list? ")" "->" type_expr block'));
+    assert.ok(fileGrammar.includes('type_decl: "pub"? "type" IDENT "=" type_expr ";"'));
+    assert.ok(fileGrammar.includes("use_decl:"));
+    assert.ok(fileGrammar.includes('unary_expr: "await" unary_expr'));
+    assert.ok(fileGrammar.includes('record_lit: "#{" record_entry_list? "}"'));
+    assert.ok(fileGrammar.includes('"List" "[" type_expr "]"'));
+    assert.ok(fileGrammar.includes('"Map" "[" "Str" "," type_expr "]"'));
     assert.ok(fileGrammar.includes("typed_empty_ctor:"));
-    assert.ok(fileGrammar.includes('main_fn_decl: "fn" "main" "(" ")" "->" type_expr block'));
+    assert.ok(fileGrammar.includes('main_fn_decl: "async"? "fn" "main" "(" ")" "->" type_expr block'));
     assert.ok(fileGrammar.includes("str_union_type: STRING (\"|\" STRING)+ \"?\"?"));
     assert.ok(fileGrammar.includes("strict_type_expr:"));
     assert.ok(fileGrammar.includes('input_decl: "input" IDENT ":" type_expr ("=" pure_expr)? ";"'));
@@ -263,9 +273,9 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
     assert.ok(!/^\?/m.test(specialized));
     assert.ok(!/\s->\s[a-z_]+$/m.test(specialized));
 
-    // Exact model & decision profiles locked, separating strict vs non-strict model.ask
-    assert.ok(specialized.includes('"model" "." "ask" "<" strict_type_expr ">" "(" ("\\"default\\"" | "\\"fast\\"")'));
-    assert.ok(specialized.includes('"model" "." "ask" "<" type_expr ">" "(" ("\\"loose\\"")'));
+    // Exact model & decision profiles locked with NEW-LARK-SPEC bracket generics, separating strict vs non-strict model.ask
+    assert.ok(specialized.includes('"model" "." "ask" "[" strict_type_expr "]" "(" ("\\"default\\"" | "\\"fast\\"")'));
+    assert.ok(specialized.includes('"model" "." "ask" "[" type_expr "]" "(" ("\\"loose\\"")'));
     assert.ok(specialized.includes('"\\"router\\""'));
     // web.search disabled -> omitted; web.fetch enabled -> included
     assert.ok(!specialized.includes("eff_web_search"));
@@ -273,21 +283,76 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
     // FS read-only workspace (including walk!) vs write-only output separated with exact arities
     assert.ok(specialized.includes('"fs" "." ("exists" | "list" | "read" | "stat" | "walk") "(" "\\"workspace\\"" "," expr ")"'));
     assert.ok(specialized.includes('"fs" "." ("append" | "write") "(" "\\"output\\"" "," expr "," expr ")"'));
-    // Shell, tool, and MCP names AND parameter keys locked from params_schema.properties
+    // Shell, tool, and MCP names AND parameter keys locked from params_schema.properties (using #{...})
     assert.ok(specialized.includes('"shell" "." "run" "(" "\\"git_show\\"" "," shell_args_0_git_show ")"'));
     assert.ok(specialized.includes('shell_args_0_git_show_entry: "rev" ":" expr | "rev"'));
     assert.ok(specialized.includes('"shell" "." "run" "(" "\\"git_status\\"" "," shell_args_1_git_status ")"'));
-    assert.ok(specialized.includes('shell_args_1_git_status: "{" "}" | IDENT'));
+    assert.ok(specialized.includes('shell_args_1_git_status: "#{" "}" | IDENT'));
     assert.ok(specialized.includes('"tool" "." "parse_csv" "(" tool_args_0_parse_csv ")"'));
     assert.ok(specialized.includes('tool_args_0_parse_csv_entry: "raw" ":" expr | "raw"'));
     assert.ok(specialized.includes('"mcp" "." "github" "." "list_issues" "(" mcp_args_0_github_list_issues ")"'));
     // "repo" allows record shorthand, whereas reserved keyword "state" requires explicit "state": expr
     assert.ok(specialized.includes('mcp_args_0_github_list_issues_entry: "repo" ":" expr | "repo" | "state" ":" expr'));
 
-    // Empty catalog produces clean grammar with no empty effect_expr rule
+    // Empty catalog produces clean grammar with no empty effect_expr rule and enforces named modules
     const emptyCfg = buildCatalogLarkGrammar(createEmptyCatalog());
     assert.ok(!emptyCfg.includes("effect_expr:"));
     assert.ok(emptyCfg.includes("try_expr:"));
+    assert.ok(emptyCfg.includes("program: module_decl module_header_decl* fn_decl+"));
+    assert.ok(emptyCfg.includes('module_decl: "module" IDENT ";"'));
+    assert.ok(!emptyCfg.includes("main_fn_decl:"));
+  });
+
+  it("parses and checks named modules with multiple functions and rejects top-level statements", async () => {
+    const modSrc = `
+      module text_math;
+
+      type Summary = { label: string, total: int };
+
+      fn add_pair(a: int, b: int) -> int {
+        return a + b;
+      }
+
+      fn summarize(label: string, items: list<int>) -> Summary {
+        let mut total = 0;
+        for (x in items) {
+          total = add_pair(total, x);
+        }
+        return { label, total };
+      }
+    `;
+
+    const checked = checkSource(modSrc, createEmptyCatalog());
+    assert.equal(checked.checked.moduleName, "text_math");
+    assert.deepStrictEqual(
+      checked.checked.functions.map((f) => f.name),
+      ["add_pair", "summarize"]
+    );
+
+    const t1 = await runProgram({ source: modSrc, entryFn: "add_pair", entryArgs: [19, 23] });
+    assert.equal(t1.result.status, "ok");
+    assert.equal(t1.module, "text_math");
+    assert.equal(t1.entry_fn, "add_pair");
+    assert.deepStrictEqual(t1.entry_args, { a: 19n, b: 23n });
+    assert.equal(t1.result.value, 42n);
+
+    const t2 = await runProgram({
+      source: modSrc,
+      entryFn: "summarize",
+      entryArgs: { label: "scores", items: [10, 20, 12] },
+    });
+    assert.equal(t2.result.status, "ok");
+    assert.deepStrictEqual(t2.result.value, { label: "scores", total: 42n });
+
+    // Named module cannot contain top-level statements or zero functions
+    assert.throws(
+      () => checkSource("module bad; let x = 1;", createEmptyCatalog()),
+      (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_MODULE_TOP_STMTS")
+    );
+    assert.throws(
+      () => checkSource("module empty; type T = int;", createEmptyCatalog()),
+      (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_MISSING_ENTRY")
+    );
   });
 
   it("parses record field shorthand and typed empty collection constructors", async () => {
@@ -317,6 +382,130 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
     assert.throws(
       () => parse("fn main() -> { return: int } { return { return }; }"),
       (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_PARSE_RECORD_KEY")
+    );
+  });
+
+  it("executes NEW-LARK-SPEC modules with pipes, lambdas, ranges, loop{}, async/await, and orthogonal stdlib", async () => {
+    const src = `
+      module analytics;
+
+      type Order = { id: Str, total: Float, status: Str };
+
+      fn top_paid_ids(raw_json: Str, min_total: Float) -> List[Str] {
+        let orders: List[Order] = json.parse(raw_json) as List[Order];
+        return orders
+          |> seq.filter((o) => o.status == "paid" and o.total >= min_total)
+          |> seq.sort_by((o) => -o.total)
+          |> seq.slice(0, 2)
+          |> seq.map((o) => o.id);
+      }
+
+      fn range_and_loop(n: Int) -> { sum_sq: Int, count: Int, tags: List[Str], clamped: Int } {
+        let sum_sq = 1..=n
+          |> seq.map((x) => math.pow(x, 2))
+          |> seq.reduce(0, (acc, x) => acc + x);
+
+        let mut i = 0;
+        let mut count = 0;
+        loop {
+          if i >= n {
+            break;
+          }
+          i = i + 1;
+          if i == 2 {
+            continue;
+          }
+          count = count + 1;
+        }
+
+        let mut m = Map[Str, Int]();
+        m = m |> rec.set("b", 2) |> rec.set("a", 1);
+        let tags = m |> rec.keys();
+        let clamped = math.clamp(sum_sq, 0, 20);
+        return #{ sum_sq, count, tags, clamped };
+      }
+
+      async fn helper_double(x: Int) -> Int {
+        await sys.sleep_ms(0);
+        return x * 2;
+      }
+
+      async fn run_async_pipeline(n: Int) -> List[Int] {
+        let mut out = List[Int]();
+        for i in 0..n {
+          let v = await helper_double(i);
+          out = seq.concat(out, [v]);
+        }
+        return out |> seq.unique();
+      }
+    `;
+
+    const ordersJson = JSON.stringify([
+      { id: "o1", total: 25.0, status: "paid" },
+      { id: "o2", total: 120.5, status: "pending" },
+      { id: "o3", total: 99.0, status: "paid" },
+      { id: "o4", total: 55.5, status: "paid" },
+    ]);
+
+    const t1 = await runProgram({
+      source: src,
+      entryFn: "top_paid_ids",
+      entryArgs: { raw_json: ordersJson, min_total: 30.0 },
+    });
+    assert.equal(t1.result.status, "ok");
+    assert.deepStrictEqual(t1.result.value, ["o3", "o4"]);
+
+    const t2 = await runProgram({
+      source: src,
+      entryFn: "range_and_loop",
+      entryArgs: [4],
+    });
+    assert.equal(t2.result.status, "ok");
+    assert.deepStrictEqual(t2.result.value, {
+      clamped: 20n,
+      count: 3n,
+      sum_sq: 30n, // 1 + 4 + 9 + 16
+      tags: ["a", "b"],
+    });
+
+    const t3 = await runProgram({
+      source: src,
+      entryFn: "run_async_pipeline",
+      entryArgs: [4],
+    });
+    assert.equal(t3.result.status, "ok");
+    assert.deepStrictEqual(t3.result.value, [0n, 2n, 4n, 6n]);
+
+    // Static async coloring checks
+    assert.throws(
+      () =>
+        checkSource(
+          `module bad1;
+           async fn f() -> Int { return 1; }
+           fn sync_caller() -> Int { return await f(); }`,
+          createEmptyCatalog()
+        ),
+      (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_AWAIT_OUTSIDE_ASYNC")
+    );
+    assert.throws(
+      () =>
+        checkSource(
+          `module bad2;
+           async fn f() -> Int { return 1; }
+           fn sync_caller() -> Int { return f(); }`,
+          createEmptyCatalog()
+        ),
+      (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_ASYNC_CALL_IN_SYNC")
+    );
+    assert.throws(
+      () =>
+        checkSource(
+          `module bad3;
+           async fn f() -> Int { return 1; }
+           async fn async_caller() -> Int { return f(); }`,
+          createEmptyCatalog()
+        ),
+      (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_MISSING_AWAIT")
     );
   });
 });

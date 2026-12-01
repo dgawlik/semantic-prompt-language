@@ -390,6 +390,10 @@ export interface TranslateOptions {
   catalog: SignatureCatalog;
   client: OpenAiClientLike;
   model: string;
+  inputs?: Record<string, unknown>;
+  importedModules?: Record<string, string[]>;
+  importedSignatures?: string[];
+  checkSourceFn?: (source: string) => CheckResult;
   maxAttempts?: number;
   temperature?: number;
   maxOutputTokens?: number;
@@ -412,7 +416,11 @@ export interface TranslateResult {
  */
 export async function translateProseToSpl(opts: TranslateOptions): Promise<TranslateResult> {
   const maxAttempts = opts.maxAttempts ?? 3;
-  const grammar = opts.larkGrammar ?? buildCatalogLarkGrammar(opts.catalog);
+  const grammar =
+    opts.larkGrammar ??
+    buildCatalogLarkGrammar(opts.catalog, {
+      importedModules: opts.importedModules,
+    });
   const diagnosticsHistory: SplDiagnostic[][] = [];
 
   const catalogSummary = canonicalJsonStringify({
@@ -431,54 +439,85 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
     {
       role: "system",
       content: [
-        "Translate the user's natural-language specification into valid SPL v5 source code via the emit_spl tool.",
-        "The runtime owns all control flow. Push open-ended extraction/generation to model.ask<T>(...) and closed classification to model.decide(...).",
+        "Translate the user's natural-language specification into a valid SPL named module conforming to NEW-LARK-SPEC via the emit_spl tool.",
+        "The runtime owns all control flow. Push open-ended extraction/generation to `await model.ask[T](...)` and closed classification to `await model.decide(...)`.",
         "",
-        "SPL v5 Language & Effect Reference (STRICT — do not invent option keys, methods, or fields):",
-        "- Module header: `type Name = ...;`, `input name: Type;`, `state name: Type = pure_init;`, `fn helper(...) -> Ret { ... }`, `fn main() -> Ret { ... }` (0 params on main; do NOT mix `fn main` with top-level statements).",
-        "- Types: `null`, `bool`, `int`, `float`, `string`, `json`, `void`, `Error`, `T?`, `list<T>`, `map<string, T>`, `{ field: T, ... }`, `\"a\" | \"b\"` (>=2 distinct string literals). No recursive types, no `int | string` unions, no implicit int/float coercion (use `as float` / `as int`).",
-        "- Constructors & records: Use `list<T>()` or `map<T>()` for empty collections (or annotate `let mut xs: list<T> = [];`). Record shorthand `{ path, review }` is supported.",
-        "- Value semantics: Lists/maps/strings are immutable values—NEVER call methods like `xs.push(v)` or discard pure built-ins. Always reassign: `xs = list.push(xs, v);`.",
-        "- Mutability & Nullability: `let` is immutable, `let mut` is mutable. Access `T?` via `?.`, `??`, or narrow immutable bindings with `if (x == null) { return ...; }` / `if (x != null) { ... }`.",
-        "- Error handling: Use `try? <expr>` (returns `T?`, turning any recoverable Error into `null`; pairs cleanly with `??` or `if (x == null) { continue; }`) for simple skip/fallback error handling without dummy sentinel values. Use `try { ... } catch (err) { ... }` when you need `err: Error` (`{ code: string, message: string, retryable: bool, details: json? }`).",
-        "- model.ask<T>(profile_lit, prompt: string, opts?: { system?: string, input?: json }) -> T  [ONLY `system` and `input` are valid keys in opts! Any non-void SPL value (records, lists, primitives) widens directly to `json` — pass `{ input: findings }` directly without `json.parse(json.stringify(...))`.]",
-        "- model.decide(profile_lit, prompt: string, [\"opt1\", \"opt2\", ...], opts?: { min_confidence?: float, system?: string, context?: json }) -> (\"opt1\" | \"opt2\" | ...) or nullable if `min_confidence` is set  [ONLY `min_confidence`, `system`, `context` are valid keys in opts! Any non-void SPL value widens directly to `json`.]",
-        "- web.search(query: string, opts?: { max_results?: int, domain?: string }) -> list<{ title: string, url: string, snippet: string }>",
-        "- web.fetch(url: string, opts?: { method?: \"GET\" | \"HEAD\" | \"POST\", headers?: map<string, string>, body?: string }) -> { status: int, url: string, content_type: string, headers: map<string, string>, body: string, truncated: bool }",
-        "- fs.read/exists/list/stat/walk(root_lit, path) and fs.write/append(root_lit, path, content). Prefer `fs.walk(root, dir)` to list all files recursively as sorted relative paths (ready for `fs.read`); `fs.list(root, dir)` returns bare direct entry names only.",
-        "- shell.run(profile_lit, args_record) -> { exit_code: int, stdout: string, stderr: string, truncated: bool }",
-        "- tool.<name>(args_record), mcp.<server>.<tool>(args_record)",
-        "- Pure built-ins: `len(x)`, `str.slice/split/join/trim/lower/upper/contains/starts_with/ends_with/replace`, `list.push/slice/concat/contains`, `list.sort_by(xs, \"field_or_nested.field\", \"asc\" | \"desc\")`, `map.has/get/set/delete/keys/values`, `math.abs/min/max/floor/ceil/round`, `json.parse`, `json.stringify`.",
-        "- Logging built-in: `log(value, ...)` -> `void` (prints progress/debug lines to stderr without altering trace effects). Use `log(...)` as a statement to report key milestones.",
+        "Language & Effect Reference (STRICT — follow NEW-LARK-SPEC syntax; do not invent keys, methods, or fields):",
+        "- Named module structure: ALWAYS start with `module <descriptive_snake_case_name>;`, followed by optional `type Name = ...;` and `state name: Type = pure_init;` declarations, and ONE OR MORE functions `fn <name>(...) -> Ret { ... }` or `async fn <name>(...) -> Ret { ... }`.",
+        "- Infer signatures from the prompt: choose clear function names, typed parameters, and structured return types directly from what the prompt describes. Split distinct tasks into separate callable functions when natural. Do NOT emit `fn main()` or `input` declarations — pass inputs as function parameters.",
+        "- Async coloring: Mark any function that uses `await` (for `model.*`, `web.*`, `fs.*`, `shell.run`, `tool.*`, `mcp.*`, `sys.http_req`, `sys.sleep_ms`, or calling another `async fn`) as `async fn` and call async operations with `await`. Keep purely computational functions as sync `fn`.",
+        "- Types (bracket generics, capitalized primitives): `Null`, `Bool`, `Int`, `Float`, `Str`, `Json`, `Void`, `Error`, `T?`, `List[T]`, `Map[Str, T]`, `{ field: T, ... }`, `\"a\" | \"b\"` (>=2 distinct string literals). No recursive types, no `Int | Str` unions, no implicit Int/Float coercion (use `as Float` / `as Int`).",
+        "- Literals & constructors: Record/map literals ALWAYS use `#{ field: val, shorthand }` (never bare `{ ... }`, which is reserved for blocks). Use `List[T]()` or `Map[Str, T]()` for empty collections (or `let mut xs: List[T] = [];`).",
+        "- Control flow (brace-delimited, no parens around conditions): `if cond { ... } else { ... }`, `switch x { case \"a\": { ... } default: { ... } }`, `for i in 0..n { ... }` or `for page in 1..=max_pages { ... }`, `loop { ... break; continue; }`, `try { ... } catch err { ... }`, `try? <expr>`. Logical ops are `and`, `or`, `!`.",
+        "- Pipes & lambdas: Prefer `|>` left-to-right data pipelines with `seq.*` and expression lambdas `(x) => expr` / `(acc, x) => expr` (e.g., `xs |> seq.filter((o) => o.total >= min_total) |> seq.sort_by((o) => -o.total) |> seq.map((o) => o.id)`).",
+        "- Value semantics: Lists/maps/strings are immutable values—NEVER call methods like `xs.push(v)` or discard pure calls. Reassign explicitly: `xs = seq.concat(xs, [v]);`.",
+        "- Nullability: Access `T?` via `?.`, `??`, or narrow immutable bindings with `if x == null { return ...; }` / `if x != null { ... }`.",
+        "- Catalog Effects (call with `await` inside `async fn`):",
+        "  - `await model.ask[T](profile_lit, prompt, #{ system: ..., input: ... })` -> `T` (ONLY `system` and `input` keys; any non-void value widens to `Json`)",
+        "  - `await model.decide(profile_lit, prompt, [\"opt1\", \"opt2\"], #{ min_confidence: ..., system: ..., context: ... })` -> union or nullable if `min_confidence` set",
+        "  - `await web.search(query, #{ max_results: ..., domain: ... })` -> `List[{ title: Str, url: Str, snippet: Str }]`",
+        "  - `await web.fetch(url, #{ method: \"GET\", headers: #{}, body: ... })` or `await sys.http_req(method, url, headers, body)` -> `{ status: Int, url: Str, content_type: Str, headers: Map[Str, Str], body: Str, truncated: Bool }`",
+        "  - `await fs.read/exists/list/stat/walk(root_lit, path)` and `await fs.write/append(root_lit, path, content)`",
+        "  - `await shell.run(profile_lit, #{ ... })` -> `{ exit_code: Int, stdout: Str, stderr: Str, truncated: Bool }`",
+        "  - `await tool.<name>(#{ ... })`, `await mcp.<server>.<tool>(#{ ... })`",
+        "- Orthogonal Standard Library (all pipe-friendly with collection/record/string as 1st arg):",
+        "  - `seq`: `map`, `filter`, `reduce`, `flat_map`, `sort_by`, `group_by`, `slice`, `len`, `concat`, `find`, `unique`",
+        "  - `rec`: `get`, `set`, `del`, `keys`, `values`, `entries`, `merge`, `has`",
+        "  - `str`: `split`, `join`, `trim`, `lower`, `upper`, `replace`, `match`, `fmt`, `slice`, `len`, `contains`, `starts_with`, `ends_with`",
+        "  - `json`: `parse`, `stringify`",
+        "  - `math`: `abs`, `min`, `max`, `floor`, `ceil`, `round`, `pow`, `clamp`",
+        "  - `sys`: `now_ms`, `iso_date`, `sleep_ms` (async), `http_req` (async, requires web.fetch), `env`, `log`",
         "",
-        "Idiomatic Example:",
+        "Idiomatic Named Module Example:",
         "```spl",
-        "type Review = { score: int, summary: string };",
-        "type Finding = { path: string, review: Review };",
-        "fn main() -> void {",
-        "  let files = try? fs.walk(\"workspace\", \"src\") ?? list<string>();",
-        "  let mut findings = list<Finding>();",
-        "  for (path in files) {",
-        "    let content = try? fs.read(\"workspace\", path);",
-        "    if (content == null) { continue; }",
-        "    let review = try? model.ask<Review>(\"default\", \"Review file\", { input: { path, content } });",
-        "    if (review == null) { continue; }",
-        "    log(`Reviewed ${path}: ${review.score}`);",
-        "    findings = list.push(findings, { path, review });",
+        "module security_review;",
+        "",
+        "type Review = { score: Int, summary: Str };",
+        "type Finding = { path: Str, review: Review };",
+        "",
+        "async fn review_file(path: Str) -> Finding? {",
+        "  let content = try? await fs.read(\"workspace\", path);",
+        "  if content == null { return null; }",
+        "  let review = try? await model.ask[Review](\"default\", \"Review file\", #{ input: #{ path, content } });",
+        "  if review == null { return null; }",
+        "  sys.log(`Reviewed ${path}: ${review.score}`);",
+        "  return #{ path, review };",
+        "}",
+        "",
+        "async fn review_directory(dir: Str, top_n: Int, report_file: Str) -> List[Finding] {",
+        "  let files = try? await fs.walk(\"workspace\", dir) ?? List[Str]();",
+        "  let mut findings = List[Finding]();",
+        "  for path in files {",
+        "    let finding = await review_file(path);",
+        "    if finding != null {",
+        "      findings = seq.concat(findings, [finding]);",
+        "    }",
         "  }",
-        "  let ranked = list.sort_by(findings, \"review.score\", \"desc\");",
-        "  let top3 = list.slice(ranked, 0, math.min(3, len(ranked)));",
-        "  let report = model.ask<string>(\"default\", \"Write Markdown report\", { input: top3 });",
-        "  fs.write(\"output\", \"report.md\", report);",
+        "  let top = findings",
+        "    |> seq.sort_by((f) => -f.review.score)",
+        "    |> seq.slice(0, math.min(top_n, seq.len(findings)));",
+        "  let report = await model.ask[Str](\"default\", \"Write Markdown report\", #{ input: top });",
+        "  await fs.write(\"output\", report_file, report);",
+        "  return top;",
         "}",
         "```",
         "",
         `Available Signature Catalog: ${catalogSummary}`,
+        ...(opts.importedSignatures && opts.importedSignatures.length > 0
+          ? [
+              "",
+              "Installed Package Imports (use `use <pkg>::{ sym1, sym2 };` after `module ...;` to call them):",
+              ...opts.importedSignatures.map((s) => `- ${s}`),
+            ]
+          : []),
       ].join("\n"),
     },
     {
       role: "user",
-      content: opts.prose,
+      content:
+        opts.inputs && Object.keys(opts.inputs).length > 0
+          ? `${opts.prose}\n\nExample input parameter names and values (infer matching typed function parameters using these names and shapes):\n${canonicalJsonStringify(opts.inputs)}`
+          : opts.prose,
     },
   ];
 
@@ -573,7 +612,9 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
     opts.onProgress?.({ type: "attempt_end", attempt, source: code });
 
     try {
-      const checked = checkSource(code, opts.catalog);
+      const checked = opts.checkSourceFn
+        ? opts.checkSourceFn(code)
+        : checkSource(code, opts.catalog);
       opts.onProgress?.({
         type: "checked",
         attempt,
@@ -634,9 +675,15 @@ function repairHintForDiagnostic(d: SplDiagnostic): string | null {
     case "E_NULLABLE_ACCESS":
       return "Narrow immutable bindings with `if (x == null) { continue; }` / `if (x != null) { ... }`, or use `?.` / `??`.";
     case "E_AMBIGUOUS_EMPTY_LIST":
-      return "Use `list<T>()` or add an explicit type annotation `let mut xs: list<T> = [];`.";
+      return "Use `List[T]()` or add an explicit type annotation `let mut xs: List[T] = [];`.";
     case "E_UNUSED_RESULT":
-      return "SPL values are immutable; assign the result (e.g. `xs = list.push(xs, item);`).";
+      return "Values are immutable; assign the returned value (e.g. `xs = seq.concat(xs, [item]);`).";
+    case "E_AWAIT_OUTSIDE_ASYNC":
+      return "Declare the enclosing function with `async fn` to use `await`.";
+    case "E_ASYNC_CALL_IN_SYNC":
+      return "Mark the calling function `async fn` and call the async function with `await`.";
+    case "E_MISSING_AWAIT":
+      return "Prefix the async call with `await`.";
     case "E_IMMUTABLE_BINDING":
       return "Declare mutable variables with `let mut name = ...;`.";
     case "E_SCHEMA_NOT_STRICT":

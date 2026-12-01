@@ -129,8 +129,12 @@ export type RuntimeResult =
 
 export interface NormativeTrace {
   spec_version: "5";
+  module?: string;
+  entry_fn?: string;
+  entry_args?: SplObject;
   source_sha256: string;
   catalog_sha256: string;
+  lock_sha256?: string;
   inputs: SplObject;
   initial_state: SplObject;
   limits: RuntimeLimits;
@@ -177,8 +181,11 @@ export interface RunProgramOptions {
   source?: string;
   checked?: CheckedProgram;
   sourceSha256?: string;
+  lockSha256?: string;
   catalog?: SignatureCatalog;
   authorizedCapabilities?: string[];
+  entryFn?: string;
+  entryArgs?: unknown[] | Record<string, unknown>;
   inputs?: Record<string, unknown>;
   initialState?: Record<string, unknown>;
   limits?: Partial<RuntimeLimits>;
@@ -476,14 +483,72 @@ class AstInterpreter {
     const inputsSnapshot = this.snapshotInputsObj();
     const initialStateSnapshot = this.snapshotStateObj();
 
-    // Reset runtime metrics before executing main()
+    // 3. Resolve & validate target entry function and arguments
+    const targetFnName =
+      this.options.entryFn ??
+      (this.fnMap.has("main")
+        ? "main"
+        : this.checked.functions.length === 1
+          ? this.checked.functions[0].name
+          : "");
+    const targetFn = targetFnName ? this.fnMap.get(targetFnName) : undefined;
+    if (!targetFn) {
+      const avail = this.checked.functions.map((f) => f.name).join(", ");
+      throw new Error(
+        targetFnName
+          ? `Entry function '${targetFnName}' not found (available: ${avail || "none"})`
+          : `Module '${this.checked.moduleName ?? "anonymous"}' has multiple functions (${avail}); specify entryFn`
+      );
+    }
+
+    const validatedEntryArgs: SplValue[] = [];
+    const rawEntryArgs = this.options.entryArgs;
+    if (Array.isArray(rawEntryArgs)) {
+      if (rawEntryArgs.length !== targetFn.params.length) {
+        throw new Error(
+          `Function '${targetFn.name}' expects ${targetFn.params.length} argument(s), got ${rawEntryArgs.length}`
+        );
+      }
+      for (let i = 0; i < targetFn.params.length; i++) {
+        const param = targetFn.params[i];
+        const res = validateRuntimeValue(rawEntryArgs[i], param.type, `arg.${param.name}`);
+        if (!res.ok) throw new Error(`Invalid argument '${param.name}': ${res.message}`);
+        validatedEntryArgs.push(res.value);
+      }
+    } else if (rawEntryArgs !== undefined) {
+      for (const param of targetFn.params) {
+        if (!Object.prototype.hasOwnProperty.call(rawEntryArgs, param.name)) {
+          throw new Error(`Missing required argument '${param.name}' for function '${targetFn.name}'`);
+        }
+        const res = validateRuntimeValue(rawEntryArgs[param.name], param.type, `arg.${param.name}`);
+        if (!res.ok) throw new Error(`Invalid argument '${param.name}': ${res.message}`);
+        validatedEntryArgs.push(res.value);
+      }
+    } else if (targetFn.params.length > 0) {
+      const missingNames = targetFn.params.map((p) => p.name).join(", ");
+      throw new Error(`Missing required argument(s) (${missingNames}) for function '${targetFn.name}'`);
+    }
+
+    const includeEntryMeta =
+      this.checked.moduleName !== undefined || targetFn.name !== "main" || validatedEntryArgs.length > 0;
+    const entryMeta = includeEntryMeta
+      ? {
+          ...(this.checked.moduleName !== undefined ? { module: this.checked.moduleName } : {}),
+          entry_fn: targetFn.name,
+          entry_args: makeSplObject(
+            targetFn.params.map((p, i) => [p.name, deepCloneSpl(validatedEntryArgs[i])] as [string, SplValue])
+          ),
+        }
+      : {};
+
+    // Reset runtime metrics before executing entry function
     this.steps = 0;
     this.peakCallDepth = 0;
     this.peakMemoryBytes = 0;
 
     try {
       this.checkMemory();
-      const retVal = await this.execFunction("main", []);
+      const retVal = await this.execFunction(targetFn.name, validatedEntryArgs);
       const finalState = this.snapshotStateObj();
 
       // Transactional commit ONLY on normal completion
@@ -493,8 +558,10 @@ class AstInterpreter {
 
       return {
         spec_version: "5",
+        ...entryMeta,
         source_sha256: this.sourceSha256,
         catalog_sha256: this.catalogSha256,
+        ...(this.options.lockSha256 ? { lock_sha256: this.options.lockSha256 } : {}),
         inputs: inputsSnapshot,
         initial_state: initialStateSnapshot,
         limits: this.limits,
@@ -508,7 +575,7 @@ class AstInterpreter {
       };
     } catch (err) {
       const curFrame = this.currentFrame();
-      const trapFn = curFrame ? curFrame.fn.name : "main";
+      const trapFn = curFrame ? curFrame.fn.name : targetFn.name;
       const trapLine = curFrame ? curFrame.line : this.activeLine;
 
       let trapCode: SplTrapCode = "VM_INVARIANT_VIOLATION";
@@ -524,8 +591,10 @@ class AstInterpreter {
 
       return {
         spec_version: "5",
+        ...entryMeta,
         source_sha256: this.sourceSha256,
         catalog_sha256: this.catalogSha256,
+        ...(this.options.lockSha256 ? { lock_sha256: this.options.lockSha256 } : {}),
         inputs: inputsSnapshot,
         initial_state: initialStateSnapshot,
         limits: this.limits,
@@ -683,6 +752,19 @@ class AstInterpreter {
           this.chargeSteps(1);
           const cond = (await this.evalExpr(stmt.cond)) as boolean;
           if (!cond) break;
+          const sig = await this.execBlock(stmt.body);
+          if (sig !== null) {
+            if (sig.kind === "break") break;
+            if (sig.kind === "continue") continue;
+            return sig; // return
+          }
+        }
+        return null;
+      }
+
+      case "loop": {
+        while (true) {
+          this.chargeSteps(1);
           const sig = await this.execBlock(stmt.body);
           if (sig !== null) {
             if (sig.kind === "break") break;
@@ -995,6 +1077,35 @@ class AstInterpreter {
         }
       }
 
+      case "range": {
+        const start = (await this.evalExpr(expr.start)) as bigint;
+        const end = (await this.evalExpr(expr.end)) as bigint;
+        const countBig = expr.inclusive ? end - start + 1n : end - start;
+        if (countBig <= 0n) {
+          return [];
+        }
+        const maxRangeElems = Math.floor(this.limits.max_memory_bytes / 8) + 1;
+        if (countBig > BigInt(maxRangeElems)) {
+          throw new SplTrapError("LIMIT_EXCEEDED", `Range length ${countBig} exceeds memory budget`);
+        }
+        const count = Number(countBig);
+        const items: SplValue[] = new Array(count);
+        for (let i = 0; i < count; i++) {
+          items[i] = checkInt64(start + BigInt(i));
+        }
+        if (count >= 64) this.chargeSteps(Math.floor(count / 64));
+        this.checkMemory(logicalSizeBytes(items));
+        return items;
+      }
+
+      case "await": {
+        return await this.evalExpr(expr.expr);
+      }
+
+      case "lambda": {
+        throw new SplTrapError("VM_INVARIANT_VIOLATION", "Lambda must be passed directly to a higher-order seq.* builtin");
+      }
+
       case "cast": {
         const val = await this.evalExpr(expr.expr);
         if (meta.castKind === "i2f") {
@@ -1064,10 +1175,58 @@ class AstInterpreter {
       }
 
       case "call": {
+        if (
+          meta.builtinId === "seq.map" ||
+          meta.builtinId === "seq.filter" ||
+          meta.builtinId === "seq.reduce" ||
+          meta.builtinId === "seq.flat_map" ||
+          meta.builtinId === "seq.sort_by" ||
+          meta.builtinId === "seq.group_by" ||
+          meta.builtinId === "seq.find"
+        ) {
+          return await this.evalHigherOrderSeqBuiltin(meta.builtinId, expr.args);
+        }
+
         const callArgs: SplValue[] = [];
         for (const a of expr.args) {
           callArgs.push(await this.evalExpr(a));
         }
+
+        if (meta.builtinId === "sys.sleep_ms") {
+          const msBig = callArgs[0] as bigint;
+          if (msBig < 0n) {
+            throw new SplRecoverableError("INVALID_ARGUMENT", `sys.sleep_ms requires non-negative duration, got ${msBig}`, false);
+          }
+          if (this.replayMode !== "strict_replay" && msBig > 0n) {
+            const ms = Number(msBig > 60_000n ? 60_000n : msBig);
+            await new Promise<void>((resolve) => setTimeout(resolve, ms));
+          }
+          return null;
+        }
+
+        if (meta.builtinId === "sys.http_req") {
+          const method = callArgs[0] as string;
+          const url = callArgs[1] as string;
+          const headers = callArgs[2] as SplObject;
+          const body = callArgs[3] as string | null;
+          const entries: Array<[string, SplValue]> = [
+            ["headers", headers],
+            ["method", method],
+            ["url", url],
+          ];
+          if (body !== null) entries.push(["body", body]);
+          const effArgs = makeSplObject(entries);
+          const res = await this.invokeEffect(
+            "web.fetch",
+            "fetch",
+            effArgs,
+            (v) => validateRuntimeValue(v, T_WEB_FETCH_RESPONSE, "$"),
+            "TOOL_SCHEMA_ERROR"
+          );
+          this.checkMemory(logicalSizeBytes(res));
+          return res;
+        }
+
         if (meta.builtinId) {
           const res = callBuiltin(meta.builtinId, callArgs, { onLog: this.options.onLog });
           if (res.workUnits >= 64) this.chargeSteps(Math.floor(res.workUnits / 64));
@@ -1238,6 +1397,119 @@ class AstInterpreter {
         this.checkMemory(logicalSizeBytes(res));
         return res;
       }
+    }
+  }
+
+  private async evalLambdaExpr(lamExpr: Expr, argVals: SplValue[]): Promise<SplValue> {
+    if (lamExpr.kind !== "lambda") {
+      throw new SplTrapError("VM_INVARIANT_VIOLATION", "Expected lambda expression");
+    }
+    const meta = this.checked.exprMeta.get(lamExpr);
+    const slots = meta?.lambdaParamSlots ?? [];
+    const frame = this.currentFrame()!;
+    const saved: SplValue[] = slots.map((s) => frame.locals[s]);
+    try {
+      for (let i = 0; i < slots.length; i++) {
+        frame.locals[slots[i]] = deepCloneSpl(argVals[i]);
+      }
+      return await this.evalExpr(lamExpr.body);
+    } finally {
+      for (let i = 0; i < slots.length; i++) {
+        frame.locals[slots[i]] = saved[i];
+      }
+    }
+  }
+
+  private async evalHigherOrderSeqBuiltin(id: string, args: Expr[]): Promise<SplValue> {
+    const xs = ((await this.evalExpr(args[0])) as SplValue[]).map(deepCloneSpl);
+    switch (id) {
+      case "seq.map": {
+        const out: SplValue[] = [];
+        for (const item of xs) {
+          this.chargeSteps(1);
+          out.push(deepCloneSpl(await this.evalLambdaExpr(args[1], [item])));
+        }
+        this.checkMemory(logicalSizeBytes(out));
+        return out;
+      }
+      case "seq.flat_map": {
+        const out: SplValue[] = [];
+        for (const item of xs) {
+          this.chargeSteps(1);
+          const sub = (await this.evalLambdaExpr(args[1], [item])) as SplValue[];
+          for (const s of sub) out.push(deepCloneSpl(s));
+        }
+        this.checkMemory(logicalSizeBytes(out));
+        return out;
+      }
+      case "seq.filter": {
+        const out: SplValue[] = [];
+        for (const item of xs) {
+          this.chargeSteps(1);
+          const keep = (await this.evalLambdaExpr(args[1], [item])) as boolean;
+          if (keep) out.push(deepCloneSpl(item));
+        }
+        this.checkMemory(logicalSizeBytes(out));
+        return out;
+      }
+      case "seq.find": {
+        for (const item of xs) {
+          this.chargeSteps(1);
+          const hit = (await this.evalLambdaExpr(args[1], [item])) as boolean;
+          if (hit) return deepCloneSpl(item);
+        }
+        return null;
+      }
+      case "seq.reduce": {
+        let acc = deepCloneSpl(await this.evalExpr(args[1]));
+        for (const item of xs) {
+          this.chargeSteps(1);
+          acc = deepCloneSpl(await this.evalLambdaExpr(args[2], [acc, item]));
+          this.checkMemory(logicalSizeBytes(acc));
+        }
+        return acc;
+      }
+      case "seq.sort_by": {
+        const keyed: Array<{ val: SplValue; key: SplValue; idx: number }> = [];
+        for (let i = 0; i < xs.length; i++) {
+          this.chargeSteps(1);
+          const key = await this.evalLambdaExpr(args[1], [xs[i]]);
+          keyed.push({ val: xs[i], key, idx: i });
+        }
+        keyed.sort((a, b) => {
+          let cmp = 0;
+          if (typeof a.key === "bigint" && typeof b.key === "bigint") {
+            cmp = a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+          } else if (typeof a.key === "number" && typeof b.key === "number") {
+            cmp = a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+          } else if (typeof a.key === "string" && typeof b.key === "string") {
+            cmp = compareCodePoints(a.key, b.key);
+          } else if (typeof a.key === "boolean" && typeof b.key === "boolean") {
+            cmp = a.key === b.key ? 0 : a.key ? 1 : -1;
+          }
+          return cmp !== 0 ? cmp : a.idx - b.idx;
+        });
+        const out = keyed.map((k) => k.val);
+        const n = xs.length;
+        if (n > 1) this.chargeSteps(Math.floor((n * Math.ceil(Math.log2(n))) / 64));
+        this.checkMemory(logicalSizeBytes(out));
+        return out;
+      }
+      case "seq.group_by": {
+        const groups = new Map<string, SplValue[]>();
+        for (const item of xs) {
+          this.chargeSteps(1);
+          const key = (await this.evalLambdaExpr(args[1], [item])) as string;
+          const bucket = groups.get(key) ?? [];
+          bucket.push(deepCloneSpl(item));
+          groups.set(key, bucket);
+        }
+        const obj = makeSplObject(groups.entries());
+        this.checkMemory(logicalSizeBytes(obj));
+        return obj;
+      }
+      default:
+        throw new SplTrapError("VM_INVARIANT_VIOLATION", `Unknown higher-order seq builtin '${id}'`);
     }
   }
 

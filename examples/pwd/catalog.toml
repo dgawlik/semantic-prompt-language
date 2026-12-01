@@ -1,3 +1,10 @@
+[workflow]
+output = "workflow.spl"
+prompt = """
+Answer how many directories are along absolute path to workspace.
+Log workspace absolute path. Note path separators are '\\' on windows.
+"""
+
 [models]
 default = "gpt-6.1-terra"
 

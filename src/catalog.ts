@@ -94,6 +94,20 @@ export interface SignatureCatalog {
   mcp_tools: Record<string, Record<string, ToolSignature>>;
 }
 
+export interface EmbeddedWorkflowConfig {
+  prompt?: string;
+  output?: string;
+  inputs?: Record<string, unknown>;
+  model?: string;
+  max_attempts?: number;
+  temperature?: number;
+}
+
+export interface ParsedWorkflowCatalog {
+  catalog: SignatureCatalog;
+  workflow?: EmbeddedWorkflowConfig;
+}
+
 const READ_PERMS: FsPermission[] = ["read", "exists", "list", "stat"];
 const READWRITE_PERMS: FsPermission[] = ["read", "write", "append", "exists", "list", "stat"];
 
@@ -552,6 +566,76 @@ export function validateSignatureCatalog(raw: unknown): SignatureCatalog {
   };
 }
 
+export function extractWorkflowConfig(raw: unknown): EmbeddedWorkflowConfig | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  let wfObj: Record<string, unknown> | undefined;
+  if (obj.workflow !== undefined) {
+    if (!obj.workflow || typeof obj.workflow !== "object" || Array.isArray(obj.workflow)) {
+      throw new Error("workflow: must be a TOML table or JSON object");
+    }
+    wfObj = obj.workflow as Record<string, unknown>;
+  }
+
+  const out: EmbeddedWorkflowConfig = {};
+
+  const rawPrompt = wfObj?.prompt ?? obj.prompt;
+  if (rawPrompt !== undefined) {
+    if (typeof rawPrompt !== "string" || !rawPrompt.trim()) {
+      throw new Error("workflow.prompt: must be a non-empty string");
+    }
+    out.prompt = rawPrompt.trim();
+  }
+
+  const rawOutput = wfObj?.output ?? wfObj?.out ?? obj.output ?? obj.out;
+  if (rawOutput !== undefined) {
+    if (typeof rawOutput !== "string" || !rawOutput.trim()) {
+      throw new Error("workflow.output: must be a non-empty file path string");
+    }
+    out.output = rawOutput.trim();
+  }
+
+  const topInputs = obj.inputs;
+  const wfInputs = wfObj?.inputs;
+  if (topInputs !== undefined && (!topInputs || typeof topInputs !== "object" || Array.isArray(topInputs))) {
+    throw new Error("inputs: must be a TOML table or JSON object");
+  }
+  if (wfInputs !== undefined && (!wfInputs || typeof wfInputs !== "object" || Array.isArray(wfInputs))) {
+    throw new Error("workflow.inputs: must be a TOML table or JSON object");
+  }
+  if (topInputs !== undefined || wfInputs !== undefined) {
+    out.inputs = {
+      ...((topInputs as Record<string, unknown> | undefined) ?? {}),
+      ...((wfInputs as Record<string, unknown> | undefined) ?? {}),
+    };
+  }
+
+  if (wfObj?.model !== undefined) {
+    if (typeof wfObj.model !== "string" || !wfObj.model.trim()) {
+      throw new Error("workflow.model: must be a non-empty string");
+    }
+    out.model = wfObj.model.trim();
+  }
+
+  if (wfObj?.max_attempts !== undefined) {
+    if (typeof wfObj.max_attempts !== "number" || !Number.isInteger(wfObj.max_attempts) || wfObj.max_attempts < 1) {
+      throw new Error("workflow.max_attempts: must be a positive integer");
+    }
+    out.max_attempts = wfObj.max_attempts;
+  }
+
+  if (wfObj?.temperature !== undefined) {
+    if (typeof wfObj.temperature !== "number" || !Number.isFinite(wfObj.temperature)) {
+      throw new Error("workflow.temperature: must be a finite number");
+    }
+    out.temperature = wfObj.temperature;
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export function parseCatalogToml(tomlText: string): SignatureCatalog {
   const parsed = parseToml(tomlText);
   return validateSignatureCatalog(parsed);
@@ -562,11 +646,31 @@ export function parseCatalogToml(tomlText: string): SignatureCatalog {
  * or the trimmed content begins with `{`).
  */
 export function parseCatalogText(text: string, filePath?: string): SignatureCatalog {
+  return parseWorkflowCatalogText(text, filePath).catalog;
+}
+
+/**
+ * Parse both the normalized `SignatureCatalog` and optional embedded `[workflow]`
+ * metadata (`prompt`, `output`, `inputs`, `model`, `max_attempts`, `temperature`)
+ * from a TOML or JSON file. Embedded workflow fields do NOT affect `catalog_sha256`.
+ */
+export function parseWorkflowCatalogText(text: string, filePath?: string): ParsedWorkflowCatalog {
   const isJson =
     (filePath !== undefined && filePath.toLowerCase().endsWith(".json")) ||
     text.trimStart().startsWith("{");
   const raw: unknown = isJson ? JSON.parse(text) : parseToml(text);
-  return validateSignatureCatalog(raw);
+  return {
+    catalog: validateSignatureCatalog(raw),
+    workflow: extractWorkflowConfig(raw),
+  };
+}
+
+export function parseWorkflowCatalogToml(tomlText: string): ParsedWorkflowCatalog {
+  const raw = parseToml(tomlText);
+  return {
+    catalog: validateSignatureCatalog(raw),
+    workflow: extractWorkflowConfig(raw),
+  };
 }
 
 export function computeCatalogSha256(catalog: SignatureCatalog): string {

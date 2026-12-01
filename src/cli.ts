@@ -1,14 +1,25 @@
 #!/usr/bin/env node
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as readline from "node:readline/promises";
 import { pathToFileURL } from "node:url";
 import {
+  CheckResult,
+  CheckedFunction,
+  DependencySpec,
+  EmbeddedWorkflowConfig,
   HostRuntime,
   JsToolHandler,
   McpClientManager,
   McpToolHandler,
+  PackageManifest,
   SplCompileError,
+  SplLockfile,
   SplType,
+  TranspileTarget,
+  auditAndLinkProject,
+  auditProjectDependencies,
+  buildSplTarget,
   canonicalJsonParse,
   canonicalJsonStringify,
   canonicalTraceJson,
@@ -16,9 +27,19 @@ import {
   checkSource,
   createEmptyCatalog,
   createOfficialOpenAiClient,
-  parseCatalogText,
+  findManifestInDir,
+  formatAuditTree,
+  linkAndCheckSource,
+  packSplPackage,
+  parseLockfile,
+  parsePackageManifestText,
+  publishSplPackage,
+  removeDependencyFromToml,
   runProgram,
+  serializeLockfile,
   translateProseToSpl,
+  upsertDependencyInToml,
+  validateRuntimeValue,
 } from "./index.js";
 import { EffectRecord, EffectStartEvent, NormativeTrace, RuntimeLimits, formatEffectArgsForDisplay } from "./interpreter.js";
 import { StreamingSplPrinter, formatSplSource } from "./cli_highlight.js";
@@ -163,26 +184,36 @@ function printMainHelp(): void {
       "  spl <command> [options]",
       "",
       c.bold("COMMANDS"),
-      `  ${c.cyan("translate")}  Translate natural-language prose (.txt or -) into verified .spl source`,
-      `  ${c.cyan("run")}        Directly interpret .spl source (or auto-translate .txt prose) in Node.js`,
+      `  ${c.cyan("translate")}  Translate a workflow .toml (or prose .txt / -) into verified .spl source`,
+      `  ${c.cyan("run")}        Directly interpret .spl source (or a workflow .toml / .txt prose) in Node.js`,
       `  ${c.cyan("replay")}     Strictly verify a trace offline (--strict) or recover from a WAL`,
       `  ${c.cyan("inspect")}    Audit source SHA-256, catalog digest, capabilities, inputs, state, and functions`,
       `  ${c.cyan("check")}      Parse and statically type/capability-check an .spl source file`,
-      `  ${c.cyan("init")}       Scaffold a starter catalog.toml and workflow.txt`,
+      `  ${c.cyan("init")}       Scaffold a starter spl.toml (or catalog.toml) with embedded [workflow]`,
+      "",
+      c.bold("PACKAGE & BUILD COMMANDS"),
+      `  ${c.cyan("add")}        Add a dependency (--path, --git, or registry version) to spl.toml & lock`,
+      `  ${c.cyan("remove")}     Remove a dependency from spl.toml and update spl.lock`,
+      `  ${c.cyan("install")}    Fetch, cache, verify, and audit dependencies into spl.lock`,
+      `  ${c.cyan("update")}     Re-resolve dependencies and refresh spl.lock`,
+      `  ${c.cyan("audit")}      Display the statically verified capability tree of all dependencies`,
+      `  ${c.cyan("pack")}       Bundle a package into a deterministic content-addressed .splpkg archive`,
+      `  ${c.cyan("publish")}    Publish a .splpkg archive to a local or HTTP sparse registry`,
+      `  ${c.cyan("build")}      Transpile an SPL file or package to TypeScript (--target ts) or Python (--target py)`,
       "",
       c.bold("QUICK EXAMPLES"),
-      `  ${c.dim("# 1. Translate prose -> verified .spl")}`,
-      "  spl translate examples/security_review.txt -c examples/security_review.catalog.toml -m gpt-5 -o review.spl",
+      `  ${c.dim("# 1. Translate directly from a self-contained catalog.toml (prompt + inputs + output embedded)")}`,
+      "  spl translate examples/security_review/catalog.toml",
       "",
       `  ${c.dim("# 2. Inspect required capabilities & inputs")}`,
-      "  spl inspect review.spl -c examples/security_review.catalog.toml",
+      "  spl inspect examples/security_review/workflow.spl -c examples/security_review/catalog.toml",
       "",
-      `  ${c.dim("# 3. Run .spl directly with inputs file or --arg key=value")}`,
-      "  spl run review.spl -c examples/security_review.catalog.toml --mount workspace=. --mount output=./out --trace-out trace.json",
-      `  spl run workflow.spl -c catalog.toml --arg raw_document="Invoice #1: $50 USD"`,
+      `  ${c.dim("# 3. Run directly from catalog.toml or .spl (embedded [workflow.inputs] loaded automatically)")}`,
+      "  spl run examples/recipe/catalog.toml",
+      "  spl run examples/security_review/catalog.toml --mount workspace=. --mount output=./out --trace-out trace.json",
       "",
       `  ${c.dim("# 4. Verify deterministic replay offline (0 API calls)")}`,
-      "  spl replay review.spl -c examples/security_review.catalog.toml --trace trace.json --strict",
+      "  spl replay examples/security_review/workflow.spl -c examples/security_review/catalog.toml --trace trace.json --strict",
       "",
       `Run ${c.cyan("spl <command> --help")} for detailed options on any command.`,
     ].join("\n")
@@ -192,33 +223,38 @@ function printMainHelp(): void {
 function printCommandHelp(cmd: string): void {
   const helps: Record<string, string[]> = {
     translate: [
-      `${c.bold("spl translate")} <prose.txt|-> [options]`,
+      `${c.bold("spl translate")} [catalog.toml|prose.txt|-] [options]`,
       "",
-      "Translate natural-language instructions into verified SPL v5 source via OpenAI Lark CFG.",
+      "Translate a self-contained workflow TOML (with embedded [workflow] prompt/output/inputs) or natural-language prose into verified SPL v5 source via OpenAI Lark CFG.",
+      "If no file is given, uses ./catalog.toml (or -c) when it contains [workflow].prompt.",
       "",
       c.bold("OPTIONS"),
-      "  -c, --catalog <file>       Signature Catalog TOML (auto-uses ./catalog.toml if present)",
-      "  -m, --model <id>           OpenAI model ID (default: $SPL_MODEL, catalog default model, or gpt-5)",
-      "  -o, --out <file.spl>       Write verified SPL source to file (prints to stdout if omitted)",
-      "      --max-attempts <n>     Max check-repair attempts (default: 3)",
+      "  -c, --catalog <file>       Signature Catalog TOML (auto-uses input .toml or ./catalog.toml)",
+      "  -m, --model <id>           OpenAI model ID (default: workflow.model, $SPL_MODEL, catalog default, or gpt-5)",
+      "  -o, --out <file.spl>       Output .spl path (overrides workflow.output; prints to stdout if both omitted)",
+      "      --max-attempts <n>     Max check-repair attempts (default: workflow.max_attempts or 3)",
       "      --temperature <n>      Explicit temperature (omitted by default for reasoning models)",
       "      --no-stream            Disable live colorized streaming of generated SPL code",
       "  -q, --quiet                Suppress progress logs and streamed preview on stderr",
       "      --json                 Print machine-readable check summary JSON",
       "",
-      c.bold("EXAMPLE"),
+      c.bold("EXAMPLES"),
+      "  spl translate examples/recipe/catalog.toml",
       "  spl translate workflow.txt -c catalog.toml -m gpt-5 -o workflow.spl",
     ],
     run: [
-      `${c.bold("spl run")} <file.spl|prose.txt|-> [options]`,
+      `${c.bold("spl run")} <module.spl|catalog.toml|prose.txt|-> [catalog.toml] [options]`,
       "",
-      "Parse, statically check, and interpret an SPL v5 program (or auto-translate .txt prose) directly in Node.js.",
+      "Parse, statically check, and interpret an SPL v5 module or program directly in Node.js.",
+      "For named modules (`module <name>;`), opens an interactive menu to pick a function and enter arguments (JSON, plain text, or `@file` to load from a file), unless `--fn <name>` is given.",
+      "Embedded `[workflow.inputs]` / `[inputs]` in the catalog TOML act as defaults and can be overridden via `-i`, `--input-json`, `--arg`, or interactively.",
       "",
       c.bold("OPTIONS"),
-      "  -c, --catalog <file>       Signature Catalog TOML (auto-uses ./catalog.toml if present)",
-      "  -i, --inputs <file.json>   Input values JSON file (alias: --input)",
-      "      --input-json <json>    Inline JSON object for inputs",
-      "      --arg <key=value>      Pass individual typed input (repeatable; auto-coerced to declared type)",
+      "  -c, --catalog <file>       Signature Catalog TOML (auto-uses 2nd positional .toml, input .toml, or ./catalog.toml)",
+      "  -f, --fn <name>            Call a specific module function directly (skips interactive function menu)",
+      "  -i, --inputs <file.json>   Input / argument values JSON file (alias: --input)",
+      "      --input-json <json>    Inline JSON object for inputs / function arguments",
+      "      --arg <key=value>      Pass individual typed input or function arg (repeatable; supports JSON & @file)",
       "  -s, --state <file.json>    Initial durable state JSON file",
       "      --commit-state         Atomically overwrite --state file on clean exit (rolled back on trap)",
       "      --save-state <file>    Atomically write final state to a specific file on clean exit",
@@ -287,10 +323,87 @@ function printCommandHelp(cmd: string): void {
     init: [
       `${c.bold("spl init")} [directory] [options]`,
       "",
-      "Scaffold a starter catalog.toml and workflow.txt ready to translate and run.",
+      "Scaffold a starter self-contained spl.toml (with package metadata, capabilities, and embedded [workflow]) ready to translate and run.",
       "",
       c.bold("OPTIONS"),
       "      --force                Overwrite existing files if present",
+    ],
+    add: [
+      `${c.bold("spl add")} <name[@version]> [options]`,
+      "",
+      "Add a dependency to spl.toml (defaults to pure — 0 capabilities) and update spl.lock.",
+      "",
+      c.bold("OPTIONS"),
+      "      --path <dir>           Add a local path dependency",
+      "      --git <url>            Add a Git repository dependency",
+      "      --tag <tag>            Git tag to pin",
+      "      --rev <commit>         Git commit SHA to pin",
+      "      --branch <branch>      Git branch to track",
+      "      --registry <dir|url>   Sparse registry directory or HTTP URL",
+      "  -c, --manifest <file>      Path to spl.toml (default: ./spl.toml)",
+    ],
+    remove: [
+      `${c.bold("spl remove")} <name> [options]`,
+      "",
+      "Remove a dependency (and its capability grants) from spl.toml and update spl.lock.",
+      "",
+      c.bold("OPTIONS"),
+      "  -c, --manifest <file>      Path to spl.toml (default: ./spl.toml)",
+      "      --registry <dir|url>   Sparse registry for remaining dependencies",
+    ],
+    install: [
+      `${c.bold("spl install")} [options]`,
+      "",
+      "Fetch, cache (~/.spl/cache), statically audit capabilities, and lock all dependencies declared in spl.toml.",
+      "",
+      c.bold("OPTIONS"),
+      "      --frozen               Require existing spl.lock and fail on any integrity mismatch",
+      "      --registry <dir|url>   Sparse registry directory or HTTP URL",
+      "  -c, --manifest <file>      Path to spl.toml (default: ./spl.toml)",
+    ],
+    update: [
+      `${c.bold("spl update")} [name] [options]`,
+      "",
+      "Re-resolve dependencies, audit capabilities, and rewrite spl.lock.",
+      "",
+      c.bold("OPTIONS"),
+      "      --registry <dir|url>   Sparse registry directory or HTTP URL",
+      "  -c, --manifest <file>      Path to spl.toml (default: ./spl.toml)",
+    ],
+    audit: [
+      `${c.bold("spl audit")} [dir|spl.toml] [options]`,
+      "",
+      "Statically verify capability attenuation across every dependency and display the capability tree.",
+      "",
+      c.bold("OPTIONS"),
+      "      --registry <dir|url>   Sparse registry directory or HTTP URL",
+      "      --json                 Print audit tree as JSON",
+    ],
+    pack: [
+      `${c.bold("spl pack")} [dir] [options]`,
+      "",
+      "Pack an SPL package into a deterministic gzipped .splpkg archive.",
+      "",
+      c.bold("OPTIONS"),
+      "  -o, --out <file.splpkg>    Output archive path (default: ./dist/<name>-<version>.splpkg)",
+    ],
+    publish: [
+      `${c.bold("spl publish")} [dir] --registry <dir|url>`,
+      "",
+      "Pack and publish an SPL package to a local directory or HTTP sparse registry.",
+      "",
+      c.bold("OPTIONS"),
+      "      --registry <dir|url>   Target registry directory or HTTP URL (or $SPL_REGISTRY)",
+    ],
+    build: [
+      `${c.bold("spl build")} <file.spl|dir|spl.toml> --target <ts|py> [options]`,
+      "",
+      "Transpile an SPL module or package (with linked dependencies) into standalone TypeScript or Python.",
+      "",
+      c.bold("OPTIONS"),
+      "  -t, --target <ts|py>       Target language: ts (TypeScript) or py (Python)",
+      "  -o, --out <dir>            Output directory (default: ./dist/<target>)",
+      "      --registry <dir|url>   Sparse registry for resolving dependencies",
     ],
   };
 
@@ -301,33 +414,101 @@ function printCommandHelp(cmd: string): void {
 
 // --- Helpers ---
 
-function resolveCatalog(flagPath: string | undefined, quiet: boolean): { catalog: ReturnType<typeof createEmptyCatalog>; pathUsed?: string } {
+function resolveCatalog(
+  flagPath: string | undefined,
+  quiet: boolean
+): {
+  catalog: ReturnType<typeof createEmptyCatalog>;
+  workflow?: EmbeddedWorkflowConfig;
+  manifest?: PackageManifest;
+  pathUsed?: string;
+} {
   if (flagPath) {
     if (!fs.existsSync(flagPath)) {
-      throw new Error(`Catalog file not found: '${flagPath}'`);
+      throw new Error(`Catalog/manifest file not found: '${flagPath}'`);
     }
+    const manifest = parsePackageManifestText(fs.readFileSync(flagPath, "utf8"), flagPath);
     return {
-      catalog: parseCatalogText(fs.readFileSync(flagPath, "utf8"), flagPath),
+      catalog: manifest.catalog,
+      workflow: manifest.workflow,
+      manifest,
       pathUsed: flagPath,
+    };
+  }
+  const autoSpl = path.resolve("spl.toml");
+  if (fs.existsSync(autoSpl)) {
+    if (!quiet) console.error(c.dim(`Using manifest: ./spl.toml`, true));
+    const manifest = parsePackageManifestText(fs.readFileSync(autoSpl, "utf8"), autoSpl);
+    return {
+      catalog: manifest.catalog,
+      workflow: manifest.workflow,
+      manifest,
+      pathUsed: autoSpl,
     };
   }
   const autoToml = path.resolve("catalog.toml");
   if (fs.existsSync(autoToml)) {
     if (!quiet) console.error(c.dim(`Using catalog: ./catalog.toml`, true));
+    const manifest = parsePackageManifestText(fs.readFileSync(autoToml, "utf8"), autoToml);
     return {
-      catalog: parseCatalogText(fs.readFileSync(autoToml, "utf8"), autoToml),
+      catalog: manifest.catalog,
+      workflow: manifest.workflow,
+      manifest,
       pathUsed: autoToml,
     };
   }
   const autoJson = path.resolve("catalog.json");
   if (fs.existsSync(autoJson)) {
     if (!quiet) console.error(c.dim(`Using catalog: ./catalog.json`, true));
+    const manifest = parsePackageManifestText(fs.readFileSync(autoJson, "utf8"), autoJson);
     return {
-      catalog: parseCatalogText(fs.readFileSync(autoJson, "utf8"), autoJson),
+      catalog: manifest.catalog,
+      workflow: manifest.workflow,
+      manifest,
       pathUsed: autoJson,
     };
   }
   return { catalog: createEmptyCatalog() };
+}
+
+function loadExistingLockfile(projectDir: string): SplLockfile | undefined {
+  const lockPath = path.join(projectDir, "spl.lock");
+  if (!fs.existsSync(lockPath)) return undefined;
+  return parseLockfile(fs.readFileSync(lockPath, "utf8"));
+}
+
+async function checkSourceWithManifest(
+  source: string,
+  catalog: ReturnType<typeof createEmptyCatalog>,
+  manifest?: PackageManifest,
+  manifestPath?: string,
+  registry?: string
+): Promise<{ checkedRes: CheckResult; lockSha256?: string }> {
+  if (manifest && manifestPath && Object.keys(manifest.dependencies).length > 0) {
+    const projectDir = path.dirname(path.resolve(manifestPath));
+    const existingLock = loadExistingLockfile(projectDir);
+    const linked = await auditAndLinkProject(source, projectDir, manifest, {
+      registry,
+      existingLock,
+    });
+    return { checkedRes: linked, lockSha256: linked.audit.lockSha256 };
+  }
+  return { checkedRes: checkSource(source, catalog) };
+}
+
+function resolveRelativeToConfig(targetPath: string, configFilePath?: string): string {
+  if (path.isAbsolute(targetPath) || !configFilePath) {
+    return targetPath;
+  }
+  return path.resolve(path.dirname(path.resolve(configFilePath)), targetPath);
+}
+
+function formatDisplayPath(filePath: string): string {
+  const rel = path.relative(process.cwd(), path.resolve(filePath));
+  if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+    return rel.replace(/\\/g, "/");
+  }
+  return filePath;
 }
 
 function resolveCliMounts(
@@ -407,7 +588,27 @@ function resolveTranslatorModel(
   return flagModel ?? process.env.SPL_MODEL ?? catalog.models.default?.model ?? "gpt-5";
 }
 
-function coerceCliArg(rawVal: string, declaredType?: SplType): unknown {
+function resolveAtFilePath(rawRef: string, baseDirs: string[]): string {
+  let cleaned = rawRef.trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'") && cleaned.length >= 2)
+  ) {
+    cleaned = cleaned.slice(1, -1);
+  }
+  if (!cleaned) {
+    throw new Error("Expected file path after '@' prefix");
+  }
+  const direct = path.resolve(cleaned);
+  if (fs.existsSync(direct)) return direct;
+  for (const dir of baseDirs) {
+    const candidate = path.resolve(dir, cleaned);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  throw new Error(`File not found for '@${cleaned}'`);
+}
+
+function coerceRawStringForType(rawVal: string, declaredType: SplType | undefined, fromFile: boolean): unknown {
   if (!declaredType) {
     try {
       return canonicalJsonParse(rawVal);
@@ -415,25 +616,284 @@ function coerceCliArg(rawVal: string, declaredType?: SplType): unknown {
       return rawVal;
     }
   }
+  const trimmed = rawVal.trim();
+  if (declaredType.kind === "nullable" && trimmed === "null") return null;
   const t = declaredType.kind === "nullable" ? declaredType.inner : declaredType;
-  if (declaredType.kind === "nullable" && rawVal === "null") return null;
-  if (t.kind === "string" || t.kind === "str_union") return rawVal;
+
+  if (t.kind === "string" || t.kind === "str_union") {
+    if (!fromFile && rawVal.startsWith('"') && rawVal.endsWith('"') && rawVal.length >= 2) {
+      try {
+        const parsed = canonicalJsonParse(rawVal);
+        if (typeof parsed === "string") return parsed;
+      } catch {
+        // Fall back to literal plain text
+      }
+    }
+    return rawVal;
+  }
   if (t.kind === "bool") {
-    if (rawVal === "true") return true;
-    if (rawVal === "false") return false;
-    throw new Error(`Expected 'true' or 'false', got '${rawVal}'`);
+    if (trimmed === "true") return true;
+    if (trimmed === "false") return false;
+    throw new Error(`Expected 'true' or 'false', got '${trimmed}'`);
   }
   if (t.kind === "int") {
-    if (!/^-?\d+$/.test(rawVal)) throw new Error(`Expected integer, got '${rawVal}'`);
-    return BigInt(rawVal);
+    if (!/^-?\d+$/.test(trimmed)) throw new Error(`Expected integer, got '${trimmed}'`);
+    return BigInt(trimmed);
   }
   if (t.kind === "float") {
-    const n = Number(rawVal);
-    if (!Number.isFinite(n)) throw new Error(`Expected finite float, got '${rawVal}'`);
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) throw new Error(`Expected finite float, got '${trimmed}'`);
     return n;
   }
-  // list, map, record, json
-  return canonicalJsonParse(rawVal);
+  if (t.kind === "json") {
+    try {
+      return canonicalJsonParse(trimmed);
+    } catch {
+      return rawVal;
+    }
+  }
+  // list, map, record, error, null
+  return canonicalJsonParse(trimmed);
+}
+
+/**
+ * Parse a CLI or interactive argument value according to its declared SPL type.
+ * Supports:
+ *  - `@<path>` prefix to load plain text (for string/json) or JSON (for structured/typed values) from a file
+ *  - `@@...` escape for a literal string starting with `@`
+ *  - JSON literals or plain text for strings/primitives
+ */
+function coerceCliArg(rawVal: string, declaredType?: SplType, baseDirs: string[] = []): unknown {
+  if (rawVal.startsWith("@@")) {
+    return coerceRawStringForType(rawVal.slice(1), declaredType, false);
+  }
+  if (rawVal.startsWith("@") && rawVal.length > 1) {
+    const resolved = resolveAtFilePath(rawVal.slice(1), baseDirs);
+    const content = fs.readFileSync(resolved, "utf8");
+    return coerceRawStringForType(content, declaredType, true);
+  }
+  return coerceRawStringForType(rawVal, declaredType, false);
+}
+
+function formatFnSignature(fn: CheckedFunction): string {
+  const prefix = fn.isAsync ? "async " : "";
+  const params = fn.params.map((p) => `${p.name}: ${canonicalTypeString(p.type)}`).join(", ");
+  return `${prefix}${fn.name}(${params}) -> ${canonicalTypeString(fn.retType)}`;
+}
+
+function formatDefaultPreview(val: unknown): string {
+  try {
+    const s = canonicalJsonStringify(val);
+    return s.length > 48 ? `${s.slice(0, 45)}...` : s;
+  } catch {
+    return String(val);
+  }
+}
+
+async function promptModuleInvocation(opts: {
+  moduleName?: string;
+  fileLabel: string;
+  functions: CheckedFunction[];
+  explicitFnName?: string;
+  explicitArgs: Record<string, unknown>;
+  defaultArgs: Record<string, unknown>;
+  baseDirs: string[];
+}): Promise<{ fn: CheckedFunction; args: Record<string, unknown> } | null> {
+  const { moduleName, fileLabel, functions, explicitFnName, explicitArgs, defaultArgs, baseDirs } = opts;
+
+  // Check if we can resolve everything without opening readline at all
+  if (explicitFnName) {
+    const chosen = functions.find((f) => f.name === explicitFnName);
+    if (!chosen) {
+      const avail = functions.map((f) => f.name).join(", ");
+      throw new Error(`Function '${explicitFnName}' not found (available: ${avail})`);
+    }
+    const merged: Record<string, unknown> = {};
+    const missingParams: CheckedFunction["params"] = [];
+    for (const p of chosen.params) {
+      if (Object.prototype.hasOwnProperty.call(explicitArgs, p.name)) {
+        merged[p.name] = explicitArgs[p.name];
+      } else if (Object.prototype.hasOwnProperty.call(defaultArgs, p.name)) {
+        merged[p.name] = defaultArgs[p.name];
+      } else {
+        missingParams.push(p);
+      }
+    }
+    if (missingParams.length === 0) {
+      return { fn: chosen, args: merged };
+    }
+    if (!process.stdin.isTTY) {
+      const list = missingParams.map((m) => `  - ${m.name}: ${canonicalTypeString(m.type)}`).join("\n");
+      const hint = missingParams.map((m) => `--arg ${m.name}=...`).join(" ");
+      throw new Error(
+        `Missing required argument(s) for ${chosen.name}:\n${list}\n\nProvide them via --inputs <file.json> or:\n  spl run ${fileLabel} --fn ${chosen.name} ${hint}`
+      );
+    }
+  }
+
+  const isInteractiveTty = Boolean(process.stdin.isTTY);
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stderr,
+    terminal: isInteractiveTty,
+  });
+
+  // For piped/non-TTY stdin, buffer all incoming lines so fast EOF never drops queued answers
+  const queuedLines: string[] = [];
+  let stdinClosed = false;
+  let lineWaiter: ((line: string | null) => void) | null = null;
+  if (!isInteractiveTty) {
+    rl.on("line", (line) => {
+      if (lineWaiter) {
+        const w = lineWaiter;
+        lineWaiter = null;
+        w(line);
+      } else {
+        queuedLines.push(line);
+      }
+    });
+    rl.on("close", () => {
+      stdinClosed = true;
+      if (lineWaiter) {
+        const w = lineWaiter;
+        lineWaiter = null;
+        w(null);
+      }
+    });
+  }
+
+  const askLine = async (promptText: string): Promise<string | null> => {
+    if (isInteractiveTty) {
+      try {
+        return await rl.question(promptText);
+      } catch {
+        return null;
+      }
+    }
+    process.stderr.write(promptText);
+    if (queuedLines.length > 0) {
+      return queuedLines.shift()!;
+    }
+    if (stdinClosed) {
+      return null;
+    }
+    return new Promise<string | null>((resolve) => {
+      lineWaiter = resolve;
+    });
+  };
+
+  try {
+    let chosen: CheckedFunction | undefined;
+    if (explicitFnName) {
+      chosen = functions.find((f) => f.name === explicitFnName);
+    } else {
+      const header = moduleName ? `Module ${c.bold(moduleName, true)}` : c.bold("SPL v5 Module", true);
+      process.stderr.write(`\n${header} ${c.dim(`(${fileLabel})`, true)}\n`);
+      process.stderr.write(`${c.bold("Select a function to call:", true)}\n`);
+      functions.forEach((fn, idx) => {
+        process.stderr.write(`  ${c.cyan(String(idx + 1), true)}. ${formatFnSignature(fn)}\n`);
+      });
+
+      while (!chosen) {
+        const rangeLabel = functions.length === 1 ? "1" : `1-${functions.length}`;
+        const rawChoice = await askLine(
+          `${c.bold("Function", true)} ${c.dim(`[${rangeLabel}, name, default 1, or q to quit]`, true)}: `
+        );
+        if (rawChoice === null) return null;
+        const trimmed = rawChoice.trim();
+        if (trimmed === "") {
+          chosen = functions[0];
+          break;
+        }
+        if (trimmed.toLowerCase() === "q" || trimmed.toLowerCase() === "quit" || trimmed.toLowerCase() === "exit") {
+          return null;
+        }
+        if (/^\d+$/.test(trimmed)) {
+          const idx = Number(trimmed) - 1;
+          if (idx >= 0 && idx < functions.length) {
+            chosen = functions[idx];
+            break;
+          }
+        }
+        const byName = functions.find((f) => f.name === trimmed);
+        if (byName) {
+          chosen = byName;
+          break;
+        }
+        process.stderr.write(
+          `${c.red("Invalid selection.", true)} Enter a number (${rangeLabel}), function name, or 'q' to quit.\n`
+        );
+      }
+    }
+
+    if (!chosen) return null;
+
+    const finalArgs: Record<string, unknown> = {};
+    const paramsToAsk = chosen.params.filter((p) => !Object.prototype.hasOwnProperty.call(explicitArgs, p.name));
+    for (const p of chosen.params) {
+      if (Object.prototype.hasOwnProperty.call(explicitArgs, p.name)) {
+        finalArgs[p.name] = explicitArgs[p.name];
+      }
+    }
+
+    if (paramsToAsk.length > 0) {
+      process.stderr.write(
+        `\n${c.bold(`Arguments for ${chosen.name}`, true)} ${c.dim("(enter JSON, plain text, or @<file>):", true)}\n`
+      );
+      for (const p of paramsToAsk) {
+        const hasDefault = Object.prototype.hasOwnProperty.call(defaultArgs, p.name);
+        const defaultVal = hasDefault ? defaultArgs[p.name] : undefined;
+        const typeLabel = canonicalTypeString(p.type);
+        const hintParts: string[] = [];
+        if (hasDefault) {
+          hintParts.push(`default: ${formatDefaultPreview(defaultVal)}`);
+        } else if (p.type.kind === "nullable") {
+          hintParts.push("default: null");
+        }
+        const hintStr = hintParts.length > 0 ? ` ${c.dim(`[${hintParts.join(", ")}]`, true)}` : "";
+
+        while (true) {
+          const rawAnswer = await askLine(`  ${c.cyan(p.name, true)} ${c.dim(`(${typeLabel})`, true)}${hintStr}: `);
+          if (rawAnswer === null) {
+            throw new Error(`Input aborted before providing argument '${p.name}'`);
+          }
+          if (rawAnswer === "" && hasDefault) {
+            const vRes = validateRuntimeValue(defaultVal, p.type, p.name);
+            if (vRes.ok) {
+              finalArgs[p.name] = vRes.value;
+              break;
+            }
+            process.stderr.write(`  ${c.red("Default invalid:", true)} ${vRes.message}\n`);
+            continue;
+          }
+          if (rawAnswer === "" && p.type.kind === "nullable") {
+            finalArgs[p.name] = null;
+            break;
+          }
+          try {
+            const parsedVal = coerceCliArg(rawAnswer, p.type, baseDirs);
+            const vRes = validateRuntimeValue(parsedVal, p.type, p.name);
+            if (!vRes.ok) {
+              throw new Error(vRes.message);
+            }
+            finalArgs[p.name] = vRes.value;
+            break;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            process.stderr.write(`  ${c.red("Invalid value:", true)} ${msg}\n`);
+            if (!process.stdin.isTTY) {
+              throw new Error(`Invalid argument '${p.name}': ${msg}`);
+            }
+          }
+        }
+      }
+      process.stderr.write("\n");
+    }
+
+    return { fn: chosen, args: finalArgs };
+  } finally {
+    rl.close();
+  }
 }
 
 async function loadJsTools(modPath?: string): Promise<Record<string, JsToolHandler> | undefined> {
@@ -568,14 +1028,25 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
   fs.mkdirSync(targetDir, { recursive: true });
 
   const catPath = path.join(targetDir, "catalog.toml");
-  const wfPath = path.join(targetDir, "workflow.txt");
 
-  if (!parsed.bools.force && (fs.existsSync(catPath) || fs.existsSync(wfPath))) {
-    throw new Error(`catalog.toml or workflow.txt already exists in '${targetDir}'. Use --force to overwrite.`);
+  if (!parsed.bools.force && fs.existsSync(catPath)) {
+    throw new Error(`catalog.toml already exists in '${targetDir}'. Use --force to overwrite.`);
   }
 
   const starterCatalogToml = [
-    "# SPL v5 Signature Catalog — only declared capabilities are allowed.",
+    "# SPL v5 Signature Catalog & Workflow — only declared capabilities are allowed.",
+    "",
+    "[workflow]",
+    'output = "workflow.spl"',
+    'prompt = """',
+    "Take a string input called text.",
+    'Use classifier_default to decide whether text is "positive", "negative", or "neutral" with min_confidence 0.7.',
+    'If uncertain, return { sentiment: "uncertain", summary: "Needs human review" }.',
+    "Otherwise ask the default model for a 1-sentence summary and return { sentiment, summary }.",
+    '"""',
+    "",
+    "[workflow.inputs]",
+    'text = "Loved the fast delivery!"',
     "",
     "[models]",
     'default = "gpt-4.1"',
@@ -588,22 +1059,14 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
     "",
   ].join("\n");
 
-  const starterProse = [
-    "Take a string input called text.",
-    'Use classifier_default to decide whether text is "positive", "negative", or "neutral" with min_confidence 0.7.',
-    'If uncertain, return { sentiment: "uncertain", summary: "Needs human review" }.',
-    "Otherwise ask the default model for a 1-sentence summary and return { sentiment, summary }.",
-  ].join("\n") + "\n";
-
   fs.writeFileSync(catPath, starterCatalogToml, "utf8");
-  fs.writeFileSync(wfPath, starterProse, "utf8");
 
-  console.log(`${c.green("✓")} Created ${c.cyan(path.relative(process.cwd(), catPath) || "catalog.toml")}`);
-  console.log(`${c.green("✓")} Created ${c.cyan(path.relative(process.cwd(), wfPath) || "workflow.txt")}`);
+  const displayCat = formatDisplayPath(catPath);
+  console.log(`${c.green("✓")} Created ${c.cyan(displayCat)}`);
   console.log("");
   console.log("Next steps:");
-  console.log(`  1. spl translate workflow.txt -o workflow.spl`);
-  console.log(`  2. spl run workflow.spl --arg text="Loved the fast delivery!"`);
+  console.log(`  1. spl translate ${displayCat}`);
+  console.log(`  2. spl run ${displayCat}`);
 }
 
 async function cmdInspect(rawArgs: string[]): Promise<void> {
@@ -621,12 +1084,15 @@ async function cmdInspect(rawArgs: string[]): Promise<void> {
 
   const srcPath = parsed.positionals[0];
   const quiet = Boolean(parsed.bools.quiet);
-  const { catalog } = resolveCatalog(parsed.values.catalog, quiet);
+  const resolvedCat = resolveCatalog(parsed.values.catalog, quiet);
   const raw = readTextOrStdin(srcPath);
 
-  let res: ReturnType<typeof checkSource>;
+  let res: CheckResult;
+  let lockSha256: string | undefined;
   try {
-    res = checkSource(raw, catalog);
+    const out = await checkSourceWithManifest(raw, resolvedCat.catalog, resolvedCat.manifest, resolvedCat.pathUsed);
+    res = out.checkedRes;
+    lockSha256 = out.lockSha256;
   } catch (err) {
     if (err instanceof SplCompileError) {
       console.error(formatCompileError(err, raw));
@@ -637,12 +1103,15 @@ async function cmdInspect(rawArgs: string[]): Promise<void> {
   }
 
   const prog = res.checked;
+  const visibleFns = prog.functions.filter((f) => !f.name.startsWith("__pkg_"));
 
   if (parsed.bools.json || !process.stdout.isTTY) {
     const info = {
       spec_version: "5",
+      ...(prog.moduleName ? { module: prog.moduleName } : {}),
       source_sha256: res.sha256,
       catalog_sha256: res.catalogSha256,
+      ...(lockSha256 ? { lock_sha256: lockSha256 } : {}),
       capabilities: res.capabilities,
       inputs: prog.inputs.map((i) => ({
         name: i.name,
@@ -653,7 +1122,7 @@ async function cmdInspect(rawArgs: string[]): Promise<void> {
         name: s.name,
         type: canonicalTypeString(s.type),
       })),
-      functions: prog.functions.map((f) => ({
+      functions: visibleFns.map((f) => ({
         name: f.name,
         params: f.params.map((p) => `${p.name}: ${canonicalTypeString(p.type)}`),
         return_type: canonicalTypeString(f.retType),
@@ -664,9 +1133,14 @@ async function cmdInspect(rawArgs: string[]): Promise<void> {
     return;
   }
 
-  console.log(`${c.bold("SPL v5 Program")} ${c.dim(`(${srcPath})`)}`);
+  console.log(
+    `${c.bold(prog.moduleName ? `SPL v5 Module '${prog.moduleName}'` : "SPL v5 Program")} ${c.dim(`(${srcPath})`)}`
+  );
   console.log(`  Source SHA-256   : ${c.cyan(res.sha256)}`);
   console.log(`  Catalog SHA-256  : ${c.dim(res.catalogSha256)}`);
+  if (lockSha256) {
+    console.log(`  Lock SHA-256     : ${c.dim(lockSha256)}`);
+  }
   console.log(
     `  Capabilities     : ${
       res.capabilities.length > 0 ? res.capabilities.map((x) => c.yellow(x)).join(", ") : c.dim("(pure — none)")
@@ -689,8 +1163,8 @@ async function cmdInspect(rawArgs: string[]): Promise<void> {
   }
 
   console.log("");
-  console.log(c.bold(`Functions (${prog.functions.length}):`));
-  for (const fn of prog.functions) {
+  console.log(c.bold(`Functions (${visibleFns.length}):`));
+  for (const fn of visibleFns) {
     const sig = `${fn.name}(${fn.params.map((p) => `${p.name}: ${canonicalTypeString(p.type)}`).join(", ")}) -> ${canonicalTypeString(fn.retType)}`;
     console.log(`  ${c.cyan(sig)}  ${c.dim(`locals=${fn.localsCount}`)}`);
   }
@@ -710,11 +1184,16 @@ async function cmdCheck(rawArgs: string[]): Promise<void> {
 
   const srcPath = parsed.positionals[0];
   const quiet = Boolean(parsed.bools.quiet);
-  const { catalog } = resolveCatalog(parsed.values.catalog, quiet);
+  const resolvedCat = resolveCatalog(parsed.values.catalog, quiet);
   const src = readTextOrStdin(srcPath);
 
   try {
-    const res = checkSource(src, catalog);
+    const { checkedRes: res } = await checkSourceWithManifest(
+      src,
+      resolvedCat.catalog,
+      resolvedCat.manifest,
+      resolvedCat.pathUsed
+    );
     if (!quiet) {
       console.error(
         `${c.green("✓", true)} Verified ${c.cyan(srcPath, true)} ${c.dim(
@@ -746,10 +1225,91 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
     { name: "json", takesValue: false },
     { name: "help", short: "h", takesValue: false },
   ]);
-  if (parsed.bools.help || parsed.positionals.length === 0) {
+  if (parsed.bools.help) {
     printCommandHelp("translate");
-    if (!parsed.bools.help) process.exitCode = 1;
     return;
+  }
+
+  const quiet = Boolean(parsed.bools.quiet);
+  const enableStream = !quiet && !parsed.bools["no-stream"];
+
+  let rawTarget = parsed.positionals[0];
+  let tomlSourcePath: string | undefined;
+
+  if (!rawTarget) {
+    if (parsed.values.catalog) {
+      tomlSourcePath = parsed.values.catalog;
+      rawTarget = parsed.values.catalog;
+    } else if (fs.existsSync(path.resolve("spl.toml"))) {
+      tomlSourcePath = path.resolve("spl.toml");
+      rawTarget = "./spl.toml";
+    } else if (fs.existsSync(path.resolve("catalog.toml"))) {
+      tomlSourcePath = path.resolve("catalog.toml");
+      rawTarget = "./catalog.toml";
+    } else {
+      printCommandHelp("translate");
+      process.exitCode = 1;
+      return;
+    }
+  } else if (rawTarget.toLowerCase().endsWith(".toml")) {
+    tomlSourcePath = rawTarget;
+  }
+
+  let catalog: ReturnType<typeof createEmptyCatalog>;
+  let workflow: EmbeddedWorkflowConfig | undefined;
+  let manifest: PackageManifest | undefined;
+  let manifestPathUsed: string | undefined;
+  let prose: string;
+  let outPath: string | undefined = parsed.values.out;
+
+  if (tomlSourcePath) {
+    if (!fs.existsSync(tomlSourcePath)) {
+      throw new Error(`TOML workflow file not found: '${tomlSourcePath}'`);
+    }
+    const parsedToml = parsePackageManifestText(fs.readFileSync(tomlSourcePath, "utf8"), tomlSourcePath);
+    workflow = parsedToml.workflow;
+    manifest = parsedToml;
+    manifestPathUsed = tomlSourcePath;
+    if (parsed.values.catalog && path.resolve(parsed.values.catalog) !== path.resolve(tomlSourcePath)) {
+      const alt = resolveCatalog(parsed.values.catalog, quiet);
+      catalog = alt.catalog;
+      manifest = alt.manifest;
+      manifestPathUsed = alt.pathUsed;
+    } else {
+      catalog = parsedToml.catalog;
+    }
+    if (!workflow?.prompt) {
+      throw new Error(
+        `No '[workflow].prompt' found in '${tomlSourcePath}'. Add a 'prompt = """..."""' field under [workflow] or pass a prose file.`
+      );
+    }
+    prose = workflow.prompt;
+    if (!outPath && workflow.output) {
+      outPath = resolveRelativeToConfig(workflow.output, tomlSourcePath);
+    }
+  } else {
+    const resolved = resolveCatalog(parsed.values.catalog, quiet);
+    catalog = resolved.catalog;
+    workflow = resolved.workflow;
+    manifest = resolved.manifest;
+    manifestPathUsed = resolved.pathUsed;
+    prose = readTextOrStdin(rawTarget);
+  }
+
+  let importedModules: Record<string, string[]> | undefined;
+  let importedSignatures: string[] | undefined;
+  let checkSourceFn: ((source: string) => CheckResult) | undefined;
+  if (manifest && manifestPathUsed && Object.keys(manifest.dependencies).length > 0) {
+    const projDir = path.dirname(path.resolve(manifestPathUsed));
+    const audit = await auditProjectDependencies(projDir, manifest, {
+      existingLock: loadExistingLockfile(projDir),
+    });
+    if (Object.keys(audit.importedModules).length > 0) {
+      importedModules = audit.importedModules;
+      importedSignatures = audit.importedSignatures;
+    }
+    const directDeps = Object.keys(manifest.dependencies);
+    checkSourceFn = (code) => linkAndCheckSource(code, catalog, audit, directDeps);
   }
 
   if (!process.env.OPENAI_API_KEY) {
@@ -758,14 +1318,13 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
     );
   }
 
-  const prosePath = parsed.positionals[0];
-  const quiet = Boolean(parsed.bools.quiet);
-  const enableStream = !quiet && !parsed.bools["no-stream"];
-  const { catalog } = resolveCatalog(parsed.values.catalog, quiet);
-  const model = resolveTranslatorModel(parsed.values.model, catalog);
-  const maxAttempts = Number(parsed.values["max-attempts"] ?? "3");
-  const temperature = parsed.values.temperature !== undefined ? Number(parsed.values.temperature) : undefined;
-  const prose = readTextOrStdin(prosePath);
+  const model = resolveTranslatorModel(parsed.values.model ?? workflow?.model, catalog);
+  const maxAttempts =
+    parsed.values["max-attempts"] !== undefined
+      ? Number(parsed.values["max-attempts"])
+      : (workflow?.max_attempts ?? 3);
+  const temperature =
+    parsed.values.temperature !== undefined ? Number(parsed.values.temperature) : workflow?.temperature;
 
   const client = createOfficialOpenAiClient();
   let printer: StreamingSplPrinter | null = null;
@@ -775,6 +1334,10 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
     catalog,
     client,
     model,
+    inputs: workflow?.inputs,
+    importedModules,
+    importedSignatures,
+    checkSourceFn,
     temperature,
     maxAttempts,
     stream: enableStream,
@@ -782,7 +1345,7 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
       ? undefined
       : (ev) => {
           if (ev.type === "attempt_start") {
-            console.error(c.dim(`→ Translating ${prosePath} with ${ev.model} (attempt ${ev.attempt}/${ev.maxAttempts})...`, true));
+            console.error(c.dim(`→ Translating ${rawTarget} with ${ev.model} (attempt ${ev.attempt}/${ev.maxAttempts})...`, true));
             if (enableStream) {
               printer = new StreamingSplPrinter((chunk) => process.stderr.write(chunk), {
                 useColor: useColorStderr,
@@ -809,13 +1372,14 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
     if (!quiet) console.error(`${c.green("✓", true)} Saved SPL source -> ${c.cyan(parsed.values["emit-source"], true)}`);
   }
 
-  if (parsed.values.out) {
-    writeFileEnsuringDir(parsed.values.out, formattedSource);
+  if (outPath) {
+    writeFileEnsuringDir(outPath, formattedSource);
+    const displayOut = formatDisplayPath(outPath);
     if (parsed.bools.json) {
       process.stdout.write(
         JSON.stringify(
           {
-            out: parsed.values.out,
+            out: displayOut,
             attempts: res.attempts,
             source_sha256: res.checked.sha256,
             capabilities: res.checked.capabilities,
@@ -826,7 +1390,7 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
       );
     } else if (!quiet) {
       console.error(
-        `${c.green("✓", true)} Translated ${prosePath} -> ${c.cyan(parsed.values.out, true)} in ${res.attempts} attempt(s)`
+        `${c.green("✓", true)} Translated ${rawTarget} -> ${c.cyan(displayOut, true)} in ${res.attempts} attempt(s)`
       );
       console.error(
         c.dim(
@@ -836,14 +1400,22 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
           true
         )
       );
-      const reqInputs = res.checked.checked.inputs.filter((i) => !i.defaultExpr);
+      const embeddedInputKeys = new Set(Object.keys(workflow?.inputs ?? {}));
+      const reqInputs = res.checked.checked.inputs.filter((i) => !i.defaultExpr && !embeddedInputKeys.has(i.name));
       const reqMounts = [...getRequiredMountRoots(res.checked.capabilities, catalog).keys()];
-      if (reqInputs.length > 0 || reqMounts.length > 0) {
+      if (tomlSourcePath) {
         const hintParts = [
           ...reqInputs.map((i) => `--arg ${i.name}=<${canonicalTypeString(i.type)}>`),
           ...reqMounts.map(formatMountFlagHint),
         ];
-        console.error(c.dim(`  Run: spl run ${parsed.values.out} ${hintParts.join(" ")}`, true));
+        const suffix = hintParts.length > 0 ? ` ${hintParts.join(" ")}` : "";
+        console.error(c.dim(`  Run: spl run ${formatDisplayPath(tomlSourcePath)}${suffix}`, true));
+      } else if (reqInputs.length > 0 || reqMounts.length > 0) {
+        const hintParts = [
+          ...reqInputs.map((i) => `--arg ${i.name}=<${canonicalTypeString(i.type)}>`),
+          ...reqMounts.map(formatMountFlagHint),
+        ];
+        console.error(c.dim(`  Run: spl run ${displayOut} ${hintParts.join(" ")}`, true));
       }
     }
   } else {
@@ -854,6 +1426,7 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
 async function cmdRun(rawArgs: string[]): Promise<void> {
   const parsed = parseFlags(rawArgs, [
     { name: "catalog", short: "c", takesValue: true },
+    { name: "fn", short: "f", aliases: ["function"], takesValue: true },
     { name: "inputs", short: "i", aliases: ["input"], takesValue: true },
     { name: "input-json", takesValue: true },
     { name: "arg", takesValue: true, multi: true },
@@ -885,37 +1458,47 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
     return;
   }
 
-  const filePath = parsed.positionals[0];
-  const quiet = Boolean(parsed.bools.quiet);
-  const { catalog } = resolveCatalog(parsed.values.catalog, quiet);
-  const raw = readTextOrStdin(filePath);
-
-  let checkedRes: ReturnType<typeof checkSource>;
-  if (filePath.endsWith(".spl") || filePath === "-") {
-    try {
-      checkedRes = checkSource(raw, catalog);
-    } catch (err) {
-      if (err instanceof SplCompileError) {
-        console.error(formatCompileError(err, raw));
-        process.exitCode = 1;
-        return;
-      }
-      throw err;
+  // Allow passing both `<module.spl> <catalog.toml>` (or `<catalog.toml> <module.spl>`) positionally
+  let filePath = parsed.positionals[0];
+  let catalogFlagPath = parsed.values.catalog;
+  if (parsed.positionals.length >= 2 && !catalogFlagPath) {
+    const [p0, p1] = parsed.positionals;
+    if (p1.toLowerCase().endsWith(".toml")) {
+      filePath = p0;
+      catalogFlagPath = p1;
+    } else if (p0.toLowerCase().endsWith(".toml")) {
+      filePath = p1;
+      catalogFlagPath = p0;
     }
-  } else {
+  }
+  const quiet = Boolean(parsed.bools.quiet);
+
+  let catalog: ReturnType<typeof createEmptyCatalog>;
+  let workflow: EmbeddedWorkflowConfig | undefined;
+  let checkedRes: CheckResult;
+  let lockSha256: string | undefined;
+  let displaySourcePath = filePath;
+  const baseDirs: string[] = [];
+
+  const runTranslateInMemory = async (proseText: string, label: string): Promise<CheckResult> => {
     if (!process.env.OPENAI_API_KEY) {
       throw new Error("OPENAI_API_KEY is required to auto-translate natural-language prose");
     }
-    const model = resolveTranslatorModel(parsed.values.model, catalog);
-    const maxAttempts = Number(parsed.values["max-attempts"] ?? "3");
-    const temperature = parsed.values.temperature !== undefined ? Number(parsed.values.temperature) : undefined;
+    const model = resolveTranslatorModel(parsed.values.model ?? workflow?.model, catalog);
+    const maxAttempts =
+      parsed.values["max-attempts"] !== undefined
+        ? Number(parsed.values["max-attempts"])
+        : (workflow?.max_attempts ?? 3);
+    const temperature =
+      parsed.values.temperature !== undefined ? Number(parsed.values.temperature) : workflow?.temperature;
     const enableStream = !quiet && !parsed.bools["no-stream"];
     let runPrinter: StreamingSplPrinter | null = null;
     const translated = await translateProseToSpl({
-      prose: raw,
+      prose: proseText,
       catalog,
       client: createOfficialOpenAiClient(),
       model,
+      inputs: workflow?.inputs,
       temperature,
       maxAttempts,
       stream: enableStream,
@@ -923,7 +1506,7 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
         ? undefined
         : (ev) => {
             if (ev.type === "attempt_start") {
-              console.error(c.dim(`→ Translating ${filePath} with ${ev.model} (attempt ${ev.attempt}/${ev.maxAttempts})...`, true));
+              console.error(c.dim(`→ Translating ${label} with ${ev.model} (attempt ${ev.attempt}/${ev.maxAttempts})...`, true));
               if (enableStream) {
                 runPrinter = new StreamingSplPrinter((chunk) => process.stderr.write(chunk), {
                   useColor: useColorStderr,
@@ -941,29 +1524,137 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
             }
           },
     });
-    checkedRes = translated.checked;
+    return translated.checked;
+  };
+
+  if (filePath.toLowerCase().endsWith(".toml")) {
+    if (!fs.existsSync(filePath)) {
+      throw new Error(`TOML workflow file not found: '${filePath}'`);
+    }
+    baseDirs.push(path.dirname(path.resolve(filePath)));
+    const parsedToml = parsePackageManifestText(fs.readFileSync(filePath, "utf8"), filePath);
+    workflow = parsedToml.workflow;
+    const altCat =
+      catalogFlagPath && path.resolve(catalogFlagPath) !== path.resolve(filePath)
+        ? resolveCatalog(catalogFlagPath, quiet)
+        : undefined;
+    catalog = altCat ? altCat.catalog : parsedToml.catalog;
+    const activeManifest = altCat?.manifest ?? parsedToml;
+    const activeManifestPath = altCat?.pathUsed ?? filePath;
+
+    const resolvedSplPath = workflow?.output ? resolveRelativeToConfig(workflow.output, filePath) : undefined;
+    if (resolvedSplPath && fs.existsSync(resolvedSplPath)) {
+      displaySourcePath = formatDisplayPath(resolvedSplPath);
+      baseDirs.push(path.dirname(path.resolve(resolvedSplPath)));
+      if (!quiet) console.error(c.dim(`Running workflow: ${displaySourcePath}`, true));
+      const splSrc = fs.readFileSync(resolvedSplPath, "utf8");
+      try {
+        const out = await checkSourceWithManifest(splSrc, catalog, activeManifest, activeManifestPath);
+        checkedRes = out.checkedRes;
+        lockSha256 = out.lockSha256;
+      } catch (err) {
+        if (err instanceof SplCompileError) {
+          console.error(formatCompileError(err, splSrc));
+          process.exitCode = 1;
+          return;
+        }
+        throw err;
+      }
+    } else if (workflow?.prompt) {
+      checkedRes = await runTranslateInMemory(workflow.prompt, filePath);
+    } else {
+      throw new Error(
+        `TOML file '${filePath}' has neither an existing '[workflow].output' .spl file nor a '[workflow].prompt' to translate.`
+      );
+    }
+  } else {
+    if (filePath !== "-") {
+      baseDirs.push(path.dirname(path.resolve(filePath)));
+    }
+    const resolved = resolveCatalog(catalogFlagPath, quiet);
+    if (resolved.pathUsed) {
+      baseDirs.push(path.dirname(path.resolve(resolved.pathUsed)));
+    }
+    catalog = resolved.catalog;
+    workflow = resolved.workflow;
+    const raw = readTextOrStdin(filePath);
+
+    if (filePath.endsWith(".spl") || filePath === "-") {
+      try {
+        const out = await checkSourceWithManifest(raw, catalog, resolved.manifest, resolved.pathUsed);
+        checkedRes = out.checkedRes;
+        lockSha256 = out.lockSha256;
+      } catch (err) {
+        if (err instanceof SplCompileError) {
+          console.error(formatCompileError(err, raw));
+          process.exitCode = 1;
+          return;
+        }
+        throw err;
+      }
+    } else {
+      checkedRes = await runTranslateInMemory(raw, filePath);
+    }
   }
 
   const prog = checkedRes.checked;
-  const inputTypeMap = new Map(prog.inputs.map((inp) => [inp.name, inp.type]));
+  const visibleFunctions = prog.functions.filter((f) => !f.name.startsWith("__pkg_"));
+  const hasMain = visibleFunctions.some((f) => f.name === "main" && f.params.length === 0);
+  const isModuleInvocation = Boolean(prog.moduleName || parsed.values.fn || !hasMain);
 
-  // Build inputs from --inputs / --input-json / repeatable --arg key=val
-  const inputs: Record<string, unknown> = {};
+  // Build explicit CLI values from --inputs -> --input-json -> repeatable --arg key=val (supports @file)
+  const explicitCliValues: Record<string, unknown> = {};
   if (parsed.values.inputs) {
-    Object.assign(inputs, canonicalJsonParse(fs.readFileSync(parsed.values.inputs, "utf8")) as Record<string, unknown>);
+    Object.assign(
+      explicitCliValues,
+      canonicalJsonParse(fs.readFileSync(parsed.values.inputs, "utf8")) as Record<string, unknown>
+    );
   }
   if (parsed.values["input-json"]) {
-    Object.assign(inputs, canonicalJsonParse(parsed.values["input-json"]) as Record<string, unknown>);
+    Object.assign(explicitCliValues, canonicalJsonParse(parsed.values["input-json"]) as Record<string, unknown>);
   }
+
+  const inputTypeMap = new Map<string, SplType>(prog.inputs.map((inp) => [inp.name, inp.type]));
+  // If --fn is specified, also seed param types for --arg coercion
+  const preselectedFn = parsed.values.fn ? prog.functions.find((f) => f.name === parsed.values.fn) : undefined;
+  const paramTypeMap = new Map<string, SplType>(
+    (preselectedFn ? preselectedFn.params : prog.functions.flatMap((f) => f.params)).map((p) => [p.name, p.type])
+  );
   for (const argSpec of parsed.multi.arg ?? []) {
     const eq = argSpec.indexOf("=");
     if (eq <= 0) throw new Error(`Invalid --arg '${argSpec}'; expected key=value`);
     const k = argSpec.slice(0, eq);
     const v = argSpec.slice(eq + 1);
-    inputs[k] = coerceCliArg(v, inputTypeMap.get(k));
+    const declaredType = inputTypeMap.get(k) ?? paramTypeMap.get(k);
+    explicitCliValues[k] = coerceCliArg(v, declaredType, baseDirs);
   }
 
-  // Friendly pre-flight check for missing required inputs
+  const inputs: Record<string, unknown> = {
+    ...(workflow?.inputs ?? {}),
+    ...explicitCliValues,
+  };
+
+  let entryFn: string | undefined;
+  let entryArgs: Record<string, unknown> | undefined;
+
+  if (isModuleInvocation) {
+    const picked = await promptModuleInvocation({
+      moduleName: prog.moduleName,
+      fileLabel: displaySourcePath,
+      functions: visibleFunctions,
+      explicitFnName: parsed.values.fn,
+      explicitArgs: explicitCliValues,
+      defaultArgs: workflow?.inputs ?? {},
+      baseDirs,
+    });
+    if (!picked) {
+      return;
+    }
+    entryFn = picked.fn.name;
+    entryArgs = picked.args;
+  }
+
+  // Friendly pre-flight check for missing required top-level `input` declarations (legacy programs)
   const missing = prog.inputs.filter(
     (inp) => !inp.defaultExpr && !Object.prototype.hasOwnProperty.call(inputs, inp.name)
   );
@@ -971,7 +1662,7 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
     const list = missing.map((m) => `  - ${m.name}: ${canonicalTypeString(m.type)}`).join("\n");
     const example = missing.map((m) => `--arg ${m.name}=...`).join(" ");
     throw new Error(
-      `Missing required input(s) for ${filePath}:\n${list}\n\nProvide them via --inputs <file.json> or:\n  spl run ${filePath} ${example}`
+      `Missing required input(s) for ${displaySourcePath}:\n${list}\n\nProvide them via --inputs <file.json> or:\n  spl run ${displaySourcePath} ${example}`
     );
   }
 
@@ -1022,7 +1713,10 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
     trace = await runProgram({
       checked: prog,
       sourceSha256: checkedRes.sha256,
+      lockSha256,
       catalog,
+      entryFn,
+      entryArgs,
       inputs,
       initialState,
       limits,
@@ -1100,7 +1794,14 @@ async function cmdReplay(rawArgs: string[]): Promise<void> {
   const src = readTextOrStdin(srcPath);
   const strict = Boolean(parsed.bools.strict);
   const quiet = Boolean(parsed.bools.quiet);
-  const { catalog } = resolveCatalog(parsed.values.catalog, quiet);
+  const resolvedCat = resolveCatalog(parsed.values.catalog, quiet);
+  const { catalog } = resolvedCat;
+  const { checkedRes: replayChecked, lockSha256: replayLockSha256 } = await checkSourceWithManifest(
+    src,
+    catalog,
+    resolvedCat.manifest,
+    resolvedCat.pathUsed
+  );
 
   let inputs: Record<string, unknown> = {};
   let initialState: Record<string, unknown> = {};
@@ -1146,8 +1847,12 @@ async function cmdReplay(rawArgs: string[]): Promise<void> {
   let trace: NormativeTrace;
   try {
     trace = await runProgram({
-      source: src,
+      checked: replayChecked.checked,
+      sourceSha256: replayChecked.sha256,
+      lockSha256: replayLockSha256,
       catalog,
+      entryFn: prevTrace?.entry_fn,
+      entryArgs: prevTrace?.entry_args,
       inputs,
       initialState,
       limits,
@@ -1196,6 +1901,382 @@ async function cmdReplay(rawArgs: string[]): Promise<void> {
   }
 }
 
+// --- Package Manager & Dual-Target Build Commands ---
+
+function resolveManifestForPkgCmd(flagPath?: string, fallbackDir = "."): { manifestPath: string; projectDir: string } {
+  if (flagPath) {
+    const resolved = path.resolve(flagPath);
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      const found = findManifestInDir(resolved);
+      if (!found) throw new Error(`No spl.toml found in '${flagPath}'`);
+      return { manifestPath: found, projectDir: resolved };
+    }
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`Manifest file not found: '${flagPath}'`);
+    }
+    return { manifestPath: resolved, projectDir: path.dirname(resolved) };
+  }
+  const dir = path.resolve(fallbackDir);
+  const found = findManifestInDir(dir);
+  if (!found) {
+    throw new Error(`No spl.toml found in '${dir}'. Create one or run 'spl init'.`);
+  }
+  return { manifestPath: found, projectDir: path.dirname(found) };
+}
+
+async function cmdAdd(rawArgs: string[]): Promise<void> {
+  const parsed = parseFlags(rawArgs, [
+    { name: "path", takesValue: true },
+    { name: "git", takesValue: true },
+    { name: "tag", takesValue: true },
+    { name: "rev", takesValue: true },
+    { name: "branch", takesValue: true },
+    { name: "registry", takesValue: true },
+    { name: "manifest", short: "c", aliases: ["catalog"], takesValue: true },
+    { name: "quiet", short: "q", takesValue: false },
+    { name: "help", short: "h", takesValue: false },
+  ]);
+  if (parsed.bools.help || parsed.positionals.length === 0) {
+    printCommandHelp("add");
+    if (!parsed.bools.help) process.exitCode = 1;
+    return;
+  }
+
+  const rawSpec = parsed.positionals[0];
+  let name = rawSpec;
+  let version: string | undefined;
+  const atIdx = rawSpec.lastIndexOf("@");
+  if (atIdx > 0) {
+    name = rawSpec.slice(0, atIdx);
+    version = rawSpec.slice(atIdx + 1);
+  }
+
+  const spec: DependencySpec = { name };
+  if (parsed.values.path) {
+    spec.path = parsed.values.path;
+  } else if (parsed.values.git) {
+    spec.git = parsed.values.git;
+    if (parsed.values.tag) spec.tag = parsed.values.tag;
+    if (parsed.values.rev) spec.rev = parsed.values.rev;
+    if (parsed.values.branch) spec.branch = parsed.values.branch;
+  } else {
+    spec.version = version ?? "0.1.0";
+    if (parsed.values.registry) spec.registry = parsed.values.registry;
+  }
+
+  let manifestPath: string;
+  let projectDir: string;
+  if (parsed.values.manifest) {
+    manifestPath = path.resolve(parsed.values.manifest);
+    projectDir = path.dirname(manifestPath);
+  } else {
+    const found = findManifestInDir(process.cwd());
+    if (found) {
+      manifestPath = found;
+      projectDir = path.dirname(found);
+    } else {
+      projectDir = process.cwd();
+      manifestPath = path.join(projectDir, "spl.toml");
+      fs.writeFileSync(
+        manifestPath,
+        `[package]\nname = ${JSON.stringify(path.basename(projectDir))}\nversion = "0.1.0"\nspl_version = "5"\n`,
+        "utf8"
+      );
+    }
+  }
+
+  const beforeText = fs.readFileSync(manifestPath, "utf8");
+  const updatedText = upsertDependencyInToml(beforeText, spec);
+  const manifest = parsePackageManifestText(updatedText, manifestPath);
+
+  // Verify resolution & static capability audit before writing files
+  const audit = await auditProjectDependencies(projectDir, manifest, {
+    registry: parsed.values.registry,
+  });
+
+  fs.writeFileSync(manifestPath, updatedText, "utf8");
+  const lockPath = path.join(projectDir, "spl.lock");
+  fs.writeFileSync(lockPath, serializeLockfile(audit.lock), "utf8");
+
+  if (!parsed.bools.quiet) {
+    const auditedDep = audit.audited.get(name);
+    const capBadge = auditedDep?.pure
+      ? c.green("[pure — 0 capabilities]")
+      : c.yellow(`[${auditedDep?.capabilities.join(", ") ?? ""}]`);
+    console.log(
+      `${c.green("✓")} Added ${c.cyan(name)} ${c.dim(`v${auditedDep?.pkg.version ?? "0.0.0"}`)} ${capBadge}`
+    );
+    console.log(c.dim(`  Updated ${formatDisplayPath(manifestPath)} and ${formatDisplayPath(lockPath)} (lock_sha256: ${audit.lockSha256.slice(0, 12)}...)`));
+  }
+}
+
+async function cmdRemove(rawArgs: string[]): Promise<void> {
+  const parsed = parseFlags(rawArgs, [
+    { name: "manifest", short: "c", aliases: ["catalog"], takesValue: true },
+    { name: "registry", takesValue: true },
+    { name: "quiet", short: "q", takesValue: false },
+    { name: "help", short: "h", takesValue: false },
+  ]);
+  if (parsed.bools.help || parsed.positionals.length === 0) {
+    printCommandHelp("remove");
+    if (!parsed.bools.help) process.exitCode = 1;
+    return;
+  }
+
+  const depName = parsed.positionals[0];
+  const { manifestPath, projectDir } = resolveManifestForPkgCmd(parsed.values.manifest);
+  const before = fs.readFileSync(manifestPath, "utf8");
+  const { updated, removed } = removeDependencyFromToml(before, depName);
+  if (!removed) {
+    throw new Error(`Dependency '${depName}' not found in '${formatDisplayPath(manifestPath)}'`);
+  }
+
+  fs.writeFileSync(manifestPath, updated, "utf8");
+  const manifest = parsePackageManifestText(updated, manifestPath);
+  const audit = await auditProjectDependencies(projectDir, manifest, {
+    registry: parsed.values.registry,
+  });
+  const lockPath = path.join(projectDir, "spl.lock");
+  fs.writeFileSync(lockPath, serializeLockfile(audit.lock), "utf8");
+
+  if (!parsed.bools.quiet) {
+    console.log(`${c.green("✓")} Removed ${c.cyan(depName)} from ${formatDisplayPath(manifestPath)}`);
+  }
+}
+
+async function cmdInstall(rawArgs: string[]): Promise<void> {
+  const parsed = parseFlags(rawArgs, [
+    { name: "frozen", takesValue: false },
+    { name: "registry", takesValue: true },
+    { name: "manifest", short: "c", aliases: ["catalog"], takesValue: true },
+    { name: "quiet", short: "q", takesValue: false },
+    { name: "help", short: "h", takesValue: false },
+  ]);
+  if (parsed.bools.help) {
+    printCommandHelp("install");
+    return;
+  }
+
+  const { manifestPath, projectDir } = resolveManifestForPkgCmd(parsed.values.manifest, parsed.positionals[0] ?? ".");
+  const manifest = parsePackageManifestText(fs.readFileSync(manifestPath, "utf8"), manifestPath);
+  const lockPath = path.join(projectDir, "spl.lock");
+  const existingLock = loadExistingLockfile(projectDir);
+
+  if (parsed.bools.frozen && !existingLock) {
+    throw new Error(`--frozen specified but '${formatDisplayPath(lockPath)}' does not exist`);
+  }
+
+  const audit = await auditProjectDependencies(projectDir, manifest, {
+    registry: parsed.values.registry,
+    existingLock,
+    strictLock: Boolean(parsed.bools.frozen),
+  });
+
+  if (!parsed.bools.frozen) {
+    fs.writeFileSync(lockPath, serializeLockfile(audit.lock), "utf8");
+  }
+
+  if (!parsed.bools.quiet) {
+    const count = audit.lock.packages.length;
+    console.log(
+      `${c.green("✓")} Installed & audited ${count} package(s) ${c.dim(`(lock_sha256: ${audit.lockSha256.slice(0, 12)}...)`)}`
+    );
+    if (count > 0) {
+      const rootLabel = manifest.package
+        ? `${manifest.package.name} v${manifest.package.version}`
+        : path.basename(projectDir);
+      console.log(formatAuditTree(rootLabel, audit.auditTree));
+    }
+  }
+}
+
+async function cmdUpdate(rawArgs: string[]): Promise<void> {
+  const parsed = parseFlags(rawArgs, [
+    { name: "registry", takesValue: true },
+    { name: "manifest", short: "c", aliases: ["catalog"], takesValue: true },
+    { name: "quiet", short: "q", takesValue: false },
+    { name: "help", short: "h", takesValue: false },
+  ]);
+  if (parsed.bools.help) {
+    printCommandHelp("update");
+    return;
+  }
+
+  const { manifestPath, projectDir } = resolveManifestForPkgCmd(parsed.values.manifest);
+  const manifest = parsePackageManifestText(fs.readFileSync(manifestPath, "utf8"), manifestPath);
+  const audit = await auditProjectDependencies(projectDir, manifest, {
+    registry: parsed.values.registry,
+    strictLock: false,
+  });
+
+  const lockPath = path.join(projectDir, "spl.lock");
+  fs.writeFileSync(lockPath, serializeLockfile(audit.lock), "utf8");
+
+  if (!parsed.bools.quiet) {
+    console.log(
+      `${c.green("✓")} Updated ${audit.lock.packages.length} package(s) in ${formatDisplayPath(lockPath)} ${c.dim(`(lock_sha256: ${audit.lockSha256.slice(0, 12)}...)`)}`
+    );
+  }
+}
+
+async function cmdAudit(rawArgs: string[]): Promise<void> {
+  const parsed = parseFlags(rawArgs, [
+    { name: "registry", takesValue: true },
+    { name: "manifest", short: "c", aliases: ["catalog"], takesValue: true },
+    { name: "json", takesValue: false },
+    { name: "help", short: "h", takesValue: false },
+  ]);
+  if (parsed.bools.help) {
+    printCommandHelp("audit");
+    return;
+  }
+
+  const { manifestPath, projectDir } = resolveManifestForPkgCmd(
+    parsed.values.manifest ?? parsed.positionals[0],
+    "."
+  );
+  const manifest = parsePackageManifestText(fs.readFileSync(manifestPath, "utf8"), manifestPath);
+  const existingLock = loadExistingLockfile(projectDir);
+  const audit = await auditProjectDependencies(projectDir, manifest, {
+    registry: parsed.values.registry,
+    existingLock,
+  });
+
+  const rootLabel = manifest.package
+    ? `${manifest.package.name} v${manifest.package.version}`
+    : path.basename(projectDir);
+
+  if (parsed.bools.json || !process.stdout.isTTY) {
+    process.stdout.write(
+      JSON.stringify(
+        {
+          root: rootLabel,
+          lock_sha256: audit.lockSha256,
+          dependencies: audit.auditTree,
+        },
+        null,
+        2
+      ) + "\n"
+    );
+    return;
+  }
+
+  console.log(formatAuditTree(rootLabel, audit.auditTree, audit.lockSha256));
+}
+
+async function cmdPack(rawArgs: string[]): Promise<void> {
+  const parsed = parseFlags(rawArgs, [
+    { name: "out", short: "o", takesValue: true },
+    { name: "json", takesValue: false },
+    { name: "help", short: "h", takesValue: false },
+  ]);
+  if (parsed.bools.help) {
+    printCommandHelp("pack");
+    return;
+  }
+
+  const pkgDir = path.resolve(parsed.positionals[0] ?? ".");
+  const result = packSplPackage(pkgDir, parsed.values.out);
+
+  if (parsed.bools.json || !process.stdout.isTTY) {
+    process.stdout.write(
+      JSON.stringify(
+        {
+          name: result.archive.name,
+          version: result.archive.version,
+          sha256: result.archive.sha256,
+          out: formatDisplayPath(result.outPath),
+          bytes: result.bytes.length,
+          files: Object.keys(result.archive.files),
+        },
+        null,
+        2
+      ) + "\n"
+    );
+    return;
+  }
+
+  console.log(
+    `${c.green("✓")} Packed ${c.cyan(`${result.archive.name}@${result.archive.version}`)} -> ${c.cyan(formatDisplayPath(result.outPath))} ${c.dim(`(${result.bytes.length} bytes, sha256: ${result.archive.sha256.slice(0, 12)}...)`)}`
+  );
+}
+
+async function cmdPublish(rawArgs: string[]): Promise<void> {
+  const parsed = parseFlags(rawArgs, [
+    { name: "registry", takesValue: true },
+    { name: "json", takesValue: false },
+    { name: "help", short: "h", takesValue: false },
+  ]);
+  if (parsed.bools.help) {
+    printCommandHelp("publish");
+    return;
+  }
+
+  const pkgDir = path.resolve(parsed.positionals[0] ?? ".");
+  const registry = parsed.values.registry ?? process.env.SPL_REGISTRY;
+  if (!registry) {
+    throw new Error("Publishing requires --registry <dir|url> or $SPL_REGISTRY");
+  }
+
+  const result = await publishSplPackage(pkgDir, registry);
+  if (parsed.bools.json || !process.stdout.isTTY) {
+    process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    return;
+  }
+
+  console.log(
+    `${c.green("✓")} Published ${c.cyan(`${result.name}@${result.version}`)} -> ${c.cyan(result.indexLocation)} ${c.dim(`(sha256: ${result.sha256.slice(0, 12)}...)`)}`
+  );
+}
+
+async function cmdBuild(rawArgs: string[]): Promise<void> {
+  const parsed = parseFlags(rawArgs, [
+    { name: "target", short: "t", takesValue: true },
+    { name: "out", short: "o", takesValue: true },
+    { name: "registry", takesValue: true },
+    { name: "json", takesValue: false },
+    { name: "help", short: "h", takesValue: false },
+  ]);
+  if (parsed.bools.help) {
+    printCommandHelp("build");
+    return;
+  }
+
+  const targetRaw = (parsed.values.target ?? "ts").toLowerCase();
+  if (targetRaw !== "ts" && targetRaw !== "py") {
+    throw new Error(`Unsupported build target '${targetRaw}'; expected 'ts' or 'py'`);
+  }
+  const target = targetRaw as TranspileTarget;
+  const inputPath = parsed.positionals[0] ?? ".";
+  const outDir = parsed.values.out ?? path.join("dist", target);
+
+  const result = await buildSplTarget(inputPath, target, outDir, {
+    registry: parsed.values.registry,
+  });
+
+  if (parsed.bools.json || !process.stdout.isTTY) {
+    process.stdout.write(
+      JSON.stringify(
+        {
+          target: result.target,
+          outDir: formatDisplayPath(result.outDir),
+          files: result.files.map(formatDisplayPath),
+        },
+        null,
+        2
+      ) + "\n"
+    );
+    return;
+  }
+
+  console.log(
+    `${c.green("✓")} Built ${target === "ts" ? "TypeScript" : "Python"} target -> ${c.cyan(formatDisplayPath(result.outDir))}`
+  );
+  for (const f of result.files) {
+    console.log(`  ${c.dim("•")} ${formatDisplayPath(f)}`);
+  }
+}
+
 // --- Entry Point ---
 
 async function main(): Promise<void> {
@@ -1226,8 +2307,39 @@ async function main(): Promise<void> {
       return cmdRun(rest);
     case "replay":
       return cmdReplay(rest);
+    case "add":
+      return cmdAdd(rest);
+    case "remove":
+      return cmdRemove(rest);
+    case "install":
+      return cmdInstall(rest);
+    case "update":
+      return cmdUpdate(rest);
+    case "audit":
+      return cmdAudit(rest);
+    case "pack":
+      return cmdPack(rest);
+    case "publish":
+      return cmdPublish(rest);
+    case "build":
+      return cmdBuild(rest);
     default: {
-      const known = ["init", "inspect", "check", "translate", "run", "replay"];
+      const known = [
+        "init",
+        "inspect",
+        "check",
+        "translate",
+        "run",
+        "replay",
+        "add",
+        "remove",
+        "install",
+        "update",
+        "audit",
+        "pack",
+        "publish",
+        "build",
+      ];
       const closest = known.map((k) => ({ k, d: levenshtein(cmd, k) })).sort((a, b) => a.d - b.d)[0];
       const hint = closest && closest.d <= 3 ? ` Did you mean '${closest.k}'?` : "";
       throw new Error(`Unknown command '${cmd}'.${hint} Run 'spl --help' to see available commands.`);

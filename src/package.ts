@@ -1,0 +1,981 @@
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import * as zlib from "node:zlib";
+import {
+  EmbeddedWorkflowConfig,
+  FsPermission,
+  SignatureCatalog,
+  createEmptyCatalog,
+  extractWorkflowConfig,
+  validateSignatureCatalog,
+} from "./catalog.js";
+import { canonicalJsonStringify, escapeJsonString, sha256Hex, sortKeysCodePoint } from "./canonical.js";
+import { matchDomainPattern } from "./host/web_adapter.js";
+import { parseToml } from "./toml.js";
+
+export interface PackageMetadata {
+  name: string;
+  version: string;
+  spl_version: "5";
+  description?: string;
+  license?: string;
+  entry?: string;
+}
+
+export interface DependencyFsGrant {
+  hostRoot: string;
+  permissions: FsPermission[];
+}
+
+export interface DependencyGrant {
+  models?: Record<string, string>; // depProfile -> hostProfile
+  decisions?: Record<string, string>; // depProfile -> hostProfile
+  fs?: Record<string, DependencyFsGrant>; // depRoot -> { hostRoot, permissions }
+  web?: {
+    search?: boolean | number;
+    fetch?: boolean | string[];
+  };
+  shell?: Record<string, string>; // depProfile -> hostProfile
+  tools?: string[];
+  mcp?: Record<string, string[]>; // server -> tool names
+}
+
+export interface DependencySpec {
+  name: string;
+  version?: string;
+  path?: string;
+  git?: string;
+  tag?: string;
+  rev?: string;
+  branch?: string;
+  registry?: string;
+  grant?: DependencyGrant;
+}
+
+export interface PackageManifest {
+  package?: PackageMetadata;
+  exports: { modules: string[] };
+  requires?: Record<string, unknown>;
+  dependencies: Record<string, DependencySpec>;
+  catalog: SignatureCatalog;
+  workflow?: EmbeddedWorkflowConfig;
+}
+
+export interface ProfileRemap {
+  models: Record<string, string>;
+  decisions: Record<string, string>;
+  fs: Record<string, string>;
+  shell: Record<string, string>;
+}
+
+export interface AttenuatedCatalogResult {
+  catalog: SignatureCatalog;
+  remap: ProfileRemap;
+}
+
+export interface LockPackageEntry {
+  name: string;
+  version: string;
+  source: string;
+  sha256: string;
+  capabilities: string[];
+  dependencies: string[];
+}
+
+export interface SplLockfile {
+  lock_version: 1;
+  packages: LockPackageEntry[];
+}
+
+export interface ResolvedPackage {
+  name: string;
+  version: string;
+  source: string;
+  dir: string;
+  sha256: string;
+  manifest: PackageManifest;
+  moduleFiles: Array<{ relPath: string; source: string }>;
+  attenuatedCatalog: SignatureCatalog;
+  remap: ProfileRemap;
+  dependencies: string[];
+}
+
+export interface SparseIndexVersionEntry {
+  name: string;
+  version: string;
+  sha256: string;
+  filename: string;
+  spl_version: "5";
+  description?: string;
+  dependencies: Record<string, string>;
+}
+
+export interface SparseIndexFile {
+  name: string;
+  versions: SparseIndexVersionEntry[];
+}
+
+export interface SplPkgArchive {
+  format: "splpkg-v1";
+  name: string;
+  version: string;
+  sha256: string;
+  files: Record<string, string>;
+}
+
+const READ_PERMS: FsPermission[] = ["read", "exists", "list", "stat"];
+const READWRITE_PERMS: FsPermission[] = ["read", "write", "append", "exists", "list", "stat"];
+
+export function getDefaultSplCacheDir(): string {
+  return process.env.SPL_CACHE_DIR
+    ? path.resolve(process.env.SPL_CACHE_DIR)
+    : path.join(os.homedir(), ".spl", "cache");
+}
+
+function normalizeFsPerms(raw: unknown, label: string): FsPermission[] {
+  if (raw === "read" || raw === "ro") return [...READ_PERMS];
+  if (raw === "readwrite" || raw === "rw" || raw === "write") return [...READWRITE_PERMS];
+  if (Array.isArray(raw)) return raw.map(String) as FsPermission[];
+  throw new Error(`${label}: expected "read", "readwrite", or permission array`);
+}
+
+function parseDependencyGrant(depName: string, raw: unknown): DependencyGrant | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`dependencies.${depName}.grant: must be a table`);
+  }
+  const o = raw as Record<string, unknown>;
+  const grant: DependencyGrant = {};
+
+  if (o.models && typeof o.models === "object" && !Array.isArray(o.models)) {
+    grant.models = {};
+    for (const [k, v] of Object.entries(o.models as Record<string, unknown>)) {
+      grant.models[k] = String(v);
+    }
+  }
+  if (o.decisions && typeof o.decisions === "object" && !Array.isArray(o.decisions)) {
+    grant.decisions = {};
+    for (const [k, v] of Object.entries(o.decisions as Record<string, unknown>)) {
+      grant.decisions[k] = String(v);
+    }
+  }
+  if (o.fs && typeof o.fs === "object" && !Array.isArray(o.fs)) {
+    grant.fs = {};
+    for (const [depRoot, val] of Object.entries(o.fs as Record<string, unknown>)) {
+      if (typeof val === "string" || Array.isArray(val)) {
+        grant.fs[depRoot] = {
+          hostRoot: depRoot,
+          permissions: normalizeFsPerms(val, `dependencies.${depName}.grant.fs.${depRoot}`),
+        };
+      } else if (val && typeof val === "object") {
+        const fo = val as Record<string, unknown>;
+        grant.fs[depRoot] = {
+          hostRoot: typeof fo.root === "string" ? fo.root : depRoot,
+          permissions: normalizeFsPerms(
+            fo.permissions ?? "read",
+            `dependencies.${depName}.grant.fs.${depRoot}`
+          ),
+        };
+      }
+    }
+  }
+  if (o.web && typeof o.web === "object" && !Array.isArray(o.web)) {
+    const wo = o.web as Record<string, unknown>;
+    grant.web = {};
+    if (typeof wo.search === "boolean" || typeof wo.search === "number") {
+      grant.web.search = wo.search;
+    }
+    if (typeof wo.fetch === "boolean") {
+      grant.web.fetch = wo.fetch;
+    } else if (Array.isArray(wo.fetch)) {
+      grant.web.fetch = wo.fetch.map(String);
+    }
+  }
+  if (o.shell && typeof o.shell === "object" && !Array.isArray(o.shell)) {
+    grant.shell = {};
+    for (const [k, v] of Object.entries(o.shell as Record<string, unknown>)) {
+      grant.shell[k] = String(v);
+    }
+  }
+  if (Array.isArray(o.tools)) {
+    grant.tools = o.tools.map(String);
+  }
+  if (o.mcp && typeof o.mcp === "object" && !Array.isArray(o.mcp)) {
+    grant.mcp = {};
+    for (const [srv, tools] of Object.entries(o.mcp as Record<string, unknown>)) {
+      if (Array.isArray(tools)) {
+        grant.mcp[srv] = tools.map(String);
+      }
+    }
+  }
+
+  return grant;
+}
+
+function parseDependencySpec(name: string, raw: unknown): DependencySpec {
+  if (typeof raw === "string") {
+    return { name, version: raw };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`dependencies.${name}: expected version string or dependency table`);
+  }
+  const o = raw as Record<string, unknown>;
+  const spec: DependencySpec = { name };
+  if (typeof o.version === "string") spec.version = o.version;
+  if (typeof o.path === "string") spec.path = o.path;
+  if (typeof o.git === "string") spec.git = o.git;
+  if (typeof o.tag === "string") spec.tag = o.tag;
+  if (typeof o.rev === "string") spec.rev = o.rev;
+  if (typeof o.branch === "string") spec.branch = o.branch;
+  if (typeof o.registry === "string") spec.registry = o.registry;
+  spec.grant = parseDependencyGrant(name, o.grant);
+  if (!spec.version && !spec.path && !spec.git) {
+    throw new Error(`dependencies.${name}: specify 'version', 'path', or 'git'`);
+  }
+  return spec;
+}
+
+/**
+ * Parses a unified `spl.toml` (or `catalog.toml`) manifest containing package metadata,
+ * exports, dependencies (with capability grants), Signature Catalog, and optional `[workflow]`.
+ */
+export function parsePackageManifestText(text: string, filePath?: string): PackageManifest {
+  const isJson =
+    (filePath !== undefined && filePath.toLowerCase().endsWith(".json")) ||
+    text.trimStart().startsWith("{");
+  const raw = (isJson ? JSON.parse(text) : parseToml(text)) as Record<string, unknown>;
+
+  let pkg: PackageMetadata | undefined;
+  if (raw.package && typeof raw.package === "object" && !Array.isArray(raw.package)) {
+    const p = raw.package as Record<string, unknown>;
+    if (typeof p.name !== "string" || !p.name.trim()) {
+      throw new Error("package.name: must be a non-empty string");
+    }
+    if (typeof p.version !== "string" || !p.version.trim()) {
+      throw new Error("package.version: must be a non-empty semver string");
+    }
+    pkg = {
+      name: p.name.trim(),
+      version: p.version.trim(),
+      spl_version: "5",
+      ...(typeof p.description === "string" ? { description: p.description } : {}),
+      ...(typeof p.license === "string" ? { license: p.license } : {}),
+      ...(typeof p.entry === "string" ? { entry: p.entry } : {}),
+    };
+  }
+
+  let modules: string[] = [];
+  if (raw.exports && typeof raw.exports === "object" && !Array.isArray(raw.exports)) {
+    const ex = raw.exports as Record<string, unknown>;
+    if (Array.isArray(ex.modules)) {
+      modules = ex.modules.map(String);
+    }
+  }
+
+  const dependencies: Record<string, DependencySpec> = {};
+  if (raw.dependencies && typeof raw.dependencies === "object" && !Array.isArray(raw.dependencies)) {
+    for (const [k, v] of Object.entries(raw.dependencies as Record<string, unknown>)) {
+      dependencies[k] = parseDependencySpec(k, v);
+    }
+  }
+
+  const requires =
+    raw.requires && typeof raw.requires === "object" && !Array.isArray(raw.requires)
+      ? (raw.requires as Record<string, unknown>)
+      : undefined;
+
+  return {
+    ...(pkg ? { package: pkg } : {}),
+    exports: { modules },
+    ...(requires ? { requires } : {}),
+    dependencies,
+    catalog: validateSignatureCatalog(raw),
+    workflow: extractWorkflowConfig(raw),
+  };
+}
+
+/**
+ * Constructs an attenuated `SignatureCatalog` for a dependency package.
+ * By default (no `grant`), a dependency receives ZERO capabilities (pure computation only).
+ * Every granted capability MUST be a strict subset of `hostCatalog` (no privilege escalation).
+ */
+export function buildAttenuatedCatalog(
+  depName: string,
+  hostCatalog: SignatureCatalog,
+  grant?: DependencyGrant
+): AttenuatedCatalogResult {
+  const cat = createEmptyCatalog();
+  const remap: ProfileRemap = { models: {}, decisions: {}, fs: {}, shell: {} };
+  if (!grant) {
+    return { catalog: cat, remap };
+  }
+
+  // Models (with profile remapping)
+  for (const [depProf, hostProf] of Object.entries(grant.models ?? {})) {
+    const cfg = hostCatalog.models[hostProf];
+    if (!cfg) {
+      throw new Error(
+        `Capability grant error for '${depName}': host catalog does not declare model profile '${hostProf}'`
+      );
+    }
+    cat.models[depProf] = { ...cfg };
+    remap.models[depProf] = hostProf;
+  }
+
+  // Decisions (with profile remapping)
+  for (const [depProf, hostProf] of Object.entries(grant.decisions ?? {})) {
+    const cfg = hostCatalog.decisions[hostProf];
+    if (!cfg) {
+      throw new Error(
+        `Capability grant error for '${depName}': host catalog does not declare decision profile '${hostProf}'`
+      );
+    }
+    cat.decisions[depProf] = { ...cfg };
+    remap.decisions[depProf] = hostProf;
+  }
+
+  // FS roots (must be subset of host permissions)
+  for (const [depRoot, fsGrant] of Object.entries(grant.fs ?? {})) {
+    const hostRootCfg = hostCatalog.fs_roots[fsGrant.hostRoot];
+    if (!hostRootCfg) {
+      throw new Error(
+        `Capability grant error for '${depName}': host catalog does not declare fs root '${fsGrant.hostRoot}'`
+      );
+    }
+    const hostPerms = new Set(hostRootCfg.permissions);
+    for (const perm of fsGrant.permissions) {
+      const ok =
+        perm === "walk"
+          ? hostPerms.has("walk") || (hostPerms.has("list") && hostPerms.has("stat"))
+          : hostPerms.has(perm);
+      if (!ok) {
+        throw new Error(
+          `Capability grant error for '${depName}': cannot grant fs '${perm}' on '${fsGrant.hostRoot}' (host lacks permission)`
+        );
+      }
+    }
+    cat.fs_roots[depRoot] = {
+      permissions: [...fsGrant.permissions],
+      max_file_bytes: hostRootCfg.max_file_bytes,
+    };
+    remap.fs[depRoot] = fsGrant.hostRoot;
+  }
+
+  // Web search & fetch (subset of host policy)
+  if (grant.web) {
+    if (grant.web.search) {
+      if (!hostCatalog.web.search.enabled) {
+        throw new Error(`Capability grant error for '${depName}': host catalog disables web.search`);
+      }
+      const reqCap = typeof grant.web.search === "number" ? grant.web.search : hostCatalog.web.search.max_results_cap;
+      cat.web.search = {
+        enabled: true,
+        max_results_cap: Math.min(reqCap, hostCatalog.web.search.max_results_cap),
+      };
+    }
+    if (grant.web.fetch) {
+      if (!hostCatalog.web.fetch.enabled) {
+        throw new Error(`Capability grant error for '${depName}': host catalog disables web.fetch`);
+      }
+      const requestedDomains =
+        grant.web.fetch === true ? [...hostCatalog.web.fetch.allowed_domains] : [...grant.web.fetch];
+      if (requestedDomains.length > 0) {
+        for (const dom of requestedDomains) {
+          if (dom === "*" && !hostCatalog.web.fetch.allowed_domains.includes("*")) {
+            throw new Error(
+              `Capability grant error for '${depName}': cannot grant wildcard web.fetch domain '*' when host restricts allowed_domains`
+            );
+          }
+          const testHost = dom.startsWith("*.") ? `sub.${dom.slice(2)}` : dom;
+          const allowedByHost =
+            dom === "*"
+              ? hostCatalog.web.fetch.allowed_domains.includes("*")
+              : hostCatalog.web.fetch.allowed_domains.some((pat) => matchDomainPattern(testHost, pat));
+          if (!allowedByHost) {
+            throw new Error(
+              `Capability grant error for '${depName}': web.fetch domain '${dom}' exceeds host allowed_domains`
+            );
+          }
+        }
+        cat.web.fetch = {
+          ...hostCatalog.web.fetch,
+          enabled: true,
+          allowed_domains: requestedDomains,
+        };
+      }
+    }
+  }
+
+  // Shell profiles
+  for (const [depProf, hostProf] of Object.entries(grant.shell ?? {})) {
+    const cfg = hostCatalog.shell_profiles[hostProf];
+    if (!cfg) {
+      throw new Error(
+        `Capability grant error for '${depName}': host catalog does not declare shell profile '${hostProf}'`
+      );
+    }
+    cat.shell_profiles[depProf] = { ...cfg };
+    remap.shell[depProf] = hostProf;
+  }
+
+  // JS tools
+  for (const toolName of grant.tools ?? []) {
+    const cfg = hostCatalog.js_tools[toolName];
+    if (!cfg) {
+      throw new Error(`Capability grant error for '${depName}': host catalog does not declare tool '${toolName}'`);
+    }
+    cat.js_tools[toolName] = { ...cfg };
+  }
+
+  // MCP tools
+  for (const [srv, tools] of Object.entries(grant.mcp ?? {})) {
+    const hostSrv = hostCatalog.mcp_tools[srv];
+    if (!hostSrv) {
+      throw new Error(`Capability grant error for '${depName}': host catalog does not declare MCP server '${srv}'`);
+    }
+    cat.mcp_tools[srv] = {};
+    for (const t of tools) {
+      if (!hostSrv[t]) {
+        throw new Error(`Capability grant error for '${depName}': host catalog does not declare MCP tool '${srv}.${t}'`);
+      }
+      cat.mcp_tools[srv][t] = { ...hostSrv[t] };
+    }
+  }
+
+  return { catalog: cat, remap };
+}
+
+/**
+ * Discovers exported `.spl` files for a package directory.
+ * Uses `[exports].modules` if declared, else `src/*.spl`, else `*.spl` in package root.
+ */
+export function discoverPackageModuleFiles(
+  pkgDir: string,
+  manifest: PackageManifest
+): Array<{ relPath: string; source: string }> {
+  let relPaths: string[] = [];
+  if (manifest.exports.modules.length > 0) {
+    relPaths = [...manifest.exports.modules];
+  } else {
+    const srcDir = path.join(pkgDir, "src");
+    if (fs.existsSync(srcDir) && fs.statSync(srcDir).isDirectory()) {
+      relPaths = fs
+        .readdirSync(srcDir)
+        .filter((f) => f.endsWith(".spl"))
+        .map((f) => `src/${f}`);
+    } else {
+      relPaths = fs.readdirSync(pkgDir).filter((f) => f.endsWith(".spl"));
+    }
+  }
+  const sorted = sortKeysCodePoint(relPaths.map((p) => p.replace(/\\/g, "/")));
+  return sorted.map((relPath) => {
+    const full = path.resolve(pkgDir, relPath);
+    if (!fs.existsSync(full)) {
+      throw new Error(`Exported module file '${relPath}' not found in '${pkgDir}'`);
+    }
+    const raw = fs.readFileSync(full, "utf8").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    return { relPath, source: raw };
+  });
+}
+
+export function computePackageContentSha256(files: Record<string, string>): string {
+  const normalized: Record<string, string> = {};
+  for (const k of sortKeysCodePoint(Object.keys(files))) {
+    normalized[k] = files[k].replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  }
+  return sha256Hex(canonicalJsonStringify(normalized));
+}
+
+export function collectPackageFiles(pkgDir: string, manifestPath: string, manifest: PackageManifest): Record<string, string> {
+  const files: Record<string, string> = {};
+  const manifestName = path.basename(manifestPath);
+  files[manifestName] = fs.readFileSync(manifestPath, "utf8").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  for (const mod of discoverPackageModuleFiles(pkgDir, manifest)) {
+    files[mod.relPath] = mod.source;
+  }
+  return files;
+}
+
+/**
+ * Serializes `SplLockfile` into deterministic canonical TOML.
+ */
+export function serializeLockfile(lock: SplLockfile): string {
+  const lines: string[] = [
+    "# Auto-generated by spl — do not edit manually.",
+    `lock_version = ${lock.lock_version}`,
+    "",
+  ];
+  const sorted = [...lock.packages].sort((a, b) => a.name.localeCompare(b.name));
+  for (const p of sorted) {
+    lines.push("[[package]]");
+    lines.push(`name = ${escapeJsonString(p.name)}`);
+    lines.push(`version = ${escapeJsonString(p.version)}`);
+    lines.push(`source = ${escapeJsonString(p.source)}`);
+    lines.push(`sha256 = ${escapeJsonString(p.sha256)}`);
+    lines.push(`capabilities = [${sortKeysCodePoint(p.capabilities).map(escapeJsonString).join(", ")}]`);
+    lines.push(`dependencies = [${sortKeysCodePoint(p.dependencies).map(escapeJsonString).join(", ")}]`);
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+export function parseLockfile(tomlText: string): SplLockfile {
+  const raw = parseToml(tomlText) as Record<string, unknown>;
+  const pkgsRaw = Array.isArray(raw.package) ? (raw.package as Array<Record<string, unknown>>) : [];
+  const packages: LockPackageEntry[] = pkgsRaw.map((p) => ({
+    name: String(p.name ?? ""),
+    version: String(p.version ?? "0.0.0"),
+    source: String(p.source ?? ""),
+    sha256: String(p.sha256 ?? ""),
+    capabilities: Array.isArray(p.capabilities) ? p.capabilities.map(String) : [],
+    dependencies: Array.isArray(p.dependencies) ? p.dependencies.map(String) : [],
+  }));
+  return {
+    lock_version: 1,
+    packages: packages.sort((a, b) => a.name.localeCompare(b.name)),
+  };
+}
+
+export function computeLockSha256(lock: SplLockfile): string {
+  return sha256Hex(serializeLockfile(lock));
+}
+
+export function findManifestInDir(dir: string): string | undefined {
+  for (const name of ["spl.toml", "catalog.toml", "catalog.json"]) {
+    const full = path.join(dir, name);
+    if (fs.existsSync(full)) return full;
+  }
+  return undefined;
+}
+
+/**
+ * Packs a package directory into a deterministic gzipped `.splpkg` bundle.
+ */
+export function packSplPackage(
+  projectDir: string,
+  outPath?: string
+): { archive: SplPkgArchive; outPath: string; bytes: Buffer } {
+  const manifestPath = findManifestInDir(projectDir);
+  if (!manifestPath) {
+    throw new Error(`No spl.toml found in '${projectDir}'`);
+  }
+  const manifest = parsePackageManifestText(fs.readFileSync(manifestPath, "utf8"), manifestPath);
+  const name = manifest.package?.name ?? path.basename(path.resolve(projectDir));
+  const version = manifest.package?.version ?? "0.1.0";
+  const files = collectPackageFiles(projectDir, manifestPath, manifest);
+  const pkgSha = computePackageContentSha256(files);
+
+  const archive: SplPkgArchive = {
+    format: "splpkg-v1",
+    name,
+    version,
+    sha256: pkgSha,
+    files,
+  };
+  const jsonBytes = Buffer.from(canonicalJsonStringify(archive), "utf8");
+  const gzBytes = zlib.gzipSync(jsonBytes, { level: 9 });
+
+  const destPath = outPath
+    ? path.resolve(outPath)
+    : path.resolve(projectDir, "dist", `${name}-${version}.splpkg`);
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  fs.writeFileSync(destPath, gzBytes);
+  return { archive, outPath: destPath, bytes: gzBytes };
+}
+
+/**
+ * Unpacks and SHA-256-verifies a `.splpkg` bundle into `destDir`.
+ */
+export function unpackSplPackage(gzBytes: Buffer, destDir: string, expectedSha256?: string): SplPkgArchive {
+  const raw = zlib.gunzipSync(gzBytes).toString("utf8");
+  const archive = JSON.parse(raw) as SplPkgArchive;
+  if (archive.format !== "splpkg-v1" || !archive.files || typeof archive.files !== "object") {
+    throw new Error("Invalid .splpkg archive format");
+  }
+  const actualSha = computePackageContentSha256(archive.files);
+  if (actualSha !== archive.sha256) {
+    throw new Error(`Corrupted .splpkg archive '${archive.name}': internal sha256 mismatch`);
+  }
+  if (expectedSha256 && actualSha !== expectedSha256) {
+    throw new Error(
+      `Integrity failure for '${archive.name}@${archive.version}': expected sha256 ${expectedSha256}, got ${actualSha}`
+    );
+  }
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const [relPath, content] of Object.entries(archive.files)) {
+    if (relPath.includes("..") || path.isAbsolute(relPath)) {
+      throw new Error(`Unsafe file path '${relPath}' in .splpkg archive`);
+    }
+    const target = path.resolve(destDir, relPath);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, content, "utf8");
+  }
+  return archive;
+}
+
+/**
+ * Publishes a packed `.splpkg` into a Cargo-style sparse index (local directory or HTTP URL).
+ */
+export async function publishSplPackage(
+  projectDir: string,
+  registryTarget: string
+): Promise<{ name: string; version: string; sha256: string; indexLocation: string }> {
+  const manifestPath = findManifestInDir(projectDir);
+  if (!manifestPath) throw new Error(`No spl.toml found in '${projectDir}'`);
+  const manifest = parsePackageManifestText(fs.readFileSync(manifestPath, "utf8"), manifestPath);
+  if (!manifest.package) {
+    throw new Error("Publishing requires a [package] section with 'name' and 'version' in spl.toml");
+  }
+
+  const { name, version, description } = manifest.package;
+  const tmpPkgPath = path.join(os.tmpdir(), `spl-publish-${name}-${version}-${process.pid}.splpkg`);
+  const packed = packSplPackage(projectDir, tmpPkgPath);
+  const filename = `${name}-${version}.splpkg`;
+
+  const depVersions: Record<string, string> = {};
+  for (const [k, d] of Object.entries(manifest.dependencies)) {
+    depVersions[k] = d.version ?? (d.git ? `git+${d.git}` : `path:${d.path ?? ""}`);
+  }
+
+  const entry: SparseIndexVersionEntry = {
+    name,
+    version,
+    sha256: packed.archive.sha256,
+    filename,
+    spl_version: "5",
+    ...(description ? { description } : {}),
+    dependencies: depVersions,
+  };
+
+  try {
+    if (/^https?:\/\//i.test(registryTarget)) {
+      const base = registryTarget.replace(/\/+$/, "");
+      const putPkg = await fetch(`${base}/packages/${filename}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: new Uint8Array(packed.bytes),
+      });
+      if (!putPkg.ok) {
+        throw new Error(`Registry package upload failed (HTTP ${putPkg.status})`);
+      }
+      const postIdx = await fetch(`${base}/index/${name}.json`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(entry),
+      });
+      if (!postIdx.ok) {
+        throw new Error(`Registry index update failed (HTTP ${postIdx.status})`);
+      }
+      return { name, version, sha256: entry.sha256, indexLocation: `${base}/index/${name}.json` };
+    }
+
+    // Local directory sparse index (great for offline/shared-drive/CI registries)
+    const regDir = path.resolve(registryTarget);
+    const pkgDir = path.join(regDir, "packages");
+    const idxDir = path.join(regDir, "index");
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.mkdirSync(idxDir, { recursive: true });
+
+    fs.writeFileSync(path.join(pkgDir, filename), packed.bytes);
+
+    const idxFile = path.join(idxDir, `${name}.json`);
+    let index: SparseIndexFile = { name, versions: [] };
+    if (fs.existsSync(idxFile)) {
+      index = JSON.parse(fs.readFileSync(idxFile, "utf8")) as SparseIndexFile;
+    }
+    index.versions = index.versions.filter((v) => v.version !== version);
+    index.versions.push(entry);
+    index.versions.sort((a, b) => a.version.localeCompare(b.version));
+    fs.writeFileSync(idxFile, JSON.stringify(index, null, 2) + "\n", "utf8");
+
+    return { name, version, sha256: entry.sha256, indexLocation: idxFile };
+  } finally {
+    if (fs.existsSync(tmpPkgPath)) {
+      fs.unlinkSync(tmpPkgPath);
+    }
+  }
+}
+
+function fetchGitRepoToCache(spec: DependencySpec, cacheDir: string): { dir: string; source: string } {
+  const gitUrl = spec.git!;
+  const ref = spec.rev ?? spec.tag ?? spec.branch ?? "HEAD";
+  const key = sha256Hex(`${gitUrl}#${ref}`).slice(0, 16);
+  const dest = path.join(cacheDir, "git", `${spec.name}-${key}`);
+
+  if (!fs.existsSync(dest)) {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    execFileSync("git", ["clone", "--quiet", gitUrl, dest], { stdio: "pipe", shell: false });
+  }
+  if (ref !== "HEAD") {
+    execFileSync("git", ["-C", dest, "checkout", "--quiet", ref], { stdio: "pipe", shell: false });
+  }
+  const resolvedRev = execFileSync("git", ["-C", dest, "rev-parse", "HEAD"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    shell: false,
+  }).trim();
+
+  return { dir: dest, source: `git+${gitUrl}#${resolvedRev}` };
+}
+
+async function fetchRegistryPackageToCache(
+  spec: DependencySpec,
+  defaultRegistry: string | undefined,
+  cacheDir: string,
+  expectedSha?: string
+): Promise<{ dir: string; source: string; version: string }> {
+  const reg = spec.registry ?? defaultRegistry ?? process.env.SPL_REGISTRY;
+  if (!reg) {
+    throw new Error(
+      `Dependency '${spec.name}@${spec.version ?? "*"}' requires a registry (pass --registry, set SPL_REGISTRY, or specify 'registry' in spl.toml)`
+    );
+  }
+  let idx: SparseIndexFile;
+  if (/^https?:\/\//i.test(reg)) {
+    const base = reg.replace(/\/+$/, "");
+    const res = await fetch(`${base}/index/${spec.name}.json`);
+    if (!res.ok) throw new Error(`Package '${spec.name}' not found in registry '${reg}' (HTTP ${res.status})`);
+    idx = (await res.json()) as SparseIndexFile;
+  } else {
+    const idxFile = path.resolve(reg, "index", `${spec.name}.json`);
+    if (!fs.existsSync(idxFile)) {
+      throw new Error(`Package '${spec.name}' not found in local registry '${reg}'`);
+    }
+    idx = JSON.parse(fs.readFileSync(idxFile, "utf8")) as SparseIndexFile;
+  }
+
+  const wanted = spec.version?.replace(/^[\^~]/, "");
+  const chosen = wanted
+    ? idx.versions.find((v) => v.version === wanted)
+    : idx.versions[idx.versions.length - 1];
+  if (!chosen) {
+    throw new Error(`Version '${spec.version}' of '${spec.name}' not found in registry '${reg}'`);
+  }
+  if (expectedSha && chosen.sha256 !== expectedSha) {
+    throw new Error(`Lockfile sha256 mismatch for '${spec.name}@${chosen.version}'`);
+  }
+
+  const unpackDir = path.join(cacheDir, "pkg", `${spec.name}-${chosen.version}-${chosen.sha256.slice(0, 12)}`);
+  if (!fs.existsSync(unpackDir)) {
+    let gzBytes: Buffer;
+    if (/^https?:\/\//i.test(reg)) {
+      const base = reg.replace(/\/+$/, "");
+      const res = await fetch(`${base}/packages/${chosen.filename}`);
+      if (!res.ok) throw new Error(`Failed downloading '${chosen.filename}' (HTTP ${res.status})`);
+      gzBytes = Buffer.from(await res.arrayBuffer());
+    } else {
+      const pkgFile = path.resolve(reg, "packages", chosen.filename);
+      gzBytes = fs.readFileSync(pkgFile);
+    }
+    unpackSplPackage(gzBytes, unpackDir, chosen.sha256);
+  }
+
+  return {
+    dir: unpackDir,
+    source: `registry+${reg}#${chosen.filename}`,
+    version: chosen.version,
+  };
+}
+
+export interface ResolveDependenciesOptions {
+  cacheDir?: string;
+  registry?: string;
+  existingLock?: SplLockfile;
+  strictLock?: boolean;
+}
+
+/**
+ * Recursively resolves all dependencies declared in `rootManifest`, enforces capability
+ * attenuation against `rootManifest.catalog`, computes deterministic package hashes,
+ * and returns the resolved dependency map plus a canonical `SplLockfile`.
+ */
+export async function resolveDependencies(
+  projectDir: string,
+  rootManifest: PackageManifest,
+  opts: ResolveDependenciesOptions = {}
+): Promise<{ resolved: Map<string, ResolvedPackage>; lock: SplLockfile; lockSha256: string }> {
+  const cacheDir = opts.cacheDir ?? getDefaultSplCacheDir();
+  const lockMap = new Map<string, LockPackageEntry>(
+    (opts.existingLock?.packages ?? []).map((p) => [p.name, p])
+  );
+  const resolved = new Map<string, ResolvedPackage>();
+  const visiting = new Set<string>();
+
+  async function resolveOne(
+    spec: DependencySpec,
+    parentDir: string,
+    parentCatalog: SignatureCatalog
+  ): Promise<ResolvedPackage> {
+    if (resolved.has(spec.name)) {
+      return resolved.get(spec.name)!;
+    }
+    if (visiting.has(spec.name)) {
+      throw new Error(`Cyclic package dependency detected involving '${spec.name}'`);
+    }
+    visiting.add(spec.name);
+
+    const attenuated = buildAttenuatedCatalog(spec.name, parentCatalog, spec.grant);
+    const locked = opts.strictLock ? lockMap.get(spec.name) : undefined;
+
+    let pkgDir: string;
+    let sourceLabel: string;
+    if (spec.path) {
+      pkgDir = path.resolve(parentDir, spec.path);
+      if (!fs.existsSync(pkgDir)) {
+        throw new Error(`Path dependency '${spec.name}' directory not found: '${pkgDir}'`);
+      }
+      sourceLabel = `path:${spec.path.replace(/\\/g, "/")}`;
+    } else if (spec.git) {
+      const fetched = fetchGitRepoToCache(spec, cacheDir);
+      pkgDir = fetched.dir;
+      sourceLabel = fetched.source;
+    } else {
+      const fetched = await fetchRegistryPackageToCache(spec, opts.registry, cacheDir, locked?.sha256);
+      pkgDir = fetched.dir;
+      sourceLabel = fetched.source;
+    }
+
+    const depManifestPath = findManifestInDir(pkgDir);
+    if (!depManifestPath) {
+      throw new Error(`Dependency '${spec.name}' at '${pkgDir}' is missing spl.toml`);
+    }
+    const depManifest = parsePackageManifestText(fs.readFileSync(depManifestPath, "utf8"), depManifestPath);
+    const files = collectPackageFiles(pkgDir, depManifestPath, depManifest);
+    const pkgSha = computePackageContentSha256(files);
+    if (locked && locked.sha256 && locked.sha256 !== pkgSha) {
+      throw new Error(
+        `Lockfile integrity mismatch for '${spec.name}': lock has ${locked.sha256}, found ${pkgSha}`
+      );
+    }
+
+    const moduleFiles = discoverPackageModuleFiles(pkgDir, depManifest);
+    const subDepNames: string[] = [];
+    for (const subSpec of Object.values(depManifest.dependencies)) {
+      subDepNames.push(subSpec.name);
+      // Transitive dependencies can NEVER exceed their parent's attenuated catalog!
+      await resolveOne(subSpec, pkgDir, attenuated.catalog);
+    }
+
+    const pkgEntry: ResolvedPackage = {
+      name: spec.name,
+      version: depManifest.package?.version ?? spec.version ?? "0.0.0",
+      source: sourceLabel,
+      dir: pkgDir,
+      sha256: pkgSha,
+      manifest: depManifest,
+      moduleFiles,
+      attenuatedCatalog: attenuated.catalog,
+      remap: attenuated.remap,
+      dependencies: sortKeysCodePoint(subDepNames),
+    };
+
+    visiting.delete(spec.name);
+    resolved.set(spec.name, pkgEntry);
+    return pkgEntry;
+  }
+
+  for (const spec of Object.values(rootManifest.dependencies)) {
+    await resolveOne(spec, projectDir, rootManifest.catalog);
+  }
+
+  const lockPackages: LockPackageEntry[] = Array.from(resolved.values())
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((p) => ({
+      name: p.name,
+      version: p.version,
+      source: p.source,
+      sha256: p.sha256,
+      capabilities: [],
+      dependencies: p.dependencies,
+    }));
+
+  const lock: SplLockfile = { lock_version: 1, packages: lockPackages };
+  return { resolved, lock, lockSha256: computeLockSha256(lock) };
+}
+
+/**
+ * Adds or updates a dependency entry inside an `spl.toml` file text.
+ */
+export function upsertDependencyInToml(tomlText: string, spec: DependencySpec): string {
+  let valueExpr: string;
+  if (spec.path) {
+    valueExpr = `{ path = ${escapeJsonString(spec.path)} }`;
+  } else if (spec.git) {
+    const parts = [`git = ${escapeJsonString(spec.git)}`];
+    if (spec.tag) parts.push(`tag = ${escapeJsonString(spec.tag)}`);
+    if (spec.rev) parts.push(`rev = ${escapeJsonString(spec.rev)}`);
+    if (spec.branch) parts.push(`branch = ${escapeJsonString(spec.branch)}`);
+    valueExpr = `{ ${parts.join(", ")} }`;
+  } else if (spec.registry) {
+    valueExpr = `{ version = ${escapeJsonString(spec.version ?? "0.1.0")}, registry = ${escapeJsonString(spec.registry)} }`;
+  } else {
+    valueExpr = escapeJsonString(spec.version ?? "0.1.0");
+  }
+
+  const entryLine = `${spec.name} = ${valueExpr}`;
+  const lines = tomlText.replace(/\r\n/g, "\n").split("\n");
+  const depHeaderIdx = lines.findIndex((l) => /^\s*\[dependencies\]\s*(#.*)?$/.test(l));
+
+  if (depHeaderIdx === -1) {
+    const trimmed = tomlText.trimEnd();
+    return `${trimmed}\n\n[dependencies]\n${entryLine}\n`;
+  }
+
+  // Find end of [dependencies] section
+  let sectionEnd = lines.length;
+  for (let i = depHeaderIdx + 1; i < lines.length; i++) {
+    if (/^\s*\[/.test(lines[i])) {
+      sectionEnd = i;
+      break;
+    }
+  }
+
+  const keyRx = new RegExp(`^\\s*${spec.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*=`);
+  for (let i = depHeaderIdx + 1; i < sectionEnd; i++) {
+    if (keyRx.test(lines[i])) {
+      lines[i] = entryLine;
+      return lines.join("\n").replace(/\n*$/, "\n");
+    }
+  }
+
+  lines.splice(sectionEnd, 0, entryLine);
+  return lines.join("\n").replace(/\n*$/, "\n");
+}
+
+/**
+ * Removes a dependency entry (and any `[dependencies.<name>...]` subtables) from `spl.toml`.
+ */
+export function removeDependencyFromToml(tomlText: string, depName: string): { updated: string; removed: boolean } {
+  const lines = tomlText.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let inDeps = false;
+  let skippingSubtable = false;
+  let removed = false;
+  const escaped = depName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const keyRx = new RegExp(`^\\s*${escaped}\\s*=`);
+  const subtableRx = new RegExp(`^\\s*\\[dependencies\\.${escaped}(\\.|\\])`);
+
+  for (const line of lines) {
+    if (/^\s*\[/.test(line)) {
+      if (subtableRx.test(line)) {
+        skippingSubtable = true;
+        inDeps = false;
+        removed = true;
+        continue;
+      }
+      skippingSubtable = false;
+      inDeps = /^\s*\[dependencies\]\s*(#.*)?$/.test(line);
+      out.push(line);
+      continue;
+    }
+    if (skippingSubtable) continue;
+    if (inDeps && keyRx.test(line)) {
+      removed = true;
+      continue;
+    }
+    out.push(line);
+  }
+  return { updated: out.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n", removed };
+}

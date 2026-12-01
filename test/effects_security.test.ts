@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as http from "node:http";
 import * as os from "node:os";
@@ -540,13 +541,21 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
           assert.ok(tools[0].format.definition.includes('"\\"default\\""'));
           assert.ok(tools[0].format.definition.includes("try_expr:"));
           const sysInput = params.input as Array<{ role: string; content: string }>;
-          assert.ok(sysInput[0].content.includes("log(value, ...)"));
+          assert.ok(sysInput[0].content.includes("NEW-LARK-SPEC"));
           assert.ok(sysInput[0].content.includes("try? <expr>"));
+          assert.ok(sysInput[0].content.includes("async fn"));
+          assert.ok(sysInput[1].content.includes('"x":1'));
 
           if (callNum === 1) {
-            // Syntactically valid SPL, but type error (int + float)
+            // Syntactically valid NEW-LARK-SPEC module, but type error (Int + Float)
             return {
-              output: [{ type: "custom_tool_call", name: "emit_spl", input: "fn main() -> float { return 1 + 2.5; }" }],
+              output: [
+                {
+                  type: "custom_tool_call",
+                  name: "emit_spl",
+                  input: "module math_add; fn add_mixed() -> Float { return 1 + 2.5; }",
+                },
+              ],
             };
           }
           // Attempt 2: repaired after receiving formatted source-line + caret diagnostic
@@ -554,7 +563,11 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
           assert.ok(msgs.some((m) => m.content.includes("Line 1:") && m.content.includes("[E_TYPE_MISMATCH]") && m.content.includes("^")));
           return {
             output: [
-              { type: "custom_tool_call", name: "emit_spl", input: "fn main() -> float { return (1 as float) + 2.5; }" },
+              {
+                type: "custom_tool_call",
+                name: "emit_spl",
+                input: "module math_add; fn add_mixed() -> Float { return (1 as Float) + 2.5; }",
+              },
             ],
           };
         },
@@ -567,6 +580,7 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
       catalog,
       client: mockClient,
       model: "gpt-4.1",
+      inputs: { x: 1 },
       maxAttempts: 3,
     });
 
@@ -585,9 +599,14 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
     assert.ok(formattedRepair.includes("Line 3:3 [E_UNUSED_RESULT]:"));
     assert.ok(formattedRepair.includes("  3 |   list.push(xs, 1);"));
     assert.ok(formattedRepair.includes("    |   ^"));
-    assert.ok(formattedRepair.includes("Hint: SPL values are immutable"));
+    assert.ok(formattedRepair.includes("Hint: Values are immutable"));
 
-    const trace = await runProgram({ checked: res.checked.checked, sourceSha256: res.checked.sha256, catalog });
+    const trace = await runProgram({
+      checked: res.checked.checked,
+      sourceSha256: res.checked.sha256,
+      catalog,
+      entryFn: "add_mixed",
+    });
     assert.equal(trace.result.status, "ok");
     assert.equal(trace.result.value, 3.5);
   });
@@ -761,6 +780,135 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
     } finally {
       await manager.close();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    }
+  });
+
+  it("opens interactive function menu in CLI runner and accepts JSON and @file plain-text/JSON arguments", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "spl-cli-mod-test-"));
+    try {
+      const modPath = path.join(tmpDir, "demo.spl");
+      const tomlPath = path.join(tmpDir, "catalog.toml");
+      const textFile = path.join(tmpDir, "note.txt");
+      const jsonFile = path.join(tmpDir, "meta.json");
+
+      await fs.writeFile(
+        modPath,
+        `module demo_tools;
+
+type Meta = { tag: string, weights: list<int> };
+
+fn add_nums(a: int, b: int) -> int {
+  return a + b;
+}
+
+fn format_report(body: string, meta: Meta) -> { tag: string, total: int, body_len: int, body: string } {
+  let mut total = 0;
+  for (w in meta.weights) {
+    total = total + w;
+  }
+  return { tag: meta.tag, total, body_len: len(body), body };
+}
+`,
+        "utf8"
+      );
+      await fs.writeFile(
+        tomlPath,
+        `[workflow]
+output = "demo.spl"
+prompt = "Demo module"
+
+[workflow.inputs]
+a = 10
+b = 5
+`,
+        "utf8"
+      );
+      await fs.writeFile(textFile, "Line 1\nLine 2 with \"quotes\"", "utf8");
+      await fs.writeFile(jsonFile, JSON.stringify({ tag: "urgent", weights: [3, 4, 5] }), "utf8");
+
+      const cliPath = path.resolve("dist/src/cli.js");
+      const runCli = (args: string[], stdinText?: string) =>
+        new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+          const child = spawn(process.execPath, [cliPath, ...args], {
+            cwd: tmpDir,
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (d: Buffer) => (stdout += d.toString("utf8")));
+          child.stderr.on("data", (d: Buffer) => (stderr += d.toString("utf8")));
+          child.on("error", reject);
+          child.on("close", (code) => resolve({ code, stdout, stderr }));
+          if (stdinText !== undefined) {
+            child.stdin.write(stdinText, "utf8");
+          }
+          child.stdin.end();
+        });
+
+      // 1. Interactive menu given `<module.spl> <catalog.toml>`: pick #2 (`format_report`), pass `@note.txt` (plain text) & inline JSON
+      const res1 = await runCli(
+        ["run", "demo.spl", "catalog.toml", "--result-only"],
+        `2\n@note.txt\n{"tag":"inline","weights":[10,20]}\n`
+      );
+      assert.equal(res1.code, 0, `stderr: ${res1.stderr}`);
+      assert.ok(res1.stderr.includes("Module demo_tools"));
+      assert.ok(res1.stderr.includes("1. add_nums(a: int, b: int) -> int"));
+      assert.ok(res1.stderr.includes("2. format_report("));
+      const parsed1 = JSON.parse(res1.stdout.trim()) as { status: string; value: Record<string, unknown> };
+      assert.equal(parsed1.status, "ok");
+      assert.deepStrictEqual(parsed1.value, {
+        body: 'Line 1\nLine 2 with "quotes"',
+        body_len: 27,
+        tag: "inline",
+        total: 30,
+      });
+
+      // 2. Interactive menu selecting function by name with `@meta.json` for structured record arg
+      const res2 = await runCli(
+        ["run", "demo.spl", "catalog.toml", "--result-only"],
+        `format_report\nHello plain text\n@meta.json\n`
+      );
+      assert.equal(res2.code, 0, `stderr: ${res2.stderr}`);
+      const parsed2 = JSON.parse(res2.stdout.trim()) as { status: string; value: Record<string, unknown> };
+      assert.equal(parsed2.status, "ok");
+      assert.deepStrictEqual(parsed2.value, {
+        body: "Hello plain text",
+        body_len: 16,
+        tag: "urgent",
+        total: 12,
+      });
+
+      // 3. Interactive menu picking #1 (`add_nums`) and pressing Enter twice to accept TOML [workflow.inputs] defaults (10, 5)
+      const res3 = await runCli(["run", "demo.spl", "catalog.toml", "--result-only"], `1\n\n\n`);
+      assert.equal(res3.code, 0, `stderr: ${res3.stderr}`);
+      const parsed3 = JSON.parse(res3.stdout.trim()) as { status: string; value: number };
+      assert.equal(parsed3.status, "ok");
+      assert.equal(parsed3.value, 15);
+
+      // 4. Non-interactive `--fn` with `--arg` supporting `@file`
+      const res4 = await runCli([
+        "run",
+        "demo.spl",
+        "catalog.toml",
+        "--fn",
+        "format_report",
+        "--arg",
+        "body=@note.txt",
+        "--arg",
+        "meta=@meta.json",
+        "--result-only",
+      ]);
+      assert.equal(res4.code, 0, `stderr: ${res4.stderr}`);
+      const parsed4 = JSON.parse(res4.stdout.trim()) as { status: string; value: Record<string, unknown> };
+      assert.equal(parsed4.status, "ok");
+      assert.deepStrictEqual(parsed4.value, {
+        body: 'Line 1\nLine 2 with "quotes"',
+        body_len: 27,
+        tag: "urgent",
+        total: 12,
+      });
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
 });

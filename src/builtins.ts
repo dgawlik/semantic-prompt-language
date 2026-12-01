@@ -124,6 +124,152 @@ export function callBuiltin(id: string, args: SplValue[], hooks?: BuiltinHooks):
       const out = s.split(from).join(to);
       return { value: out, workUnits: codePointLength(s) + codePointLength(out) };
     }
+    case "str.len": {
+      const s = args[0] as string;
+      const l = codePointLength(s);
+      return { value: BigInt(l), workUnits: l };
+    }
+    case "str.match": {
+      const s = args[0] as string;
+      const pattern = args[1] as string;
+      try {
+        const rx = new RegExp(pattern, "gu");
+        const matches: SplValue[] = [];
+        let m: RegExpExecArray | null;
+        while ((m = rx.exec(s)) !== null) {
+          matches.push(m[0]);
+          if (m[0].length === 0) rx.lastIndex++;
+        }
+        return { value: matches, workUnits: codePointLength(s) + matches.length };
+      } catch (err) {
+        throw new SplRecoverableError(
+          "REGEX_ERROR",
+          `Invalid regex pattern '${pattern}': ${err instanceof Error ? err.message : String(err)}`,
+          false
+        );
+      }
+    }
+    case "str.fmt": {
+      const tpl = args[0] as string;
+      const vals = args.slice(1).map(formatLogArg);
+      let nextIdx = 0;
+      const out = tpl.replace(/\{(\d*)\}/g, (full, idxStr: string) => {
+        const i = idxStr === "" ? nextIdx++ : Number(idxStr);
+        return i >= 0 && i < vals.length ? vals[i] : full;
+      });
+      return { value: out, workUnits: codePointLength(tpl) + codePointLength(out) };
+    }
+
+    // --- seq.* (pure non-callback list builtins) ---
+    case "seq.len": {
+      const xs = args[0] as SplValue[];
+      return { value: BigInt(xs.length), workUnits: 1 };
+    }
+    case "seq.slice": {
+      const xs = args[0] as SplValue[];
+      const start = Number(args[1] as bigint);
+      const end = Number(args[2] as bigint);
+      if (start < 0 || end < start || end > xs.length) {
+        throw new SplTrapError(
+          "INDEX_OUT_OF_BOUNDS",
+          `seq.slice [${start}, ${end}) out of bounds for length ${xs.length}`
+        );
+      }
+      const next = xs.slice(start, end).map(deepCloneSpl);
+      return { value: next, workUnits: next.length };
+    }
+    case "seq.concat": {
+      const a = args[0] as SplValue[];
+      const b = args[1] as SplValue[];
+      const next = [...a.map(deepCloneSpl), ...b.map(deepCloneSpl)];
+      return { value: next, workUnits: next.length };
+    }
+    case "seq.unique": {
+      const xs = args[0] as SplValue[];
+      const out: SplValue[] = [];
+      let work = 0;
+      for (const item of xs) {
+        let seen = false;
+        for (const existing of out) {
+          work += structuralWorkUnits(item);
+          if (deepEqualSpl(item, existing)) {
+            seen = true;
+            break;
+          }
+        }
+        if (!seen) out.push(deepCloneSpl(item));
+      }
+      return { value: out, workUnits: Math.max(1, work) };
+    }
+
+    // --- rec.* (immutable map/record builtins) ---
+    case "rec.has": {
+      const m = args[0] as SplObject;
+      const k = args[1] as string;
+      return { value: Object.prototype.hasOwnProperty.call(m, k), workUnits: 1 };
+    }
+    case "rec.get": {
+      const m = args[0] as SplObject;
+      const k = args[1] as string;
+      if (!Object.prototype.hasOwnProperty.call(m, k)) return { value: null, workUnits: 1 };
+      return { value: deepCloneSpl(m[k]), workUnits: 1 };
+    }
+    case "rec.set": {
+      const m = args[0] as SplObject;
+      const k = args[1] as string;
+      const v = args[2];
+      const entries: Array<[string, SplValue]> = [];
+      let replaced = false;
+      for (const key of Object.keys(m)) {
+        if (key === k) {
+          entries.push([k, deepCloneSpl(v)]);
+          replaced = true;
+        } else {
+          entries.push([key, deepCloneSpl(m[key])]);
+        }
+      }
+      if (!replaced) entries.push([k, deepCloneSpl(v)]);
+      return { value: makeSplObject(entries), workUnits: entries.length };
+    }
+    case "rec.del": {
+      const m = args[0] as SplObject;
+      const k = args[1] as string;
+      const entries: Array<[string, SplValue]> = [];
+      for (const key of Object.keys(m)) {
+        if (key !== k) entries.push([key, deepCloneSpl(m[key])]);
+      }
+      return { value: makeSplObject(entries), workUnits: entries.length + 1 };
+    }
+    case "rec.keys": {
+      const m = args[0] as SplObject;
+      const keys = sortKeysCodePoint(Object.keys(m));
+      return { value: keys, workUnits: keys.length };
+    }
+    case "rec.values": {
+      const m = args[0] as SplObject;
+      const keys = sortKeysCodePoint(Object.keys(m));
+      const vals = keys.map((k) => deepCloneSpl(m[k]));
+      return { value: vals, workUnits: vals.length };
+    }
+    case "rec.entries": {
+      const m = args[0] as SplObject;
+      const keys = sortKeysCodePoint(Object.keys(m));
+      const entries = keys.map((k) =>
+        makeSplObject([
+          ["key", k],
+          ["value", deepCloneSpl(m[k])],
+        ])
+      );
+      return { value: entries, workUnits: entries.length };
+    }
+    case "rec.merge": {
+      const a = args[0] as SplObject;
+      const b = args[1] as SplObject;
+      const map = new Map<string, SplValue>();
+      for (const k of Object.keys(a)) map.set(k, deepCloneSpl(a[k]));
+      for (const k of Object.keys(b)) map.set(k, deepCloneSpl(b[k]));
+      return { value: makeSplObject(map.entries()), workUnits: map.size + 1 };
+    }
 
     // --- list.* (value-semantic copies) ---
     case "list.push": {
@@ -303,6 +449,53 @@ export function callBuiltin(id: string, args: SplValue[], hooks?: BuiltinHooks):
       return { value: normalizeFloat(Math.ceil(args[0] as number)), workUnits: 1 };
     case "math.round":
       return { value: normalizeFloat(Math.round(args[0] as number)), workUnits: 1 };
+    case "math.pow": {
+      const base = args[0];
+      const exp = args[1];
+      if (typeof base === "bigint") {
+        const e = exp as bigint;
+        if (e < 0n) {
+          throw new SplRecoverableError("INVALID_ARGUMENT", "math.pow integer exponent must be >= 0", false);
+        }
+        return { value: checkInt64(base ** e), workUnits: 1 };
+      }
+      return { value: normalizeFloat(Math.pow(base as number, exp as number)), workUnits: 1 };
+    }
+    case "math.clamp": {
+      const v = args[0];
+      const lo = args[1];
+      const hi = args[2];
+      if (typeof v === "bigint") {
+        const low = lo as bigint;
+        const high = hi as bigint;
+        const clamped = v < low ? low : v > high ? high : v;
+        return { value: clamped, workUnits: 1 };
+      }
+      const vf = normalizeFloat(v as number);
+      const lof = normalizeFloat(lo as number);
+      const hif = normalizeFloat(hi as number);
+      return { value: normalizeFloat(Math.min(hif, Math.max(lof, vf))), workUnits: 1 };
+    }
+
+    // --- sys.* (non-async builtins) ---
+    case "sys.log": {
+      const message = formatLogArgs(args);
+      if (hooks?.onLog) {
+        hooks.onLog(message, args.map(deepCloneSpl));
+      } else {
+        process.stderr.write(`[log] ${message}\n`);
+      }
+      return { value: null, workUnits: codePointLength(message) };
+    }
+    case "sys.now_ms":
+      return { value: BigInt(Date.now()), workUnits: 1 };
+    case "sys.iso_date":
+      return { value: new Date().toISOString(), workUnits: 1 };
+    case "sys.env": {
+      const key = args[0] as string;
+      const val = process.env[key];
+      return { value: val !== undefined ? val : null, workUnits: 1 };
+    }
 
     // --- json.* ---
     case "json.stringify": {
