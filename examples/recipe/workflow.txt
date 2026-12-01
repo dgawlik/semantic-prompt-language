@@ -1,0 +1,3 @@
+
+User will give you a string with wanted recipe.
+Generate this recipe in steps and with ingredients.

@@ -1,0 +1,5 @@
+[models]
+default = "gpt-6.1-terra"
+
+[decisions]
+classifier_default = "gpt-6-luna"

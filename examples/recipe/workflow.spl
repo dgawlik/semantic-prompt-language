@@ -1,0 +1,6 @@
+type Recipe = { title: string, ingredients: list<string>, steps: list<string> };
+input wanted_recipe: string;
+
+fn main() -> Recipe {
+  return model.ask<Recipe>("default", "Create the requested recipe. Provide a title, an ingredient list with quantities, and clear, ordered preparation steps.", { input: wanted_recipe });
+}

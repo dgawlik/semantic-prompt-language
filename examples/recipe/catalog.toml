@@ -1,0 +1,13 @@
+[models]
+default = "gpt-6.1-terra"
+
+[decisions]
+classifier_default = "gpt-6-luna"
+
+[web]
+search = true
+fetch = ["*"]
+
+[fs]
+workspace = "read"
+output = "readwrite"
