@@ -1,39 +1,29 @@
-fn main() -> {
-  fibonacci_index: int, fibonacci_number: int, convention: string, primes: list<int>
-}
-{
+module fibonacci_and_primes;
+
+pub fn tenth_fibonacci() -> Int {
   let mut a = 0;
   let mut b = 1;
-  let mut i = 0;
-  while (i < 10) {
+  for i in 0 .. 10 {
     let next = a + b;
     a = b;
     b = next;
-    i = i + 1;
   }
+  return a;
+}
 
-  let mut primes = list<int>();
-  let mut n = 2;
-  while (n <= 100) {
+pub fn primes_from_2_to_100() -> List[Int] {
+  let mut primes = List[Int]();
+  for n in 2 ..= 100 {
     let mut is_prime = true;
-    let mut divisor = 2;
-    while (divisor * divisor <= n) {
-      if (n % divisor == 0) {
+    for divisor in 2 .. n {
+      if n % divisor == 0 {
         is_prime = false;
         break;
       }
-      divisor = divisor + 1;
     }
-    if (is_prime) {
-      primes = list.push(primes, n);
+    if is_prime {
+      primes = seq.concat(primes, [n]);
     }
-    n = n + 1;
   }
-
-  return {
-    fibonacci_index: 10,
-    fibonacci_number: a,
-    convention: "F(0) = 0, F(1) = 1",
-    primes: primes
-  };
+  return primes;
 }

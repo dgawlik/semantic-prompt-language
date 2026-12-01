@@ -1,9 +1,7 @@
-[workflow]
-output = "workflow.spl"
-prompt = """
-Answer what is the tenth fibonacci number.
-List primes from 2 to 100.
-"""
+[package]
+name = "numbers"
+version = "0.1.0"
+spl_version = "5"
 
 [workflow]
 output = "workflow.spl"

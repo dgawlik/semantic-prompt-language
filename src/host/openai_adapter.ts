@@ -41,7 +41,11 @@ export interface ResponseObjectLike {
     type?: string;
     name?: string;
     input?: string;
-    content?: Array<{ type?: string; text?: string }>;
+    content?: Array<{
+      type?: string;
+      text?: string;
+      annotations?: Array<{ type?: string; url?: string; title?: string }>;
+    }>;
   }>;
   usage?: Record<string, unknown>;
 }
@@ -737,6 +741,89 @@ export interface OpenAiWebSearchOptions {
 }
 
 /**
+ * Best-effort recovery of complete `{ title, url, snippet }` objects from a
+ * truncated JSON response (e.g. when `max_output_tokens` cuts off mid-string).
+ */
+function recoverTruncatedWebSearchResults(
+  raw: string,
+  resp: ResponseObjectLike
+): Array<{ title: string; url: string; snippet: string }> {
+  const recovered: Array<{ title: string; url: string; snippet: string }> = [];
+
+  // 1. Scan balanced JSON objects inside `"results": [...]`
+  const arrStart = raw.indexOf("[");
+  if (arrStart !== -1) {
+    let i = arrStart + 1;
+    while (i < raw.length) {
+      const objStart = raw.indexOf("{", i);
+      if (objStart === -1) break;
+      let depth = 0;
+      let inStr = false;
+      let esc = false;
+      let objEnd = -1;
+      for (let j = objStart; j < raw.length; j++) {
+        const ch = raw[j];
+        if (inStr) {
+          if (esc) {
+            esc = false;
+          } else if (ch === "\\") {
+            esc = true;
+          } else if (ch === '"') {
+            inStr = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inStr = true;
+        } else if (ch === "{") {
+          depth++;
+        } else if (ch === "}") {
+          depth--;
+          if (depth === 0) {
+            objEnd = j;
+            break;
+          }
+        }
+      }
+      if (objEnd === -1) break;
+      try {
+        const item = JSON.parse(raw.slice(objStart, objEnd + 1)) as Record<string, unknown>;
+        if (
+          typeof item.title === "string" &&
+          typeof item.url === "string" &&
+          typeof item.snippet === "string"
+        ) {
+          recovered.push({ title: item.title, url: item.url, snippet: item.snippet });
+        }
+      } catch {
+        // Skip malformed object fragment
+      }
+      i = objEnd + 1;
+    }
+  }
+
+  if (recovered.length > 0) return recovered;
+
+  // 2. Fall back to OpenAI web_search `url_citation` annotations if present
+  const seenUrls = new Set<string>();
+  for (const item of resp.output ?? []) {
+    for (const part of item.content ?? []) {
+      for (const ann of part.annotations ?? []) {
+        if (ann.type === "url_citation" && typeof ann.url === "string" && !seenUrls.has(ann.url)) {
+          seenUrls.add(ann.url);
+          recovered.push({
+            title: typeof ann.title === "string" && ann.title.trim() ? ann.title : ann.url,
+            url: ann.url,
+            snippet: "",
+          });
+        }
+      }
+    }
+  }
+  return recovered;
+}
+
+/**
  * Default `web.search` provider backed by OpenAI's Responses API `web_search` tool,
  * returning normalized `{ title, url, snippet }` records.
  */
@@ -745,8 +832,8 @@ export function createOpenAiWebSearchProvider(
   options: OpenAiWebSearchOptions = {}
 ): WebSearchProvider {
   const model = options.model ?? process.env.SPL_WEB_SEARCH_MODEL ?? "gpt-4.1-mini";
-  const maxOutputTokens = options.maxOutputTokens ?? 1024;
-  const timeoutMs = options.timeoutMs ?? 30_000;
+  const maxOutputTokens = options.maxOutputTokens ?? 4096;
+  const timeoutMs = options.timeoutMs ?? 60_000;
 
   return async (query, opts) => {
     const q = opts.domain ? `site:${opts.domain} ${query}` : query;
@@ -754,7 +841,7 @@ export function createOpenAiWebSearchProvider(
       {
         model,
         tools: [{ type: "web_search" }],
-        input: `Search the web for: ${q}. Return up to ${opts.max_results} relevant web results with title, url, and concise snippet.`,
+        input: `Search the web for: ${q}. Return up to ${opts.max_results} relevant web results with title, clean canonical url, and a brief 1-2 sentence snippet (under 200 characters).`,
         max_output_tokens: maxOutputTokens,
         store: false,
         text: {
@@ -789,8 +876,18 @@ export function createOpenAiWebSearchProvider(
     )) as ResponseObjectLike;
 
     const raw = extractResponseText(resp);
-    const parsed = JSON.parse(raw) as { results?: Array<{ title: string; url: string; snippet: string }> };
-    return (parsed.results ?? []).slice(0, opts.max_results);
+    try {
+      const parsed = JSON.parse(raw) as { results?: Array<{ title: string; url: string; snippet: string }> };
+      return (parsed.results ?? []).slice(0, opts.max_results);
+    } catch (parseErr) {
+      const recovered = recoverTruncatedWebSearchResults(raw, resp);
+      if (recovered.length > 0) {
+        return recovered.slice(0, opts.max_results);
+      }
+      const reason = resp.status === "incomplete" ? ` (incomplete: ${resp.incomplete_details?.reason ?? "unknown"})` : "";
+      const msg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+      throw new Error(`OpenAI web.search returned invalid JSON${reason}: ${msg}`);
+    }
   };
 }
 

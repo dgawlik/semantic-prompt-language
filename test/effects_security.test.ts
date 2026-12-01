@@ -345,7 +345,38 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
     assert.ok(capturedReq);
     assert.deepStrictEqual(capturedReq.tools, [{ type: "web_search" }]);
     assert.equal(capturedReq.store, false);
+    assert.equal(capturedReq.max_output_tokens, 4096);
     assert.ok(String(capturedReq.input).includes("site:docs.example.com spl language"));
+
+    // Truncated JSON from OpenAI web.search recovers complete result objects cleanly
+    const truncatedClient: OpenAiClientLike = {
+      responses: {
+        async create() {
+          return {
+            id: "resp_ws_trunc",
+            status: "incomplete",
+            incomplete_details: { reason: "max_output_tokens" },
+            output_text:
+              '{"results":[{"title":"Headline A","url":"https://news.example.com/a","snippet":"Short A"},{"title":"Headline B","url":"https://news.example.com/b","snippet":"Unterminated...',
+          };
+        },
+      },
+      chat: { completions: { async create() { throw new Error("unused"); } } },
+    };
+    const truncHost = new HostRuntime({ catalog, openaiClient: truncatedClient });
+    const truncTrace = await runProgram({
+      source: `
+        fn main() -> list<{ title: string, url: string, snippet: string }> {
+          return web.search("today news", { max_results: 5 });
+        }
+      `,
+      catalog,
+      dispatcher: truncHost,
+    });
+    assert.equal(truncTrace.result.status, "ok");
+    assert.deepStrictEqual(truncTrace.result.value, [
+      { snippet: "Short A", title: "Headline A", url: "https://news.example.com/a" },
+    ]);
   });
 
   it("runs shell.run via normal shell with safely quoted args, returning non-zero exit code & truncation", async () => {
