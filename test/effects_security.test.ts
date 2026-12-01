@@ -539,7 +539,7 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
           assert.equal(tools[0].type, "custom");
           assert.equal(tools[0].format.syntax, "lark");
           assert.ok(tools[0].format.definition.includes('"\\"default\\""'));
-          assert.ok(tools[0].format.definition.includes("try_expr:"));
+          assert.ok(tools[0].format.definition.includes('unary_expr: ("await" | "try" "?" | UNARY_OP) unary_expr'));
           const sysInput = params.input as Array<{ role: string; content: string }>;
           assert.ok(sysInput[0].content.includes("NEW-LARK-SPEC"));
           assert.ok(sysInput[0].content.includes("try? <expr>"));

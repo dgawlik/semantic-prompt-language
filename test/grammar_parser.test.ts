@@ -183,18 +183,19 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
       assert.equal(identRx.test(valid), true, `IDENT regex must accept valid identifier '${valid}'`);
     }
 
-    // Structural CFG hardening checks (NEW-LARK-SPEC)
+    // Structural CFG hardening checks (simplified NEW-LARK-SPEC)
     const postfixBlock = /postfix_op:[\s\S]*?\n\n/.exec(fileGrammar)?.[0] ?? "";
     assert.ok(!postfixBlock.includes('"("'), "postfix_op must not allow arbitrary method calls");
     assert.ok(fileGrammar.includes("builtin_call:"));
     assert.ok(fileGrammar.includes("pipe_builtin_call:"));
-    assert.ok(fileGrammar.includes('pipe_expr: coalesce_expr ("|>" pipe_target)*'));
-    assert.ok(fileGrammar.includes('range_expr: shift_expr (("..=" | "..") shift_expr)?'));
-    assert.ok(fileGrammar.includes('loop_ctrl_stmt: "loop" loop_block'));
+    assert.ok(fileGrammar.includes('pipe_expr: bin_expr ("|>" pipe_target)*'));
+    assert.ok(fileGrammar.includes('bin_expr: unary_expr (BIN_OP unary_expr)*'));
+    assert.ok(fileGrammar.includes('BIN_OP:') && fileGrammar.includes('"..="') && fileGrammar.includes('".."'));
+    assert.ok(fileGrammar.includes('"loop" block'));
     assert.ok(fileGrammar.includes('fn_decl: "pub"? "async"? "fn" IDENT "(" param_list? ")" "->" type_expr block'));
-    assert.ok(fileGrammar.includes('type_decl: "pub"? "type" IDENT "=" type_expr ";"'));
+    assert.ok(fileGrammar.includes('type_decl: "pub"? "type" TYPE_IDENT "=" type_expr ";"'));
     assert.ok(fileGrammar.includes("use_decl:"));
-    assert.ok(fileGrammar.includes('unary_expr: "await" unary_expr'));
+    assert.ok(fileGrammar.includes('unary_expr: ("await" | "try" "?" | UNARY_OP) unary_expr'));
     assert.ok(fileGrammar.includes('record_lit: "#{" record_entry_list? "}"'));
     assert.ok(fileGrammar.includes('"List" "[" type_expr "]"'));
     assert.ok(fileGrammar.includes('"Map" "[" "Str" "," type_expr "]"'));
@@ -202,11 +203,21 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
     assert.ok(fileGrammar.includes('main_fn_decl: "async"? "fn" "main" "(" ")" "->" type_expr block'));
     assert.ok(fileGrammar.includes("str_union_type: STRING (\"|\" STRING)+ \"?\"?"));
     assert.ok(fileGrammar.includes("strict_type_expr:"));
-    assert.ok(fileGrammar.includes('input_decl: "input" IDENT ":" type_expr ("=" pure_expr)? ";"'));
-    assert.ok(fileGrammar.includes('state_decl: "state" IDENT ":" type_expr "=" pure_expr ";"'));
-    const stmtBlock = /^stmt:[\s\S]*?\n\n/m.exec(fileGrammar)?.[0] ?? "";
-    assert.ok(!stmtBlock.includes("break_stmt") && !stmtBlock.includes("continue_stmt"), "stmt must not allow break/continue outside loops");
-    assert.ok(fileGrammar.includes("loop_stmt:") && fileGrammar.includes("break_stmt") && fileGrammar.includes("continue_stmt"));
+    assert.ok(fileGrammar.includes('input_decl: "input" IDENT ":" type_expr ("=" expr)? ";"'));
+    assert.ok(fileGrammar.includes('state_decl: "state" IDENT ":" type_expr "=" expr ";"'));
+    assert.ok(!fileGrammar.includes("loop_stmt:") && !fileGrammar.includes("loop_block:"), "duplicated loop_* rules should be collapsed");
+    assert.ok(fileGrammar.includes("TYPE_IDENT:"), "TYPE_IDENT should separate PascalCase types from lowercase IDENT");
+
+    // Verify split casing IDENT (lowercase) vs TYPE_IDENT (PascalCase)
+    const lowerIdentRx = new RegExp(`^(${buildIdentExcludingRegex(RESERVED_IDENT_WORDS, "lower")})$`);
+    assert.equal(lowerIdentRx.test("my_var"), true);
+    assert.equal(lowerIdentRx.test("_tmp"), true);
+    assert.equal(lowerIdentRx.test("Review"), false);
+    assert.equal(lowerIdentRx.test("return"), false);
+    const upperTypeRx = new RegExp(`^(${buildIdentExcludingRegex(RESERVED_IDENT_WORDS, "upper")})$`);
+    assert.equal(upperTypeRx.test("Review"), true);
+    assert.equal(upperTypeRx.test("Str"), false);
+    assert.equal(upperTypeRx.test("my_var"), false);
 
     // Bare '$' inside TEMPLATE_TEXT regex (no lookarounds)
     const tmplMatch = /TEMPLATE_TEXT: \/(.+)\//.exec(fileGrammar);
@@ -297,7 +308,7 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
     // Empty catalog produces clean grammar with no empty effect_expr rule and enforces named modules
     const emptyCfg = buildCatalogLarkGrammar(createEmptyCatalog());
     assert.ok(!emptyCfg.includes("effect_expr:"));
-    assert.ok(emptyCfg.includes("try_expr:"));
+    assert.ok(emptyCfg.includes('unary_expr: ("await" | "try" "?" | UNARY_OP) unary_expr'));
     assert.ok(emptyCfg.includes("program: module_decl module_header_decl* fn_decl+"));
     assert.ok(emptyCfg.includes('module_decl: "module" IDENT ";"'));
     assert.ok(!emptyCfg.includes("main_fn_decl:"));
