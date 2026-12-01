@@ -1,0 +1,4 @@
+
+Get todays date.
+Search the news for headlines.
+Summarize the most interesting page.

@@ -1,0 +1,36 @@
+fn main() -> string {
+  let clock = try? shell.run("date", {});
+  let mut today = "";
+  if (clock != null) {
+    if (clock.exit_code == 0) {
+      today = str.trim(clock.stdout);
+    }
+  }
+  let query = `latest news headlines today  top stories  ` + today;
+  let headlines = try? web.search(query, { max_results: 5 });
+  if (headlines == null) {
+    return "I couldn't search for news headlines.";
+  }
+  if (len(headlines) == 0) {
+    return "The news search returned no headlines.";
+  }
+  let selection = try? model.ask<int>("default", "Choose the most interesting news story from these search results. Return only its zero-based index. Consider significance, novelty, and human interest.", { input: headlines });
+  let mut start = selection ?? 0;
+  if (start < 0 || start >= len(headlines)) {
+    start = 0;
+  }
+  let mut offset = 0;
+  while (offset < len(headlines)) {
+    let index = (start + offset) % len(headlines);
+    let headline = headlines[index];
+    let page = try? web.fetch(headline.url);
+    if (page != null) {
+      if (page.status >= 200 && page.status < 300 && len(page.body) > 0) {
+        let summary = model.ask<string>("default", "Summarize the news page in a few concise paragraphs or bullets. Explain why it is interesting, cite the page URL, and report today's date if provided. Base factual claims on the page; note if it is truncated or not a usable article, and do not invent details.", { input: { today, headline, page } });
+        return summary;
+      }
+    }
+    offset = offset + 1;
+  }
+  return "I found news headlines but couldn't retrieve any of their pages to summarize.";
+}
