@@ -353,7 +353,8 @@ Both `web.search` and `web.fetch` are **disabled by default**.
 search = true                              # enabled = true, max_results_cap = 5
 # search = 10                              # enabled = true, max_results_cap = 10
 fetch = ["docs.rs", "*.example.com"]       # GET/HEAD to listed domains, SSRF protection on
-# fetch = true                             # GET/HEAD to any public domain (allowed_domains = [])
+# fetch = []                               # disabled — blocks all web.fetch requests
+# fetch = true                             # GET/HEAD to any public domain (allowed_domains = ["*"])
 ```
 
 ### Full Table Form
@@ -386,9 +387,9 @@ max_response_bytes = 524_288               # 512 KB
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | bool | `false` (or `true` when `[web.fetch]` table is present) | Enables `web.fetch(url, opts?)`. |
+| `enabled` | bool | `false` (or `true` when `[web.fetch]` has non-empty `allowed_domains`) | Enables `web.fetch(url, opts?)`. |
 | `allowed_methods` (alias: `methods`) | `string[]` | `["GET", "HEAD"]` | Permitted HTTP methods (`"GET"`, `"HEAD"`, `"POST"`). |
-| `allowed_domains` (alias: `domains`) | `string[]` | `[]` | Domain allowlist. Empty array `[]` allows any domain (subject to `denied_domains` and `block_private_ips`). Supports `"*"` (any host) and `"*.example.com"` (matches `example.com` and any subdomain). |
+| `allowed_domains` (alias: `domains`) | `string[]` | `[]` | Domain allowlist. Empty array `[]` blocks all requests (deny-by-default). Use `["*"]` to allow any public domain (subject to `denied_domains` and `block_private_ips`), or `"*.example.com"` to match `example.com` and any subdomain. |
 | `denied_domains` | `string[]` | `[]` | Domain denylist checked **before** `allowed_domains` (supports same wildcard syntax). |
 | `block_private_ips` | bool | `true` | Blocks requests (and redirect targets) whose DNS resolves to loopback (`127.0.0.0/8`, `::1`), RFC1918 private ranges (`10/8`, `172.16/12`, `192.168/16`), link-local / cloud metadata (`169.254/16`, `fe80::/10`), CGNAT (`100.64/10`), ULA (`fc00::/7`), or multicast/reserved IPs. |
 | `max_redirects` | int | `3` | Maximum HTTP redirects followed (each redirect target is re-validated against domain and SSRF policies). |

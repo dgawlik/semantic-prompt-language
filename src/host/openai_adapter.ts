@@ -13,6 +13,7 @@ import {
 import { CheckResult, EffectDispatchResult, checkSource } from "../interpreter.js";
 import { buildCatalogLarkGrammar } from "../lark_grammar.js";
 import { JsonSchema, SplCompileError, SplDiagnostic } from "../types.js";
+import { WebSearchProvider } from "./web_adapter.js";
 
 export interface ResponseStreamEventLike {
   type: string;
@@ -680,6 +681,70 @@ function extractLarkToolCode(resp: {
 
 function isAsyncIterable<T>(v: unknown): v is AsyncIterable<T> {
   return Boolean(v && typeof v === "object" && Symbol.asyncIterator in (v as object));
+}
+
+export interface OpenAiWebSearchOptions {
+  model?: string;
+  maxOutputTokens?: number;
+  timeoutMs?: number;
+}
+
+/**
+ * Default `web.search` provider backed by OpenAI's Responses API `web_search` tool,
+ * returning normalized `{ title, url, snippet }` records.
+ */
+export function createOpenAiWebSearchProvider(
+  client: OpenAiClientLike,
+  options: OpenAiWebSearchOptions = {}
+): WebSearchProvider {
+  const model = options.model ?? process.env.SPL_WEB_SEARCH_MODEL ?? "gpt-4.1-mini";
+  const maxOutputTokens = options.maxOutputTokens ?? 1024;
+  const timeoutMs = options.timeoutMs ?? 30_000;
+
+  return async (query, opts) => {
+    const q = opts.domain ? `site:${opts.domain} ${query}` : query;
+    const resp = (await client.responses.create(
+      {
+        model,
+        tools: [{ type: "web_search" }],
+        input: `Search the web for: ${q}. Return up to ${opts.max_results} relevant web results with title, url, and concise snippet.`,
+        max_output_tokens: maxOutputTokens,
+        store: false,
+        text: {
+          format: {
+            type: "json_schema",
+            name: "web_search_results",
+            strict: true,
+            schema: {
+              type: "object",
+              additionalProperties: false,
+              required: ["results"],
+              properties: {
+                results: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    additionalProperties: false,
+                    required: ["title", "url", "snippet"],
+                    properties: {
+                      title: { type: "string" },
+                      url: { type: "string" },
+                      snippet: { type: "string" },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      { timeout: timeoutMs, maxRetries: 0 }
+    )) as ResponseObjectLike;
+
+    const raw = extractResponseText(resp);
+    const parsed = JSON.parse(raw) as { results?: Array<{ title: string; url: string; snippet: string }> };
+    return (parsed.results ?? []).slice(0, opts.max_results);
+  };
 }
 
 export function createOfficialOpenAiClient(apiKey = process.env.OPENAI_API_KEY): OpenAiClientLike {

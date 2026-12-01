@@ -4,7 +4,6 @@ import {
   OpenAiClientLike,
   SignatureCatalog,
   SplCompileError,
-  WebSearchProvider,
   buildCatalogLarkGrammar,
   canonicalJsonStringify,
   canonicalTraceJson,
@@ -36,64 +35,6 @@ function requireServerOpenAiClient(): OpenAiClientLike {
     );
   }
   return createOfficialOpenAiClient(apiKey);
-}
-
-/**
- * Live `web.search` provider backed by OpenAI's built-in Responses `web_search` tool,
- * returning normalized `{ title, url, snippet }` records.
- */
-function createOpenAiWebSearchProvider(client: OpenAiClientLike): WebSearchProvider {
-  return async (query, opts) => {
-    const q = opts.domain ? `site:${opts.domain} ${query}` : query;
-    const resp = (await client.responses.create(
-      {
-        model: "gpt-4.1-mini",
-        tools: [{ type: "web_search" }],
-        input: `Search the web for: ${q}. Return up to ${opts.max_results} relevant web results with title, url, and concise snippet.`,
-        max_output_tokens: 1024,
-        store: false,
-        text: {
-          format: {
-            type: "json_schema",
-            name: "web_search_results",
-            strict: true,
-            schema: {
-              type: "object",
-              additionalProperties: false,
-              required: ["results"],
-              properties: {
-                results: {
-                  type: "array",
-                  items: {
-                    type: "object",
-                    additionalProperties: false,
-                    required: ["title", "url", "snippet"],
-                    properties: {
-                      title: { type: "string" },
-                      url: { type: "string" },
-                      snippet: { type: "string" },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-      },
-      { timeout: 30_000, maxRetries: 0 }
-    )) as { output_text?: string; output?: Array<{ content?: Array<{ text?: string }> }> };
-
-    const raw =
-      typeof resp.output_text === "string"
-        ? resp.output_text
-        : (resp.output ?? [])
-            .flatMap((i) => i.content ?? [])
-            .map((c) => c.text ?? "")
-            .join("");
-
-    const parsed = JSON.parse(raw) as { results?: Array<{ title: string; url: string; snippet: string }> };
-    return (parsed.results ?? []).slice(0, opts.max_results);
-  };
 }
 
 export function toJsonSafe<T>(val: T): unknown {
@@ -178,7 +119,6 @@ export async function serverRunSpl(params: {
   const dispatcher = new HostRuntime({
     catalog,
     openaiClient: client,
-    webSearchProvider: createOpenAiWebSearchProvider(client),
   });
 
   const trace = await runProgram({

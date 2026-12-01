@@ -413,36 +413,41 @@ function normalizeWebPolicy(raw: unknown): SignatureCatalog["web"] {
     fetchPol = {
       enabled: true,
       allowed_methods: ["GET", "HEAD"],
-      allowed_domains: [],
+      allowed_domains: ["*"],
       denied_domains: [],
       block_private_ips: true,
       max_redirects: 3,
       max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
     };
   } else if (Array.isArray(o.fetch)) {
-    fetchPol = {
-      enabled: true,
-      allowed_methods: ["GET", "HEAD"],
-      allowed_domains: o.fetch.map(String),
-      denied_domains: [],
-      block_private_ips: true,
-      max_redirects: 3,
-      max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-    };
+    const domains = o.fetch.map(String);
+    fetchPol =
+      domains.length === 0
+        ? base.fetch
+        : {
+            enabled: true,
+            allowed_methods: ["GET", "HEAD"],
+            allowed_domains: domains,
+            denied_domains: [],
+            block_private_ips: true,
+            max_redirects: 3,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+          };
   } else if (o.fetch && typeof o.fetch === "object") {
     const f = o.fetch as Record<string, unknown>;
+    const allowedDomains = Array.isArray(f.allowed_domains)
+      ? f.allowed_domains.map(String)
+      : Array.isArray(f.domains)
+        ? f.domains.map(String)
+        : [];
     fetchPol = {
-      enabled: typeof f.enabled === "boolean" ? f.enabled : true,
+      enabled: typeof f.enabled === "boolean" ? f.enabled : allowedDomains.length > 0,
       allowed_methods: Array.isArray(f.allowed_methods)
         ? (f.allowed_methods as WebMethod[])
         : Array.isArray(f.methods)
           ? (f.methods as WebMethod[])
           : ["GET", "HEAD"],
-      allowed_domains: Array.isArray(f.allowed_domains)
-        ? f.allowed_domains.map(String)
-        : Array.isArray(f.domains)
-          ? f.domains.map(String)
-          : [],
+      allowed_domains: allowedDomains,
       denied_domains: Array.isArray(f.denied_domains) ? f.denied_domains.map(String) : [],
       block_private_ips: typeof f.block_private_ips === "boolean" ? f.block_private_ips : true,
       max_redirects: typeof f.max_redirects === "number" ? f.max_redirects : 3,

@@ -7,6 +7,7 @@ import {
   OpenAiClientLike,
   OpenAiLogprobsDecisionAdapter,
   OpenAiModelAskAdapter,
+  createOpenAiWebSearchProvider,
 } from "./openai_adapter.js";
 import { ShellProfileAdapter } from "./shell_adapter.js";
 import { JsToolHandler, McpToolHandler, ToolsAdapter } from "./tools_adapter.js";
@@ -37,8 +38,11 @@ export class HostRuntime implements EffectDispatcher {
     const mounts = options.fsRootMounts ?? {};
     this.fsAdapter = new VirtualFsAdapter(options.catalog, mounts);
     this.shellAdapter = new ShellProfileAdapter(options.catalog, mounts);
+    const webSearchProvider =
+      options.webSearchProvider ??
+      (options.openaiClient ? createOpenAiWebSearchProvider(options.openaiClient) : undefined);
     this.webAdapter = new WebAdapter(options.catalog, {
-      searchProvider: options.webSearchProvider,
+      searchProvider: webSearchProvider,
       dnsLookup: options.webDnsLookup,
       fetchFn: options.webFetchFn,
     });

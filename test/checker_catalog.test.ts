@@ -4,6 +4,7 @@ import {
   SignatureCatalog,
   SplCompileError,
   TomlParseError,
+  buildCatalogLarkGrammar,
   checkSource,
   computeCatalogSha256,
   createEmptyCatalog,
@@ -478,5 +479,21 @@ line1\\nliteral'''
     assert.throws(() => parseToml("[models]\n[models]"), TomlParseError);
     assert.throws(() => parseToml('args = { path? = "string" }'), TomlParseError);
     assert.throws(() => parseToml('\uFEFF[models]\ndefault = "a"'), TomlParseError);
+  });
+
+  it("treats empty web.fetch array as disabled and maps fetch = true to wildcard allowlist", () => {
+    const emptyFetchToml = parseCatalogToml("[web]\nsearch = false\nfetch = []\n");
+    assert.equal(emptyFetchToml.web.fetch.enabled, false);
+    assert.deepStrictEqual(emptyFetchToml.web.fetch.allowed_domains, []);
+    expectCompileError('fn main() -> string { return web.fetch("https://example.com").body; }', "E_UNKNOWN_CAPABILITY", emptyFetchToml);
+    assert.ok(!buildCatalogLarkGrammar(emptyFetchToml).includes("eff_web_fetch"));
+
+    const emptyFetchObj = validateSignatureCatalog({ web: { fetch: [] } });
+    assert.equal(emptyFetchObj.web.fetch.enabled, false);
+    assert.deepStrictEqual(emptyFetchObj.web.fetch.allowed_domains, []);
+
+    const allowAllFetch = validateSignatureCatalog({ web: { fetch: true } });
+    assert.equal(allowAllFetch.web.fetch.enabled, true);
+    assert.deepStrictEqual(allowAllFetch.web.fetch.allowed_domains, ["*"]);
   });
 });

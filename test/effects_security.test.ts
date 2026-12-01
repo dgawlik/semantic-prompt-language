@@ -269,6 +269,82 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
       ssrfLoopback: "POLICY_DENIED",
       ssrfRedir: "POLICY_DENIED",
     });
+
+    // Empty allowed_domains must block all fetch requests even when enabled = true
+    const emptyAllowedCat = validateSignatureCatalog({
+      web: { fetch: { enabled: true, allowed_domains: [] } },
+    });
+    let fetchCalled = false;
+    const blockAllHost = new HostRuntime({
+      catalog: emptyAllowedCat,
+      webDnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      webFetchFn: async () => {
+        fetchCalled = true;
+        return new Response("should not happen", { status: 200 });
+      },
+    });
+    const blockedTrace = await runProgram({
+      source: `
+        fn main() -> string {
+          try {
+            let r = web.fetch("https://example.com");
+            return r.body;
+          } catch (e) {
+            return e.code;
+          }
+        }
+      `,
+      catalog: emptyAllowedCat,
+      dispatcher: blockAllHost,
+    });
+    assert.equal(blockedTrace.result.status, "ok");
+    assert.equal(blockedTrace.result.value, "POLICY_DENIED");
+    assert.equal(fetchCalled, false);
+  });
+
+  it("defaults HostRuntime web.search to OpenAI Responses web_search when openaiClient is provided", async () => {
+    const catalog = validateSignatureCatalog({ web: { search: 2 } });
+    let capturedReq: Record<string, unknown> | undefined;
+
+    const mockClient: OpenAiClientLike = {
+      responses: {
+        async create(params) {
+          capturedReq = params;
+          return {
+            id: "resp_ws_1",
+            output_text: JSON.stringify({
+              results: [
+                { title: "One", url: "https://docs.example.com/1", snippet: "First" },
+                { title: "Two", url: "https://docs.example.com/2", snippet: "Second" },
+                { title: "Three", url: "https://docs.example.com/3", snippet: "Third" },
+              ],
+            }),
+          };
+        },
+      },
+      chat: { completions: { async create() { throw new Error("unused"); } } },
+    };
+
+    const host = new HostRuntime({ catalog, openaiClient: mockClient });
+    const trace = await runProgram({
+      source: `
+        fn main() -> list<{ title: string, url: string, snippet: string }> {
+          return web.search("spl language", { max_results: 5, domain: "docs.example.com" });
+        }
+      `,
+      catalog,
+      dispatcher: host,
+    });
+
+    assert.equal(trace.result.status, "ok");
+    assert.deepStrictEqual(trace.result.value, [
+      { snippet: "First", title: "One", url: "https://docs.example.com/1" },
+      { snippet: "Second", title: "Two", url: "https://docs.example.com/2" },
+    ]);
+    assert.ok(capturedReq);
+    assert.deepStrictEqual(capturedReq.tools, [{ type: "web_search" }]);
+    assert.equal(capturedReq.store, false);
+    assert.ok(String(capturedReq.input).includes("site:docs.example.com spl language"));
   });
 
   it("runs shell.run via normal shell with safely quoted args, returning non-zero exit code & truncation", async () => {

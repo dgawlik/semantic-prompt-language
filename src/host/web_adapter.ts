@@ -93,7 +93,11 @@ export class WebAdapter {
       return {
         outcome: {
           status: "error",
-          error: new SplRecoverableError("WEB_ERROR", "No web.search provider configured in host", false).errObj,
+          error: new SplRecoverableError(
+            "WEB_ERROR",
+            "No web.search provider configured in host (set OPENAI_API_KEY or pass webSearchProvider)",
+            false
+          ).errObj,
         },
       };
     }
@@ -233,11 +237,16 @@ export class WebAdapter {
         throw new SplRecoverableError("POLICY_DENIED", `Domain '${host}' is denied by policy`, false);
       }
     }
-    if (policy.allowed_domains.length > 0) {
-      const matched = policy.allowed_domains.some((pat) => matchDomainPattern(host, pat));
-      if (!matched) {
-        throw new SplRecoverableError("POLICY_DENIED", `Domain '${host}' is not in allowed_domains`, false);
-      }
+    if (policy.allowed_domains.length === 0) {
+      throw new SplRecoverableError(
+        "POLICY_DENIED",
+        'web.fetch blocked: allowed_domains is empty (use ["*"] to allow all public domains)',
+        false
+      );
+    }
+    const matched = policy.allowed_domains.some((pat) => matchDomainPattern(host, pat));
+    if (!matched) {
+      throw new SplRecoverableError("POLICY_DENIED", `Domain '${host}' is not in allowed_domains`, false);
     }
 
     if (policy.block_private_ips) {
