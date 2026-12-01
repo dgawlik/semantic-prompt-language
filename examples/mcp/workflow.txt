@@ -1,0 +1,4 @@
+Take two integer inputs a and b.
+Use the calc MCP server to add a and b, and to multiply a and b.
+Also compute (a + b) * b using the calc MCP server's multiply tool.
+Return { sum, product, combined }.

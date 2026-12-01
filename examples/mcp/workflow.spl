@@ -1,0 +1,14 @@
+input a: int;
+input b: int;
+
+fn main() -> { sum: int, product: int, combined: int } {
+  let added = mcp.calc.add({ a, b });
+  let multiplied = mcp.calc.multiply({ a, b });
+  let combined = mcp.calc.multiply({ a: added.result, b });
+
+  return {
+    sum: added.result,
+    product: multiplied.result,
+    combined: combined.result
+  };
+}

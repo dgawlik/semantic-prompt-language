@@ -1,0 +1,15 @@
+[models]
+default = "gpt-6.1-terra"
+
+[decisions]
+classifier_default = "gpt-6-luna"
+
+[mcp.calc.add]
+description = "Add two integers"
+args = { a = "int", b = "int" }
+returns = { result = "int" }
+
+[mcp.calc.multiply]
+description = "Multiply two integers"
+args = { a = "int", b = "int" }
+returns = { result = "int" }
