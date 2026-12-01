@@ -610,18 +610,18 @@ spl publish ./packages/text_clean --registry https://registry.example.com
 
 ## Dual-Target Transpilation (`spl build --target ts|py`)
 
-Once an SPL module or package is verified, compile it directly into standalone, human-readable **TypeScript** or **Python 3.10+** (with all linked dependencies bundled and a minimal inline runtime shim—zero external runtime dependencies):
+Once an SPL module or package is verified, compile it directly into standalone, human-readable **TypeScript** or **Python 3.10+** (with all linked dependencies bundled and the SPL stdlib/builtins emitted once in a shared `_spl_runtime.ts` / `_spl_runtime.py` sidecar imported by every module—zero external runtime dependencies):
 
 ```bash
 # Transpile a package directory (or spl.toml) into a ready-to-build TypeScript npm package
 spl build . --target ts -o dist/ts
-# Emits: dist/ts/package.json, dist/ts/tsconfig.json, dist/ts/src/index.ts, dist/ts/src/<module>.ts
+# Emits: dist/ts/package.json, dist/ts/tsconfig.json, dist/ts/src/_spl_runtime.ts, dist/ts/src/index.ts, dist/ts/src/<module>.ts
 
 # Transpile into a ready-to-install Python 3.10+ package (TypedDict + asyncio)
 spl build . --target py -o dist/py
-# Emits: dist/py/pyproject.toml, dist/py/<pkg>/__init__.py, dist/py/<pkg>/<module>.py
+# Emits: dist/py/pyproject.toml, dist/py/<pkg>/_spl_runtime.py, dist/py/<pkg>/__init__.py, dist/py/<pkg>/<module>.py
 
-# Or transpile a single .spl file directly
+# Or transpile a single .spl file directly (also writes _spl_runtime.ts / _spl_runtime.py alongside)
 spl build src/analytics.spl --target ts -o out_ts
 spl build src/analytics.spl --target py -o out_py
 ```
@@ -639,20 +639,21 @@ spl build src/analytics.spl --target py -o out_py
 
 ### Running Effectful Transpiled Modules
 
-Pure modules run immediately in Node.js/browsers (TypeScript) or Python with no setup. If a compiled module uses catalog effects (`model.*`, `web.*`, `fs.*`, `shell.*`, `tool.*`, `mcp.*`), it exports `setSplHost(host)` (TypeScript) / `set_spl_host(host)` (Python) so your host application can wire its own runtime adapters:
+Pure modules run immediately with zero setup. Effectful modules (`model.*`, `web.*`, `fs.*`, `shell.*`, `tool.*`, `mcp.*`) **also work out of the box** via the built-in zero-dependency `DefaultSplHost` pre-baked with your `spl.toml` / `catalog.toml` policy (reading `OPENAI_API_KEY` automatically for `model.ask`, `model.decide`, and `web.search`, enforcing `web.fetch` domains, and executing declared `shell.*` and `fs.*` roots). Customize mounts/tools via `configureSplHost` / `configure_spl_host` or swap the entire host with `setSplHost` / `set_spl_host`:
 
 ```ts
-// TypeScript consumer
-import { setSplHost, summarize_doc } from "./dist/ts/dist/index.js";
-setSplHost(myHostAdapter);
+// TypeScript consumer (works immediately with OPENAI_API_KEY)
+import { configureSplHost, summarize_doc } from "./dist/ts/dist/index.js";
+configureSplHost({ mounts: { workspace: "." }, tools: { score_risk: myScorer } }); // optional
 const summary = await summarize_doc("...");
 ```
 
 ```python
-# Python consumer
-from my_pkg import set_spl_host, summarize_doc
-set_spl_host(my_host_adapter)
-summary = await summarize_doc("...")
+# Python consumer (works immediately with OPENAI_API_KEY)
+import asyncio
+from my_pkg import configure_spl_host, summarize_doc
+configure_spl_host(mounts={"workspace": "."}, tools={"score_risk": my_scorer})  # optional
+summary = asyncio.run(summarize_doc("..."))
 ```
 
 ---

@@ -136,17 +136,19 @@ spl publish ./packages/text_clean --registry https://registry.example.com`;
 
 const BUILD_CLI = `# Transpile a package (with linked dependencies) into a standalone TypeScript npm package
 spl build . --target ts -o dist/ts
-# Emits: dist/ts/package.json, dist/ts/tsconfig.json, dist/ts/src/index.ts, dist/ts/src/<mod>.ts
+# Emits: dist/ts/package.json, dist/ts/tsconfig.json, dist/ts/src/_spl_runtime.ts, dist/ts/src/index.ts, dist/ts/src/<mod>.ts
 
 # Transpile into a standalone Python 3.10+ package (TypedDict + asyncio)
 spl build . --target py -o dist/py
-# Emits: dist/py/pyproject.toml, dist/py/<pkg>/__init__.py, dist/py/<pkg>/<mod>.py
+# Emits: dist/py/pyproject.toml, dist/py/<pkg>/_spl_runtime.py, dist/py/<pkg>/__init__.py, dist/py/<pkg>/<mod>.py
 
-# Or transpile a single .spl file directly
+# Or transpile a single .spl file directly (emits _spl_runtime sidecar alongside)
 spl build src/analytics.spl --target ts -o out_ts
 spl build src/analytics.spl --target py -o out_py`;
 
-const GENERATED_TS = `// dist/ts/src/analytics.ts (excerpt)
+const GENERATED_TS = `// dist/ts/src/analytics.ts
+import { _splRange, seq, list, rec, map, str, json, math, sys, len, log } from "./_spl_runtime.js";
+
 export interface Order {
   id: string;
   total: number;
@@ -160,13 +162,13 @@ export function top_order_ids(orders: Order[], min_total: number): string[] {
     ),
     ((o) => o.id)
   );
-}
+}`;
 
-// For effectful modules, configure your host adapter once before calling async functions:
-// import { setSplHost } from "./dist/index.js";
-// setSplHost(myHostAdapter);`;
+const GENERATED_PY = `# dist/py/analytics/analytics.py
+from __future__ import annotations
+from typing import Any, Literal, TypedDict
+from ._spl_runtime import _spl_get, _spl_seq
 
-const GENERATED_PY = `# dist/py/analytics/analytics.py (excerpt)
 class Order(TypedDict):
     id: str
     total: int
@@ -179,11 +181,7 @@ def top_order_ids(orders: list[Order], min_total: int) -> list[str]:
             (lambda o: (-_spl_get(o, "total"))),
         ),
         (lambda o: _spl_get(o, "id")),
-    )
-
-# For effectful modules, configure your host adapter once before calling async functions:
-# from analytics import set_spl_host
-# set_spl_host(my_host_adapter)`;
+    )`;
 
 const TRANSPILE_MAPPING_ROWS = [
   {
@@ -467,7 +465,13 @@ export default function DocsPage() {
             <strong className="font-semibold text-neutral-950">TypeScript</strong> (<code className="font-semibold text-neutral-950">package.json</code>{" "}
             + <code className="font-semibold text-neutral-950">tsconfig.json</code>) or{" "}
             <strong className="font-semibold text-neutral-950">Python 3.10+</strong> (<code className="font-semibold text-neutral-950">pyproject.toml</code>{" "}
-            + <code className="font-semibold text-neutral-950">TypedDict</code>).
+            + <code className="font-semibold text-neutral-950">TypedDict</code>). The generated{" "}
+            <code className="font-semibold text-neutral-950">_spl_runtime</code> sidecar includes all stdlib helpers,
+            your baked <code className="font-semibold text-neutral-950">SPL_CATALOG</code>, and a built-in default
+            effect host (configurable via <code className="font-semibold text-neutral-950">configureSplHost</code> /{" "}
+            <code className="font-semibold text-neutral-950">configure_spl_host</code> or replaceable via{" "}
+            <code className="font-semibold text-neutral-950">setSplHost</code> /{" "}
+            <code className="font-semibold text-neutral-950">set_spl_host</code>).
           </p>
         </div>
 

@@ -2250,9 +2250,23 @@ async function cmdBuild(rawArgs: string[]): Promise<void> {
   const inputPath = parsed.positionals[0] ?? ".";
   const outDir = parsed.values.out ?? path.join("dist", target);
 
-  const result = await buildSplTarget(inputPath, target, outDir, {
-    registry: parsed.values.registry,
-  });
+  let result: Awaited<ReturnType<typeof buildSplTarget>>;
+  try {
+    result = await buildSplTarget(inputPath, target, outDir, {
+      registry: parsed.values.registry,
+    });
+  } catch (err) {
+    if (err instanceof SplCompileError) {
+      const src =
+        fs.existsSync(inputPath) && fs.statSync(inputPath).isFile() && inputPath.endsWith(".spl")
+          ? fs.readFileSync(inputPath, "utf8")
+          : undefined;
+      console.error(formatCompileError(err, src));
+      process.exitCode = 1;
+      return;
+    }
+    throw err;
+  }
 
   if (parsed.bools.json || !process.stdout.isTTY) {
     process.stdout.write(

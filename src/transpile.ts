@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { SignatureCatalog, createEmptyCatalog } from "./catalog.js";
 import { auditAndLinkProject } from "./linker.js";
 import {
   ResolveDependenciesOptions,
@@ -8,25 +9,149 @@ import {
   parsePackageManifestText,
 } from "./package.js";
 import { parse } from "./parser.js";
+import { getSplPythonRuntime, getSplTypeScriptRuntime } from "./transpile_runtime.js";
 import {
   BlockStmt,
   CaseLiteral,
   Expr,
-  FnDecl,
+  JsonSchema,
   LValue,
   ProgramAst,
+  SplType,
   Stmt,
+  T_BOOL,
+  T_ERROR,
+  T_FLOAT,
+  T_INT,
+  T_JSON,
+  T_NULL,
+  T_STRING,
+  T_VOID,
   TypeAst,
-  TypeDecl,
+  makeList,
+  makeMap,
+  makeNullable,
+  makeRecord,
+  makeStrUnion,
+  splTypeToJsonSchema,
 } from "./types.js";
+
+export { getSplPythonRuntime, getSplTypeScriptRuntime } from "./transpile_runtime.js";
 
 export type TranspileTarget = "ts" | "py";
 
 export interface TranspileOptions {
+  /**
+   * Module specifier for importing the generated SPL stdlib/runtime sidecar.
+   * Defaults to `"./_spl_runtime.js"` (TS) or `"_spl_runtime"` (Python).
+   * Pass `null` with `emitRuntime: true` to inline the runtime directly.
+   */
+  runtimeImport?: string | null;
+  /**
+   * When `true` and `runtimeImport` is `null`, inlines the runtime helpers
+   * directly into the transpiled file instead of importing a sidecar.
+   */
   emitRuntime?: boolean;
+  /**
+   * Optional catalog baked into inline runtime (when `runtimeImport: null, emitRuntime: true`).
+   */
+  catalog?: SignatureCatalog;
 }
 
+export const SPL_TS_RUNTIME_FILENAME = "_spl_runtime.ts";
+export const SPL_PY_RUNTIME_FILENAME = "_spl_runtime.py";
+
 const BUILTIN_NAMESPACES = new Set(["seq", "rec", "str", "list", "map", "json", "math", "sys"]);
+
+function resolveTypeAstToSplType(t: TypeAst, aliases: Map<string, TypeAst>, seen = new Set<string>()): SplType {
+  switch (t.kind) {
+    case "t_prim":
+      switch (t.name) {
+        case "null":
+          return T_NULL;
+        case "bool":
+          return T_BOOL;
+        case "int":
+          return T_INT;
+        case "float":
+          return T_FLOAT;
+        case "string":
+          return T_STRING;
+        case "json":
+          return T_JSON;
+        case "void":
+          return T_VOID;
+        case "Error":
+          return T_ERROR;
+      }
+      return T_JSON;
+    case "t_named": {
+      const target = aliases.get(t.name);
+      if (!target || seen.has(t.name)) return T_JSON;
+      const next = new Set(seen);
+      next.add(t.name);
+      return resolveTypeAstToSplType(target, aliases, next);
+    }
+    case "t_str_lit":
+      return makeStrUnion([t.value]);
+    case "t_list":
+      return makeList(resolveTypeAstToSplType(t.elem, aliases, seen));
+    case "t_map":
+      return makeMap(resolveTypeAstToSplType(t.value, aliases, seen));
+    case "t_record":
+      return makeRecord(
+        t.fields.map((f) => ({ name: f.name, type: resolveTypeAstToSplType(f.type, aliases, seen) }))
+      );
+    case "t_nullable":
+      return makeNullable(resolveTypeAstToSplType(t.inner, aliases, seen));
+    case "t_union": {
+      if (t.members.every((m) => m.kind === "t_str_lit")) {
+        return makeStrUnion(
+          t.members.map((m) => (m as Extract<TypeAst, { kind: "t_str_lit" }>).value)
+        );
+      }
+      return T_JSON;
+    }
+  }
+}
+
+function getStructuredAskSchema(t: TypeAst, aliases: Map<string, TypeAst>): JsonSchema | null {
+  const splType = resolveTypeAstToSplType(t, aliases);
+  if (splType.kind === "string") return null; // plain text
+  return splTypeToJsonSchema(splType);
+}
+
+function describeTryOptLabel(expr: Expr): string {
+  const inner = expr.kind === "await" ? expr.expr : expr;
+  switch (inner.kind) {
+    case "eff_ask":
+      return `model.ask @line ${expr.span.line}`;
+    case "eff_decide":
+      return `model.decide @line ${expr.span.line}`;
+    case "eff_web_search":
+      return `web.search @line ${expr.span.line}`;
+    case "eff_web_fetch":
+      return `web.fetch @line ${expr.span.line}`;
+    case "eff_fs":
+      return `fs.${inner.op} @line ${expr.span.line}`;
+    case "eff_shell":
+      return `shell.run @line ${expr.span.line}`;
+    case "eff_js_tool":
+      return `tool.${inner.name} @line ${expr.span.line}`;
+    case "eff_mcp_tool":
+      return `mcp.${inner.server}.${inner.tool} @line ${expr.span.line}`;
+    case "call":
+      if (inner.callee.kind === "prop_access" && inner.callee.object.kind === "var_ref") {
+        return `${inner.callee.object.name}.${inner.callee.property} @line ${expr.span.line}`;
+      }
+      if (inner.callee.kind === "var_ref") {
+        return `${inner.callee.name} @line ${expr.span.line}`;
+      }
+      return `line ${expr.span.line}`;
+    default:
+      return `line ${expr.span.line}`;
+  }
+}
 
 function exprContainsAwait(expr: Expr): boolean {
   switch (expr.kind) {
@@ -194,164 +319,6 @@ function programUsesEffects(ast: ProgramAst): boolean {
 // TypeScript Transpiler (NEW-LARK-SPEC -> TypeScript)
 // ============================================================================
 
-const TS_RUNTIME_SHIM = `// --- SPL Runtime Helpers ---
-function _splRange(start: number, end: number, inclusive: boolean): number[] {
-  const out: number[] = [];
-  const limit = inclusive ? end + 1 : end;
-  for (let i = start; i < limit; i++) out.push(i);
-  return out;
-}
-
-const seq = {
-  len: <T>(xs: readonly T[]): number => xs.length,
-  map: <T, U>(xs: readonly T[], fn: (x: T) => U): U[] => xs.map(fn),
-  filter: <T>(xs: readonly T[], fn: (x: T) => boolean): T[] => xs.filter(fn),
-  reduce: <T, U>(xs: readonly T[], init: U, fn: (acc: U, x: T) => U): U => xs.reduce(fn, init),
-  flat_map: <T, U>(xs: readonly T[], fn: (x: T) => U[]): U[] => xs.flatMap(fn),
-  sort_by: <T>(xs: readonly T[], fn: (x: T) => number | string): T[] =>
-    [...xs].sort((a, b) => {
-      const ka = fn(a);
-      const kb = fn(b);
-      return ka < kb ? -1 : ka > kb ? 1 : 0;
-    }),
-  group_by: <T>(xs: readonly T[], fn: (x: T) => string): Record<string, T[]> => {
-    const out: Record<string, T[]> = {};
-    for (const x of xs) {
-      const k = fn(x);
-      (out[k] ??= []).push(x);
-    }
-    return out;
-  },
-  slice: <T>(xs: readonly T[], start: number, end?: number): T[] => xs.slice(start, end),
-  concat: <T>(a: readonly T[], b: readonly T[]): T[] => [...a, ...b],
-  find: <T>(xs: readonly T[], fn: (x: T) => boolean): T | null => xs.find(fn) ?? null,
-  unique: <T>(xs: readonly T[]): T[] => {
-    const seen = new Set<string>();
-    const out: T[] = [];
-    for (const x of xs) {
-      const k = JSON.stringify(x);
-      if (!seen.has(k)) {
-        seen.add(k);
-        out.push(x);
-      }
-    }
-    return out;
-  },
-  push: <T>(xs: readonly T[], item: T): T[] => [...xs, item],
-  join: (xs: readonly string[], sep: string): string => xs.join(sep),
-  contains: <T>(xs: readonly T[], item: T): boolean => xs.some((x) => JSON.stringify(x) === JSON.stringify(item)),
-};
-const list = seq;
-
-const rec = {
-  get: <T>(m: Record<string, T>, k: string): T | null => (Object.prototype.hasOwnProperty.call(m, k) ? m[k] : null),
-  set: <T>(m: Record<string, T>, k: string, v: T): Record<string, T> => ({ ...m, [k]: v }),
-  del: <T>(m: Record<string, T>, k: string): Record<string, T> => {
-    const copy = { ...m };
-    delete copy[k];
-    return copy;
-  },
-  keys: (m: Record<string, unknown>): string[] => Object.keys(m).sort(),
-  values: <T>(m: Record<string, T>): T[] => Object.keys(m).sort().map((k) => m[k]),
-  entries: <T>(m: Record<string, T>): Array<{ key: string; value: T }> =>
-    Object.keys(m).sort().map((key) => ({ key, value: m[key] })),
-  merge: <T>(a: Record<string, T>, b: Record<string, T>): Record<string, T> => ({ ...a, ...b }),
-  has: (m: Record<string, unknown>, k: string): boolean => Object.prototype.hasOwnProperty.call(m, k),
-};
-const map = rec;
-
-const str = {
-  len: (s: string): number => Array.from(s).length,
-  split: (s: string, sep: string): string[] => s.split(sep),
-  join: (xs: readonly string[], sep: string): string => xs.join(sep),
-  trim: (s: string): string => s.trim(),
-  lower: (s: string): string => s.toLowerCase(),
-  upper: (s: string): string => s.toUpperCase(),
-  replace: (s: string, from: string, to: string): string => s.split(from).join(to),
-  match: (s: string, pattern: string): boolean => new RegExp(pattern).test(s),
-  fmt: (tmpl: string, vals: Record<string, unknown>): string =>
-    tmpl.replace(/\\{([A-Za-z0-9_]+)\\}/g, (_, k: string) => String(vals[k] ?? "")),
-  slice: (s: string, start: number, end?: number): string => Array.from(s).slice(start, end).join(""),
-  contains: (s: string, sub: string): boolean => s.includes(sub),
-  starts_with: (s: string, p: string): boolean => s.startsWith(p),
-  ends_with: (s: string, p: string): boolean => s.endsWith(p),
-};
-
-const json = {
-  parse: (s: string): unknown => JSON.parse(s),
-  stringify: (v: unknown): string => JSON.stringify(v),
-};
-
-const math = {
-  abs: (x: number): number => Math.abs(x),
-  min: (a: number, b: number): number => Math.min(a, b),
-  max: (a: number, b: number): number => Math.max(a, b),
-  floor: (x: number): number => Math.floor(x),
-  ceil: (x: number): number => Math.ceil(x),
-  round: (x: number): number => Math.round(x),
-  pow: (a: number, b: number): number => Math.pow(a, b),
-  clamp: (x: number, lo: number, hi: number): number => Math.min(Math.max(x, lo), hi),
-};
-
-const sys = {
-  now_ms: (): number => Date.now(),
-  iso_date: (ms?: number): string => new Date(ms ?? Date.now()).toISOString(),
-  sleep_ms: (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms)),
-  env: (name: string): string | null => {
-    const p = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
-    return p?.env?.[name] ?? null;
-  },
-  log: (msg: unknown, ...rest: unknown[]): void => {
-    console.log(msg, ...rest);
-  },
-  http_req: async (
-    method: string,
-    url: string,
-    headers: Record<string, string> = {},
-    body?: string | null
-  ): Promise<{ status: number; url: string; content_type: string; headers: Record<string, string>; body: string; truncated: boolean }> => {
-    const res = await fetch(url, { method, headers, body: body ?? undefined });
-    const text = await res.text();
-    const outHeaders: Record<string, string> = {};
-    res.headers.forEach((v, k) => { outHeaders[k] = v; });
-    return {
-      status: res.status,
-      url: res.url,
-      content_type: res.headers.get("content-type") ?? "",
-      headers: outHeaders,
-      body: text,
-      truncated: false,
-    };
-  },
-};
-`;
-
-const TS_HOST_BRIDGE = `export interface SplEffectHost {
-  model: {
-    ask<T = unknown>(profile: string, prompt: string, opts?: Record<string, unknown>): Promise<T>;
-    decide(profile: string, prompt: string, options: string[], opts?: Record<string, unknown>): Promise<string | null>;
-  };
-  web: {
-    search(query: string, opts?: Record<string, unknown>): Promise<Array<{ title: string; url: string; snippet: string }>>;
-    fetch(url: string, opts?: Record<string, unknown>): Promise<{ status: number; url: string; content_type: string; headers: Record<string, string>; body: string; truncated: boolean }>;
-  };
-  fs: Record<string, (...args: unknown[]) => Promise<unknown>>;
-  shell: { run(profile: string, params: Record<string, unknown>): Promise<{ exit_code: number; stdout: string; stderr: string; truncated: boolean }> };
-  tool: Record<string, (arg: Record<string, unknown>) => Promise<unknown>>;
-  mcp: Record<string, Record<string, (arg: Record<string, unknown>) => Promise<unknown>>>;
-}
-
-let __splHost: SplEffectHost = new Proxy({} as SplEffectHost, {
-  get(_t, prop) {
-    throw new Error(\`SPL effect host not configured (attempted to access '\${String(prop)}'). Call setSplHost(host) before invoking effectful functions.\`);
-  },
-});
-
-export function setSplHost(host: SplEffectHost): void {
-  __splHost = host;
-}
-`;
-
 function tsType(t: TypeAst): string {
   switch (t.kind) {
     case "t_prim":
@@ -402,7 +369,7 @@ function tsCaseLit(lit: CaseLiteral): string {
   return lit.value ? "true" : "false";
 }
 
-function tsExpr(expr: Expr): string {
+function tsExpr(expr: Expr, typeAliases: Map<string, TypeAst>): string {
   switch (expr.kind) {
     case "lit_null":
       return "null";
@@ -418,118 +385,126 @@ function tsExpr(expr: Expr): string {
       return (
         "`" +
         expr.parts
-          .map((p) => (p.kind === "text" ? escapeTsTemplateText(p.value) : `\${${tsExpr(p.expr)}}`))
+          .map((p) => (p.kind === "text" ? escapeTsTemplateText(p.value) : `\${${tsExpr(p.expr, typeAliases)}}`))
           .join("") +
         "`"
       );
     case "list_lit":
-      return `[${expr.items.map(tsExpr).join(", ")}]`;
+      return `[${expr.items.map((it) => tsExpr(it, typeAliases)).join(", ")}]`;
     case "typed_empty_list":
       return `([] as ${tsType({ kind: "t_list", elem: expr.elemTypeAst, span: expr.span })})`;
     case "typed_empty_map":
       return `({} as Record<string, ${tsType(expr.valueTypeAst)}>)`;
     case "record_lit":
-      return `{ ${expr.entries.map((e) => `${JSON.stringify(e.key)}: ${tsExpr(e.value)}`).join(", ")} }`;
+      return `{ ${expr.entries.map((e) => `${JSON.stringify(e.key)}: ${tsExpr(e.value, typeAliases)}`).join(", ")} }`;
     case "var_ref":
       return expr.name;
     case "unary":
-      return `(${expr.op}${tsExpr(expr.operand)})`;
+      return `(${expr.op}${tsExpr(expr.operand, typeAliases)})`;
     case "binary": {
       const op = expr.op === "==" ? "===" : expr.op === "!=" ? "!==" : expr.op;
-      return `(${tsExpr(expr.left)} ${op} ${tsExpr(expr.right)})`;
+      return `(${tsExpr(expr.left, typeAliases)} ${op} ${tsExpr(expr.right, typeAliases)})`;
     }
     case "range":
-      return `_splRange(${tsExpr(expr.start)}, ${tsExpr(expr.end)}, ${expr.inclusive ? "true" : "false"})`;
+      return `_splRange(${tsExpr(expr.start, typeAliases)}, ${tsExpr(expr.end, typeAliases)}, ${expr.inclusive ? "true" : "false"})`;
     case "await":
-      return `(await ${tsExpr(expr.expr)})`;
+      return `(await ${tsExpr(expr.expr, typeAliases)})`;
     case "lambda": {
       const params = expr.params
         .map((p) => (p.typeAst ? `${p.name}: ${tsType(p.typeAst)}` : p.name))
         .join(", ");
-      return `((${params}) => ${tsExpr(expr.body)})`;
+      return `((${params}) => ${tsExpr(expr.body, typeAliases)})`;
     }
     case "cast": {
       if (expr.targetTypeAst.kind === "t_prim" && expr.targetTypeAst.name === "float") {
-        return `Number(${tsExpr(expr.expr)})`;
+        return `Number(${tsExpr(expr.expr, typeAliases)})`;
       }
       if (expr.targetTypeAst.kind === "t_prim" && expr.targetTypeAst.name === "int") {
-        return `Math.trunc(${tsExpr(expr.expr)})`;
+        return `Math.trunc(${tsExpr(expr.expr, typeAliases)})`;
       }
-      return `(${tsExpr(expr.expr)} as ${tsType(expr.targetTypeAst)})`;
+      return `(${tsExpr(expr.expr, typeAliases)} as ${tsType(expr.targetTypeAst)})`;
     }
     case "try_opt": {
+      const label = JSON.stringify(describeTryOptLabel(expr.expr));
       if (exprContainsAwait(expr.expr)) {
-        return `(await (async () => { try { return ${tsExpr(expr.expr)}; } catch { return null; } })())`;
+        return `(await _splTryOptAsync(async () => ${tsExpr(expr.expr, typeAliases)}, ${label}))`;
       }
-      return `(() => { try { return ${tsExpr(expr.expr)}; } catch { return null; } })()`;
+      return `_splTryOpt(() => ${tsExpr(expr.expr, typeAliases)}, ${label})`;
     }
     case "prop_access":
-      return `${tsExpr(expr.object)}${expr.optional ? "?." : "."}${expr.property}`;
+      return `${tsExpr(expr.object, typeAliases)}${expr.optional ? "?." : "."}${expr.property}`;
     case "index_access":
-      return `${tsExpr(expr.object)}${expr.optional ? "?.[" : "["}${tsExpr(expr.index)}]`;
+      return `${tsExpr(expr.object, typeAliases)}${expr.optional ? "?.[" : "["}${tsExpr(expr.index, typeAliases)}]`;
     case "call":
-      return `${tsExpr(expr.callee)}(${expr.args.map(tsExpr).join(", ")})`;
-    case "eff_ask":
-      return `__splHost.model.ask<${tsType(expr.typeAst)}>(${expr.args.map(tsExpr).join(", ")})`;
+      return `${tsExpr(expr.callee, typeAliases)}(${expr.args.map((a) => tsExpr(a, typeAliases)).join(", ")})`;
+    case "eff_ask": {
+      const args = expr.args.map((a) => tsExpr(a, typeAliases));
+      const schema = getStructuredAskSchema(expr.typeAst, typeAliases);
+      if (schema) {
+        while (args.length < 3) args.push("{}");
+        args.push(JSON.stringify(schema));
+      }
+      return `getSplHost().model.ask<${tsType(expr.typeAst)}>(${args.join(", ")})`;
+    }
     case "eff_decide":
-      return `__splHost.model.decide(${expr.args.map(tsExpr).join(", ")})`;
+      return `getSplHost().model.decide(${expr.args.map((a) => tsExpr(a, typeAliases)).join(", ")})`;
     case "eff_web_search":
-      return `__splHost.web.search(${expr.args.map(tsExpr).join(", ")})`;
+      return `getSplHost().web.search(${expr.args.map((a) => tsExpr(a, typeAliases)).join(", ")})`;
     case "eff_web_fetch":
-      return `__splHost.web.fetch(${expr.args.map(tsExpr).join(", ")})`;
+      return `getSplHost().web.fetch(${expr.args.map((a) => tsExpr(a, typeAliases)).join(", ")})`;
     case "eff_fs":
-      return `__splHost.fs.${expr.op}(${expr.args.map(tsExpr).join(", ")})`;
+      return `getSplHost().fs.${expr.op}(${expr.args.map((a) => tsExpr(a, typeAliases)).join(", ")})`;
     case "eff_shell":
-      return `__splHost.shell.run(${expr.args.map(tsExpr).join(", ")})`;
+      return `getSplHost().shell.run(${expr.args.map((a) => tsExpr(a, typeAliases)).join(", ")})`;
     case "eff_js_tool":
-      return `__splHost.tool[${JSON.stringify(expr.name)}](${tsExpr(expr.arg)})`;
+      return `getSplHost().tool[${JSON.stringify(expr.name)}](${tsExpr(expr.arg, typeAliases)})`;
     case "eff_mcp_tool":
-      return `__splHost.mcp[${JSON.stringify(expr.server)}][${JSON.stringify(expr.tool)}](${tsExpr(expr.arg)})`;
+      return `getSplHost().mcp[${JSON.stringify(expr.server)}][${JSON.stringify(expr.tool)}](${tsExpr(expr.arg, typeAliases)})`;
   }
 }
 
-function tsLValue(lv: LValue): string {
+function tsLValue(lv: LValue, typeAliases: Map<string, TypeAst>): string {
   let out = lv.root;
   for (const seg of lv.segments) {
-    out += seg.kind === "field" ? `.${seg.name}` : `[${tsExpr(seg.index)}]`;
+    out += seg.kind === "field" ? `.${seg.name}` : `[${tsExpr(seg.index, typeAliases)}]`;
   }
   return out;
 }
 
-function tsStmt(stmt: Stmt, indent: string): string {
+function tsStmt(stmt: Stmt, indent: string, typeAliases: Map<string, TypeAst>): string {
   switch (stmt.kind) {
     case "let": {
       const kw = stmt.mutable ? "let" : "const";
       const ann = stmt.typeAst ? `: ${tsType(stmt.typeAst)}` : "";
-      return `${indent}${kw} ${stmt.name}${ann} = ${tsExpr(stmt.init)};`;
+      return `${indent}${kw} ${stmt.name}${ann} = ${tsExpr(stmt.init, typeAliases)};`;
     }
     case "assign":
-      return `${indent}${tsLValue(stmt.target)} = ${tsExpr(stmt.value)};`;
+      return `${indent}${tsLValue(stmt.target, typeAliases)} = ${tsExpr(stmt.value, typeAliases)};`;
     case "if": {
-      let out = `${indent}if (${tsExpr(stmt.cond)}) {\n${tsBlockBody(stmt.thenBlock, indent + "  ")}\n${indent}}`;
+      let out = `${indent}if (${tsExpr(stmt.cond, typeAliases)}) {\n${tsBlockBody(stmt.thenBlock, indent + "  ", typeAliases)}\n${indent}}`;
       if (stmt.elseBranch) {
         if (stmt.elseBranch.kind === "block") {
-          out += ` else {\n${tsBlockBody(stmt.elseBranch, indent + "  ")}\n${indent}}`;
+          out += ` else {\n${tsBlockBody(stmt.elseBranch, indent + "  ", typeAliases)}\n${indent}}`;
         } else {
-          out += ` else ${tsStmt(stmt.elseBranch, indent).trimStart()}`;
+          out += ` else ${tsStmt(stmt.elseBranch, indent, typeAliases).trimStart()}`;
         }
       }
       return out;
     }
     case "switch": {
-      const lines: string[] = [`${indent}switch (${tsExpr(stmt.discriminant)}) {`];
+      const lines: string[] = [`${indent}switch (${tsExpr(stmt.discriminant, typeAliases)}) {`];
       for (const c of stmt.cases) {
         for (const lit of c.literals) {
           lines.push(`${indent}  case ${tsCaseLit(lit)}:`);
         }
         lines.push(`${indent}  {`);
-        lines.push(tsBlockBody(c.body, indent + "    "));
+        lines.push(tsBlockBody(c.body, indent + "    ", typeAliases));
         lines.push(`${indent}    break;`);
         lines.push(`${indent}  }`);
       }
       if (stmt.defaultBlock) {
         lines.push(`${indent}  default: {`);
-        lines.push(tsBlockBody(stmt.defaultBlock, indent + "    "));
+        lines.push(tsBlockBody(stmt.defaultBlock, indent + "    ", typeAliases));
         lines.push(`${indent}    break;`);
         lines.push(`${indent}  }`);
       }
@@ -537,42 +512,54 @@ function tsStmt(stmt: Stmt, indent: string): string {
       return lines.join("\n");
     }
     case "while":
-      return `${indent}while (${tsExpr(stmt.cond)}) {\n${tsBlockBody(stmt.body, indent + "  ")}\n${indent}}`;
+      return `${indent}while (${tsExpr(stmt.cond, typeAliases)}) {\n${tsBlockBody(stmt.body, indent + "  ", typeAliases)}\n${indent}}`;
     case "loop":
-      return `${indent}while (true) {\n${tsBlockBody(stmt.body, indent + "  ")}\n${indent}}`;
+      return `${indent}while (true) {\n${tsBlockBody(stmt.body, indent + "  ", typeAliases)}\n${indent}}`;
     case "for":
-      return `${indent}for (const ${stmt.itemName} of ${tsExpr(stmt.iterable)}) {\n${tsBlockBody(stmt.body, indent + "  ")}\n${indent}}`;
+      return `${indent}for (const ${stmt.itemName} of ${tsExpr(stmt.iterable, typeAliases)}) {\n${tsBlockBody(stmt.body, indent + "  ", typeAliases)}\n${indent}}`;
     case "try":
-      return `${indent}try {\n${tsBlockBody(stmt.tryBlock, indent + "  ")}\n${indent}} catch (${stmt.errName}) {\n${tsBlockBody(stmt.catchBlock, indent + "  ")}\n${indent}}`;
+      return `${indent}try {\n${tsBlockBody(stmt.tryBlock, indent + "  ", typeAliases)}\n${indent}} catch (${stmt.errName}) {\n${tsBlockBody(stmt.catchBlock, indent + "  ", typeAliases)}\n${indent}}`;
     case "return":
-      return stmt.value !== undefined ? `${indent}return ${tsExpr(stmt.value)};` : `${indent}return;`;
+      return stmt.value !== undefined ? `${indent}return ${tsExpr(stmt.value, typeAliases)};` : `${indent}return;`;
     case "break":
       return `${indent}break;`;
     case "continue":
       return `${indent}continue;`;
     case "expr_stmt":
-      return `${indent}${tsExpr(stmt.expr)};`;
+      return `${indent}${tsExpr(stmt.expr, typeAliases)};`;
   }
 }
 
-function tsBlockBody(block: BlockStmt, indent: string): string {
-  return block.stmts.map((s) => tsStmt(s, indent)).join("\n");
+function tsBlockBody(block: BlockStmt, indent: string, typeAliases: Map<string, TypeAst>): string {
+  return block.stmts.map((s) => tsStmt(s, indent, typeAliases)).join("\n");
 }
 
 /**
- * Transpiles an SPL v5 `ProgramAst` (including linked dependencies) into standalone TypeScript.
+ * Transpiles an SPL v5 `ProgramAst` (including linked dependencies) into clean TypeScript
+ * importing SPL's stdlib/builtins and default effect host from `_spl_runtime.ts`.
  */
 export function transpileToTypeScript(ast: ProgramAst, opts: TranspileOptions = {}): string {
+  const typeAliases = new Map<string, TypeAst>(ast.types.map((td) => [td.name, td.typeAst]));
   const lines: string[] = [
     `// Generated by spl build --target ts${ast.moduleName ? ` (module ${ast.moduleName})` : ""}`,
-    "",
   ];
 
-  if (opts.emitRuntime !== false) {
-    lines.push(TS_RUNTIME_SHIM);
-  }
-  if (programUsesEffects(ast)) {
-    lines.push(TS_HOST_BRIDGE);
+  const hasEffects = programUsesEffects(ast);
+  const runtimeImport = opts.runtimeImport === undefined ? "./_spl_runtime.js" : opts.runtimeImport;
+
+  if (runtimeImport) {
+    const imports = ["_splRange", "_splTryOpt", "_splTryOptAsync", "seq", "list", "rec", "map", "str", "json", "math", "sys", "len", "log"];
+    if (hasEffects) imports.push("configureSplHost", "getSplHost", "setSplHost");
+    lines.push(`import { ${imports.join(", ")} } from ${JSON.stringify(runtimeImport)};`);
+    if (hasEffects) {
+      lines.push(`export { configureSplHost, setSplHost };`);
+      lines.push(`export type { SplEffectHost, SplHostConfig } from ${JSON.stringify(runtimeImport)};`);
+    }
+    lines.push("");
+  } else if (opts.emitRuntime) {
+    lines.push("", getSplTypeScriptRuntime(opts.catalog));
+  } else {
+    lines.push("");
   }
 
   const rootFns = ast.functions.filter((f) => !f.name.startsWith("__pkg_"));
@@ -595,7 +582,7 @@ export function transpileToTypeScript(ast: ProgramAst, opts: TranspileOptions = 
   }
 
   for (const st of ast.states) {
-    lines.push(`let ${st.name}: ${tsType(st.typeAst)} = ${tsExpr(st.initExpr)};`);
+    lines.push(`let ${st.name}: ${tsType(st.typeAst)} = ${tsExpr(st.initExpr, typeAliases)};`);
   }
   if (ast.states.length > 0) lines.push("");
 
@@ -607,7 +594,7 @@ export function transpileToTypeScript(ast: ProgramAst, opts: TranspileOptions = 
     const ret = fn.isAsync ? `Promise<${tsType(fn.retTypeAst)}>` : tsType(fn.retTypeAst);
     lines.push(`${exp}${asyncKw}function ${fn.name}(${params}): ${ret} {`);
     if (fn.body.stmts.length > 0) {
-      lines.push(tsBlockBody(fn.body, "  "));
+      lines.push(tsBlockBody(fn.body, "  ", typeAliases));
     }
     lines.push("}");
     lines.push("");
@@ -616,10 +603,10 @@ export function transpileToTypeScript(ast: ProgramAst, opts: TranspileOptions = 
   if (ast.topStmts.length > 0) {
     const topAsync = ast.topStmts.some((s) => JSON.stringify(s).includes('"kind":"await"'));
     const inpParams = ast.inputs
-      .map((i) => `${i.name}: ${tsType(i.typeAst)}${i.defaultExpr ? ` = ${tsExpr(i.defaultExpr)}` : ""}`)
+      .map((i) => `${i.name}: ${tsType(i.typeAst)}${i.defaultExpr ? ` = ${tsExpr(i.defaultExpr, typeAliases)}` : ""}`)
       .join(", ");
     lines.push(`export ${topAsync ? "async " : ""}function main(${inpParams}) {`);
-    lines.push(ast.topStmts.map((s) => tsStmt(s, "  ")).join("\n"));
+    lines.push(ast.topStmts.map((s) => tsStmt(s, "  ", typeAliases)).join("\n"));
     lines.push("}");
     lines.push("");
   }
@@ -630,320 +617,6 @@ export function transpileToTypeScript(ast: ProgramAst, opts: TranspileOptions = 
 // ============================================================================
 // Python Transpiler (NEW-LARK-SPEC -> Python 3.10+)
 // ============================================================================
-
-const PY_RUNTIME_SHIM = `# --- SPL Runtime Helpers ---
-import asyncio as _asyncio
-import json as _json
-import math as _math
-import os as _os
-import re as _re
-import time as _time
-from datetime import datetime as _datetime, timezone as _timezone
-from typing import Any, Literal, TypedDict
-
-
-def _spl_coalesce(a: Any, b: Any) -> Any:
-    return b if a is None else a
-
-
-def _spl_try_opt(thunk: Any) -> Any:
-    try:
-        return thunk()
-    except Exception:
-        return None
-
-
-async def _spl_try_opt_async(coro: Any) -> Any:
-    try:
-        return await coro
-    except Exception:
-        return None
-
-
-def _spl_get(obj: Any, key: str) -> Any:
-    if isinstance(obj, dict):
-        return obj[key]
-    return getattr(obj, key)
-
-
-def _spl_opt_get(obj: Any, key: str) -> Any:
-    if obj is None:
-        return None
-    if isinstance(obj, dict):
-        return obj.get(key)
-    return getattr(obj, key, None)
-
-
-def _spl_opt_idx(obj: Any, idx: Any) -> Any:
-    if obj is None:
-        return None
-    if isinstance(obj, dict):
-        return obj.get(idx)
-    if isinstance(obj, (list, tuple, str)) and isinstance(idx, int) and 0 <= idx < len(obj):
-        return obj[idx]
-    return None
-
-
-def _spl_set_prop(obj: Any, key: str, val: Any) -> None:
-    if isinstance(obj, dict):
-        obj[key] = val
-    else:
-        setattr(obj, key, val)
-
-
-class _SplSeq:
-    @staticmethod
-    def len(xs: list[Any]) -> int:
-        return len(xs)
-
-    @staticmethod
-    def map(xs: list[Any], fn: Any) -> list[Any]:
-        return [fn(x) for x in xs]
-
-    @staticmethod
-    def filter(xs: list[Any], fn: Any) -> list[Any]:
-        return [x for x in xs if fn(x)]
-
-    @staticmethod
-    def reduce(xs: list[Any], init: Any, fn: Any) -> Any:
-        acc = init
-        for x in xs:
-            acc = fn(acc, x)
-        return acc
-
-    @staticmethod
-    def flat_map(xs: list[Any], fn: Any) -> list[Any]:
-        out: list[Any] = []
-        for x in xs:
-            out.extend(fn(x))
-        return out
-
-    @staticmethod
-    def sort_by(xs: list[Any], fn: Any) -> list[Any]:
-        return sorted(xs, key=fn)
-
-    @staticmethod
-    def group_by(xs: list[Any], fn: Any) -> dict[str, list[Any]]:
-        out: dict[str, list[Any]] = {}
-        for x in xs:
-            k = fn(x)
-            out.setdefault(k, []).append(x)
-        return out
-
-    @staticmethod
-    def slice(xs: list[Any], start: int, end: int | None = None) -> list[Any]:
-        return xs[start:end]
-
-    @staticmethod
-    def concat(a: list[Any], b: list[Any]) -> list[Any]:
-        return [*a, *b]
-
-    @staticmethod
-    def find(xs: list[Any], fn: Any) -> Any:
-        for x in xs:
-            if fn(x):
-                return x
-        return None
-
-    @staticmethod
-    def unique(xs: list[Any]) -> list[Any]:
-        seen: set[str] = set()
-        out: list[Any] = []
-        for x in xs:
-            k = _json.dumps(x, sort_keys=True)
-            if k not in seen:
-                seen.add(k)
-                out.append(x)
-        return out
-
-    @staticmethod
-    def push(xs: list[Any], item: Any) -> list[Any]:
-        return [*xs, item]
-
-    @staticmethod
-    def join(xs: list[str], sep: str) -> str:
-        return sep.join(xs)
-
-    @staticmethod
-    def contains(xs: list[Any], item: Any) -> bool:
-        return item in xs
-
-
-class _SplRec:
-    @staticmethod
-    def get(m: dict[str, Any], k: str) -> Any:
-        return m.get(k, None)
-
-    @staticmethod
-    def set(m: dict[str, Any], k: str, v: Any) -> dict[str, Any]:
-        return {**m, k: v}
-
-    @staticmethod
-    def del_(m: dict[str, Any], k: str) -> dict[str, Any]:
-        return {kk: vv for kk, vv in m.items() if kk != k}
-
-    @staticmethod
-    def keys(m: dict[str, Any]) -> list[str]:
-        return sorted(m.keys())
-
-    @staticmethod
-    def values(m: dict[str, Any]) -> list[Any]:
-        return [m[k] for k in sorted(m.keys())]
-
-    @staticmethod
-    def entries(m: dict[str, Any]) -> list[dict[str, Any]]:
-        return [{"key": k, "value": m[k]} for k in sorted(m.keys())]
-
-    @staticmethod
-    def merge(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
-        return {**a, **b}
-
-    @staticmethod
-    def has(m: dict[str, Any], k: str) -> bool:
-        return k in m
-
-
-setattr(_SplRec, "del", _SplRec.del_)
-
-
-class _SplStr:
-    @staticmethod
-    def len(s: str) -> int:
-        return len(s)
-
-    @staticmethod
-    def split(s: str, sep: str) -> list[str]:
-        return s.split(sep)
-
-    @staticmethod
-    def join(xs: list[str], sep: str) -> str:
-        return sep.join(xs)
-
-    @staticmethod
-    def trim(s: str) -> str:
-        return s.strip()
-
-    @staticmethod
-    def lower(s: str) -> str:
-        return s.lower()
-
-    @staticmethod
-    def upper(s: str) -> str:
-        return s.upper()
-
-    @staticmethod
-    def replace(s: str, old: str, new: str) -> str:
-        return s.replace(old, new)
-
-    @staticmethod
-    def match(s: str, pattern: str) -> bool:
-        return _re.search(pattern, s) is not None
-
-    @staticmethod
-    def fmt(tmpl: str, vals: dict[str, Any]) -> str:
-        return _re.sub(r"\\{([A-Za-z0-9_]+)\\}", lambda m: str(vals.get(m.group(1), "")), tmpl)
-
-    @staticmethod
-    def slice(s: str, start: int, end: int | None = None) -> str:
-        return s[start:end]
-
-    @staticmethod
-    def contains(s: str, sub: str) -> bool:
-        return sub in s
-
-    @staticmethod
-    def starts_with(s: str, prefix: str) -> bool:
-        return s.startswith(prefix)
-
-    @staticmethod
-    def ends_with(s: str, suffix: str) -> bool:
-        return s.endswith(suffix)
-
-
-class _SplJson:
-    @staticmethod
-    def parse(s: str) -> Any:
-        return _json.loads(s)
-
-    @staticmethod
-    def stringify(v: Any) -> str:
-        return _json.dumps(v, separators=(",", ":"))
-
-
-class _SplMath:
-    @staticmethod
-    def abs(x: int | float) -> int | float:
-        return abs(x)
-
-    @staticmethod
-    def min(a: int | float, b: int | float) -> int | float:
-        return min(a, b)
-
-    @staticmethod
-    def max(a: int | float, b: int | float) -> int | float:
-        return max(a, b)
-
-    @staticmethod
-    def floor(x: float) -> int:
-        return _math.floor(x)
-
-    @staticmethod
-    def ceil(x: float) -> int:
-        return _math.ceil(x)
-
-    @staticmethod
-    def round(x: float) -> int:
-        return round(x)
-
-    @staticmethod
-    def pow(a: int | float, b: int | float) -> float:
-        return float(a ** b)
-
-    @staticmethod
-    def clamp(x: int | float, lo: int | float, hi: int | float) -> int | float:
-        return min(max(x, lo), hi)
-
-
-class _SplSys:
-    @staticmethod
-    def now_ms() -> int:
-        return int(_time.time() * 1000)
-
-    @staticmethod
-    def iso_date(ms: int | None = None) -> str:
-        ts = (_time.time() if ms is None else ms / 1000.0)
-        return _datetime.fromtimestamp(ts, tz=_timezone.utc).isoformat()
-
-    @staticmethod
-    async def sleep_ms(ms: int) -> None:
-        await _asyncio.sleep(ms / 1000.0)
-
-    @staticmethod
-    def env(name: str) -> str | None:
-        return _os.environ.get(name)
-
-    @staticmethod
-    def log(msg: Any, *rest: Any) -> None:
-        print(msg, *rest)
-
-
-_spl_seq = _SplSeq
-_spl_list = _SplSeq
-_spl_rec = _SplRec
-_spl_map = _SplRec
-_spl_str = _SplStr
-_spl_json = _SplJson
-_spl_math = _SplMath
-_spl_sys = _SplSys
-`;
-
-const PY_HOST_BRIDGE = `__spl_host: Any = None
-
-
-def set_spl_host(host: Any) -> None:
-    global __spl_host
-    __spl_host = host
-`;
 
 function pyType(t: TypeAst): string {
   switch (t.kind) {
@@ -1005,7 +678,7 @@ function pyCaseLit(lit: CaseLiteral): string {
   return lit.value ? "True" : "False";
 }
 
-function pyExpr(expr: Expr): string {
+function pyExpr(expr: Expr, typeAliases: Map<string, TypeAst>): string {
   switch (expr.kind) {
     case "lit_null":
       return "None";
@@ -1021,63 +694,64 @@ function pyExpr(expr: Expr): string {
       return (
         'f"' +
         expr.parts
-          .map((p) => (p.kind === "text" ? escapePyFStringText(p.value) : `{${pyExpr(p.expr)}}`))
+          .map((p) => (p.kind === "text" ? escapePyFStringText(p.value) : `{${pyExpr(p.expr, typeAliases)}}`))
           .join("") +
         '"'
       );
     case "list_lit":
-      return `[${expr.items.map(pyExpr).join(", ")}]`;
+      return `[${expr.items.map((it) => pyExpr(it, typeAliases)).join(", ")}]`;
     case "typed_empty_list":
       return "[]";
     case "typed_empty_map":
       return "{}";
     case "record_lit":
-      return `{${expr.entries.map((e) => `${JSON.stringify(e.key)}: ${pyExpr(e.value)}`).join(", ")}}`;
+      return `{${expr.entries.map((e) => `${JSON.stringify(e.key)}: ${pyExpr(e.value, typeAliases)}`).join(", ")}}`;
     case "var_ref":
       return expr.name;
     case "unary": {
-      if (expr.op === "!") return `(not ${pyExpr(expr.operand)})`;
-      return `(${expr.op}${pyExpr(expr.operand)})`;
+      if (expr.op === "!") return `(not ${pyExpr(expr.operand, typeAliases)})`;
+      return `(${expr.op}${pyExpr(expr.operand, typeAliases)})`;
     }
     case "binary": {
       if (expr.op === "??") {
-        return `_spl_coalesce(${pyExpr(expr.left)}, ${pyExpr(expr.right)})`;
+        return `_spl_coalesce(${pyExpr(expr.left, typeAliases)}, ${pyExpr(expr.right, typeAliases)})`;
       }
       if (expr.op === "&&") {
-        return `(${pyExpr(expr.left)} and ${pyExpr(expr.right)})`;
+        return `(${pyExpr(expr.left, typeAliases)} and ${pyExpr(expr.right, typeAliases)})`;
       }
       if (expr.op === "||") {
-        return `(${pyExpr(expr.left)} or ${pyExpr(expr.right)})`;
+        return `(${pyExpr(expr.left, typeAliases)} or ${pyExpr(expr.right, typeAliases)})`;
       }
       if (expr.op === ">>>") {
-        return `((${pyExpr(expr.left)} & 0xFFFFFFFFFFFFFFFF) >> ${pyExpr(expr.right)})`;
+        return `((${pyExpr(expr.left, typeAliases)} & 0xFFFFFFFFFFFFFFFF) >> ${pyExpr(expr.right, typeAliases)})`;
       }
-      return `(${pyExpr(expr.left)} ${expr.op} ${pyExpr(expr.right)})`;
+      return `(${pyExpr(expr.left, typeAliases)} ${expr.op} ${pyExpr(expr.right, typeAliases)})`;
     }
     case "range":
       return expr.inclusive
-        ? `range(${pyExpr(expr.start)}, (${pyExpr(expr.end)}) + 1)`
-        : `range(${pyExpr(expr.start)}, ${pyExpr(expr.end)})`;
+        ? `range(${pyExpr(expr.start, typeAliases)}, (${pyExpr(expr.end, typeAliases)}) + 1)`
+        : `range(${pyExpr(expr.start, typeAliases)}, ${pyExpr(expr.end, typeAliases)})`;
     case "await":
-      return `(await ${pyExpr(expr.expr)})`;
+      return `(await ${pyExpr(expr.expr, typeAliases)})`;
     case "lambda": {
       const params = expr.params.map((p) => p.name).join(", ");
-      return `(lambda ${params}: ${pyExpr(expr.body)})`;
+      return `(lambda ${params}: ${pyExpr(expr.body, typeAliases)})`;
     }
     case "cast": {
       if (expr.targetTypeAst.kind === "t_prim" && expr.targetTypeAst.name === "float") {
-        return `float(${pyExpr(expr.expr)})`;
+        return `float(${pyExpr(expr.expr, typeAliases)})`;
       }
       if (expr.targetTypeAst.kind === "t_prim" && expr.targetTypeAst.name === "int") {
-        return `int(${pyExpr(expr.expr)})`;
+        return `int(${pyExpr(expr.expr, typeAliases)})`;
       }
-      return pyExpr(expr.expr);
+      return pyExpr(expr.expr, typeAliases);
     }
     case "try_opt": {
+      const label = JSON.stringify(describeTryOptLabel(expr.expr));
       if (expr.expr.kind === "await") {
-        return `(await _spl_try_opt_async(${pyExpr(expr.expr.expr)}))`;
+        return `(await _spl_try_opt_async(${pyExpr(expr.expr.expr, typeAliases)}, ${label}))`;
       }
-      return `_spl_try_opt(lambda: ${pyExpr(expr.expr)})`;
+      return `_spl_try_opt(lambda: ${pyExpr(expr.expr, typeAliases)}, ${label})`;
     }
     case "prop_access": {
       if (!expr.optional && expr.object.kind === "var_ref" && BUILTIN_NAMESPACES.has(expr.object.name)) {
@@ -1085,35 +759,49 @@ function pyExpr(expr: Expr): string {
         return `_spl_${expr.object.name}.${prop}`;
       }
       return expr.optional
-        ? `_spl_opt_get(${pyExpr(expr.object)}, ${JSON.stringify(expr.property)})`
-        : `_spl_get(${pyExpr(expr.object)}, ${JSON.stringify(expr.property)})`;
+        ? `_spl_opt_get(${pyExpr(expr.object, typeAliases)}, ${JSON.stringify(expr.property)})`
+        : `_spl_get(${pyExpr(expr.object, typeAliases)}, ${JSON.stringify(expr.property)})`;
     }
     case "index_access":
       return expr.optional
-        ? `_spl_opt_idx(${pyExpr(expr.object)}, ${pyExpr(expr.index)})`
-        : `${pyExpr(expr.object)}[${pyExpr(expr.index)}]`;
-    case "call":
-      return `${pyExpr(expr.callee)}(${expr.args.map(pyExpr).join(", ")})`;
-    case "eff_ask":
-      return `__spl_host.model.ask(${expr.args.map(pyExpr).join(", ")})`;
+        ? `_spl_opt_idx(${pyExpr(expr.object, typeAliases)}, ${pyExpr(expr.index, typeAliases)})`
+        : `${pyExpr(expr.object, typeAliases)}[${pyExpr(expr.index, typeAliases)}]`;
+    case "call": {
+      if (expr.callee.kind === "var_ref" && expr.callee.name === "len") {
+        return `_spl_len(${expr.args.map((a) => pyExpr(a, typeAliases)).join(", ")})`;
+      }
+      if (expr.callee.kind === "var_ref" && expr.callee.name === "log") {
+        return `_spl_log(${expr.args.map((a) => pyExpr(a, typeAliases)).join(", ")})`;
+      }
+      return `${pyExpr(expr.callee, typeAliases)}(${expr.args.map((a) => pyExpr(a, typeAliases)).join(", ")})`;
+    }
+    case "eff_ask": {
+      const args = expr.args.map((a) => pyExpr(a, typeAliases));
+      const schema = getStructuredAskSchema(expr.typeAst, typeAliases);
+      if (schema) {
+        while (args.length < 3) args.push("None");
+        args.push(`schema=_spl_json.parse(${JSON.stringify(JSON.stringify(schema))})`);
+      }
+      return `get_spl_host().model.ask(${args.join(", ")})`;
+    }
     case "eff_decide":
-      return `__spl_host.model.decide(${expr.args.map(pyExpr).join(", ")})`;
+      return `get_spl_host().model.decide(${expr.args.map((a) => pyExpr(a, typeAliases)).join(", ")})`;
     case "eff_web_search":
-      return `__spl_host.web.search(${expr.args.map(pyExpr).join(", ")})`;
+      return `get_spl_host().web.search(${expr.args.map((a) => pyExpr(a, typeAliases)).join(", ")})`;
     case "eff_web_fetch":
-      return `__spl_host.web.fetch(${expr.args.map(pyExpr).join(", ")})`;
+      return `get_spl_host().web.fetch(${expr.args.map((a) => pyExpr(a, typeAliases)).join(", ")})`;
     case "eff_fs":
-      return `__spl_host.fs.${expr.op}(${expr.args.map(pyExpr).join(", ")})`;
+      return `get_spl_host().fs.${expr.op}(${expr.args.map((a) => pyExpr(a, typeAliases)).join(", ")})`;
     case "eff_shell":
-      return `__spl_host.shell.run(${expr.args.map(pyExpr).join(", ")})`;
+      return `get_spl_host().shell.run(${expr.args.map((a) => pyExpr(a, typeAliases)).join(", ")})`;
     case "eff_js_tool":
-      return `__spl_host.tool[${JSON.stringify(expr.name)}](${pyExpr(expr.arg)})`;
+      return `get_spl_host().tool[${JSON.stringify(expr.name)}](${pyExpr(expr.arg, typeAliases)})`;
     case "eff_mcp_tool":
-      return `__spl_host.mcp[${JSON.stringify(expr.server)}][${JSON.stringify(expr.tool)}](${pyExpr(expr.arg)})`;
+      return `get_spl_host().mcp[${JSON.stringify(expr.server)}][${JSON.stringify(expr.tool)}](${pyExpr(expr.arg, typeAliases)})`;
   }
 }
 
-function pyAssignStmt(lv: LValue, valExpr: string, indent: string): string {
+function pyAssignStmt(lv: LValue, valExpr: string, indent: string, typeAliases: Map<string, TypeAst>): string {
   if (lv.segments.length === 0) {
     return `${indent}${lv.root} = ${valExpr}`;
   }
@@ -1123,93 +811,123 @@ function pyAssignStmt(lv: LValue, valExpr: string, indent: string): string {
     target =
       seg.kind === "field"
         ? `_spl_get(${target}, ${JSON.stringify(seg.name)})`
-        : `${target}[${pyExpr(seg.index)}]`;
+        : `${target}[${pyExpr(seg.index, typeAliases)}]`;
   }
   const last = lv.segments[lv.segments.length - 1];
   if (last.kind === "field") {
     return `${indent}_spl_set_prop(${target}, ${JSON.stringify(last.name)}, ${valExpr})`;
   }
-  return `${indent}${target}[${pyExpr(last.index)}] = ${valExpr}`;
+  return `${indent}${target}[${pyExpr(last.index, typeAliases)}] = ${valExpr}`;
 }
 
-function pyBlockBody(block: BlockStmt, indent: string): string {
+function pyBlockBody(block: BlockStmt, indent: string, typeAliases: Map<string, TypeAst>): string {
   if (block.stmts.length === 0) return `${indent}pass`;
-  return block.stmts.map((s) => pyStmt(s, indent)).join("\n");
+  return block.stmts.map((s) => pyStmt(s, indent, typeAliases)).join("\n");
 }
 
-function pyStmt(stmt: Stmt, indent: string): string {
+function pyStmt(stmt: Stmt, indent: string, typeAliases: Map<string, TypeAst>): string {
   switch (stmt.kind) {
     case "let": {
       const ann = stmt.typeAst ? `: ${pyType(stmt.typeAst)}` : "";
-      return `${indent}${stmt.name}${ann} = ${pyExpr(stmt.init)}`;
+      return `${indent}${stmt.name}${ann} = ${pyExpr(stmt.init, typeAliases)}`;
     }
     case "assign":
-      return pyAssignStmt(stmt.target, pyExpr(stmt.value), indent);
+      return pyAssignStmt(stmt.target, pyExpr(stmt.value, typeAliases), indent, typeAliases);
     case "if": {
-      let out = `${indent}if ${pyExpr(stmt.cond)}:\n${pyBlockBody(stmt.thenBlock, indent + "    ")}`;
+      let out = `${indent}if ${pyExpr(stmt.cond, typeAliases)}:\n${pyBlockBody(stmt.thenBlock, indent + "    ", typeAliases)}`;
       let curElse = stmt.elseBranch;
       while (curElse) {
         if (curElse.kind === "if") {
-          out += `\n${indent}elif ${pyExpr(curElse.cond)}:\n${pyBlockBody(curElse.thenBlock, indent + "    ")}`;
+          out += `\n${indent}elif ${pyExpr(curElse.cond, typeAliases)}:\n${pyBlockBody(curElse.thenBlock, indent + "    ", typeAliases)}`;
           curElse = curElse.elseBranch;
         } else {
-          out += `\n${indent}else:\n${pyBlockBody(curElse, indent + "    ")}`;
+          out += `\n${indent}else:\n${pyBlockBody(curElse, indent + "    ", typeAliases)}`;
           curElse = undefined;
         }
       }
       return out;
     }
     case "switch": {
-      const lines: string[] = [`${indent}_spl_sw = ${pyExpr(stmt.discriminant)}`];
+      const lines: string[] = [`${indent}_spl_sw = ${pyExpr(stmt.discriminant, typeAliases)}`];
       stmt.cases.forEach((c, idx) => {
         const kw = idx === 0 ? "if" : "elif";
         const tuple = c.literals.map(pyCaseLit).join(", ") + (c.literals.length === 1 ? "," : "");
         lines.push(`${indent}${kw} _spl_sw in (${tuple}):`);
-        lines.push(pyBlockBody(c.body, indent + "    "));
+        lines.push(pyBlockBody(c.body, indent + "    ", typeAliases));
       });
       if (stmt.defaultBlock) {
         lines.push(`${indent}else:`);
-        lines.push(pyBlockBody(stmt.defaultBlock, indent + "    "));
+        lines.push(pyBlockBody(stmt.defaultBlock, indent + "    ", typeAliases));
       }
       return lines.join("\n");
     }
     case "while":
-      return `${indent}while ${pyExpr(stmt.cond)}:\n${pyBlockBody(stmt.body, indent + "    ")}`;
+      return `${indent}while ${pyExpr(stmt.cond, typeAliases)}:\n${pyBlockBody(stmt.body, indent + "    ", typeAliases)}`;
     case "loop":
-      return `${indent}while True:\n${pyBlockBody(stmt.body, indent + "    ")}`;
+      return `${indent}while True:\n${pyBlockBody(stmt.body, indent + "    ", typeAliases)}`;
     case "for":
-      return `${indent}for ${stmt.itemName} in ${pyExpr(stmt.iterable)}:\n${pyBlockBody(stmt.body, indent + "    ")}`;
+      return `${indent}for ${stmt.itemName} in ${pyExpr(stmt.iterable, typeAliases)}:\n${pyBlockBody(stmt.body, indent + "    ", typeAliases)}`;
     case "try":
-      return `${indent}try:\n${pyBlockBody(stmt.tryBlock, indent + "    ")}\n${indent}except Exception as ${stmt.errName}:\n${pyBlockBody(stmt.catchBlock, indent + "    ")}`;
+      return `${indent}try:\n${pyBlockBody(stmt.tryBlock, indent + "    ", typeAliases)}\n${indent}except Exception as ${stmt.errName}:\n${pyBlockBody(stmt.catchBlock, indent + "    ", typeAliases)}`;
     case "return":
-      return stmt.value !== undefined ? `${indent}return ${pyExpr(stmt.value)}` : `${indent}return None`;
+      return stmt.value !== undefined ? `${indent}return ${pyExpr(stmt.value, typeAliases)}` : `${indent}return None`;
     case "break":
       return `${indent}break`;
     case "continue":
       return `${indent}continue`;
     case "expr_stmt":
-      return `${indent}${pyExpr(stmt.expr)}`;
+      return `${indent}${pyExpr(stmt.expr, typeAliases)}`;
   }
 }
 
 /**
- * Transpiles an SPL v5 `ProgramAst` (including linked dependencies) into standalone Python 3.10+.
+ * Transpiles an SPL v5 `ProgramAst` (including linked dependencies) into clean Python 3.10+
+ * importing SPL's stdlib/builtins and default effect host from `_spl_runtime.py`.
  */
 export function transpileToPython(ast: ProgramAst, opts: TranspileOptions = {}): string {
+  const typeAliases = new Map<string, TypeAst>(ast.types.map((td) => [td.name, td.typeAst]));
   const lines: string[] = [
     `# Generated by spl build --target py${ast.moduleName ? ` (module ${ast.moduleName})` : ""}`,
     "from __future__ import annotations",
     "",
+    "from typing import Any, Literal, TypedDict",
   ];
 
-  if (opts.emitRuntime !== false) {
-    lines.push(PY_RUNTIME_SHIM);
-  } else {
-    lines.push("from typing import Any, Literal, TypedDict", "");
-  }
+  const hasEffects = programUsesEffects(ast);
+  const runtimeImport = opts.runtimeImport === undefined ? "_spl_runtime" : opts.runtimeImport;
 
-  if (programUsesEffects(ast)) {
-    lines.push(PY_HOST_BRIDGE);
+  if (runtimeImport) {
+    const imports = [
+      "_spl_coalesce",
+      "_spl_get",
+      "_spl_json",
+      "_spl_len",
+      "_spl_list",
+      "_spl_log",
+      "_spl_map",
+      "_spl_math",
+      "_spl_opt_get",
+      "_spl_opt_idx",
+      "_spl_rec",
+      "_spl_seq",
+      "_spl_set_prop",
+      "_spl_str",
+      "_spl_sys",
+      "_spl_try_opt",
+      "_spl_try_opt_async",
+    ];
+    if (hasEffects) imports.push("configure_spl_host", "get_spl_host", "set_spl_host");
+    lines.push(`from ${runtimeImport} import (`);
+    for (const sym of imports) {
+      lines.push(`    ${sym},`);
+    }
+    lines.push(")");
+    lines.push("");
+    lines.push("");
+  } else if (opts.emitRuntime) {
+    lines.push("", getSplPythonRuntime(opts.catalog), "");
+  } else {
+    lines.push("");
   }
 
   for (const td of ast.types) {
@@ -1231,7 +949,7 @@ export function transpileToPython(ast: ProgramAst, opts: TranspileOptions = {}):
 
   const stateNames = ast.states.map((s) => s.name);
   for (const st of ast.states) {
-    lines.push(`${st.name}: ${pyType(st.typeAst)} = ${pyExpr(st.initExpr)}`);
+    lines.push(`${st.name}: ${pyType(st.typeAst)} = ${pyExpr(st.initExpr, typeAliases)}`);
   }
   if (ast.states.length > 0) lines.push("");
 
@@ -1242,7 +960,7 @@ export function transpileToPython(ast: ProgramAst, opts: TranspileOptions = {}):
     if (stateNames.length > 0) {
       lines.push(`    global ${stateNames.join(", ")}`);
     }
-    lines.push(pyBlockBody(fn.body, "    "));
+    lines.push(pyBlockBody(fn.body, "    ", typeAliases));
     lines.push("");
     lines.push("");
   }
@@ -1250,13 +968,13 @@ export function transpileToPython(ast: ProgramAst, opts: TranspileOptions = {}):
   if (ast.topStmts.length > 0) {
     const topAsync = ast.topStmts.some((s) => JSON.stringify(s).includes('"kind":"await"'));
     const inpParams = ast.inputs
-      .map((i) => `${i.name}: ${pyType(i.typeAst)}${i.defaultExpr ? ` = ${pyExpr(i.defaultExpr)}` : ""}`)
+      .map((i) => `${i.name}: ${pyType(i.typeAst)}${i.defaultExpr ? ` = ${pyExpr(i.defaultExpr, typeAliases)}` : ""}`)
       .join(", ");
     lines.push(`${topAsync ? "async def" : "def"} main(${inpParams}) -> Any:`);
     if (stateNames.length > 0) {
       lines.push(`    global ${stateNames.join(", ")}`);
     }
-    lines.push(ast.topStmts.map((s) => pyStmt(s, "    ")).join("\n"));
+    lines.push(ast.topStmts.map((s) => pyStmt(s, "    ", typeAliases)).join("\n"));
     lines.push("");
   }
 
@@ -1270,7 +988,9 @@ export interface BuildTargetResult {
 }
 
 /**
- * Builds an SPL file or package directory into a ready-to-use TypeScript or Python package.
+ * Builds an SPL file or package directory into a ready-to-use TypeScript or Python library
+ * with a shared `_spl_runtime.ts` / `_spl_runtime.py` sidecar (pre-baked with the catalog
+ * and a zero-dependency default effect host).
  */
 export async function buildSplTarget(
   inputPath: string,
@@ -1289,8 +1009,10 @@ export async function buildSplTarget(
     const projectDir = path.dirname(resolvedInput);
     const manifestPath = findManifestInDir(projectDir);
     let ast: ProgramAst;
+    let catalog: SignatureCatalog = createEmptyCatalog();
     if (manifestPath) {
       const manifest = parsePackageManifestText(fs.readFileSync(manifestPath, "utf8"), manifestPath);
+      catalog = manifest.catalog;
       if (Object.keys(manifest.dependencies).length > 0) {
         const linked = await auditAndLinkProject(source, projectDir, manifest, opts);
         ast = linked.linkedAst;
@@ -1301,10 +1023,24 @@ export async function buildSplTarget(
       ast = parse(source);
     }
 
+    const runtimePath = path.join(
+      resolvedOut,
+      target === "ts" ? SPL_TS_RUNTIME_FILENAME : SPL_PY_RUNTIME_FILENAME
+    );
+    fs.writeFileSync(
+      runtimePath,
+      target === "ts" ? getSplTypeScriptRuntime(catalog) : getSplPythonRuntime(catalog),
+      "utf8"
+    );
+    emittedFiles.push(runtimePath);
+
     const baseName = path.basename(resolvedInput, ".spl");
     const ext = target === "ts" ? ".ts" : ".py";
     const outFile = path.join(resolvedOut, `${baseName}${ext}`);
-    const code = target === "ts" ? transpileToTypeScript(ast) : transpileToPython(ast);
+    const code =
+      target === "ts"
+        ? transpileToTypeScript(ast, { runtimeImport: "./_spl_runtime.js" })
+        : transpileToPython(ast, { runtimeImport: "_spl_runtime" });
     fs.writeFileSync(outFile, code, "utf8");
     emittedFiles.push(outFile);
     return { target, outDir: resolvedOut, files: emittedFiles };
@@ -1336,6 +1072,17 @@ export async function buildSplTarget(
   const codeDir = target === "ts" ? path.join(resolvedOut, "src") : path.join(resolvedOut, pyPkgName);
   fs.mkdirSync(codeDir, { recursive: true });
 
+  const runtimePath = path.join(
+    codeDir,
+    target === "ts" ? SPL_TS_RUNTIME_FILENAME : SPL_PY_RUNTIME_FILENAME
+  );
+  fs.writeFileSync(
+    runtimePath,
+    target === "ts" ? getSplTypeScriptRuntime(manifest.catalog) : getSplPythonRuntime(manifest.catalog),
+    "utf8"
+  );
+  emittedFiles.push(runtimePath);
+
   const modStems: string[] = [];
   for (const mf of modFiles) {
     let ast: ProgramAst;
@@ -1348,14 +1095,22 @@ export async function buildSplTarget(
     const stem = path.basename(mf.relPath, ".spl");
     modStems.push(stem);
     const outFile = path.join(codeDir, `${stem}.${target}`);
-    const code = target === "ts" ? transpileToTypeScript(ast) : transpileToPython(ast);
+    const code =
+      target === "ts"
+        ? transpileToTypeScript(ast, { runtimeImport: "./_spl_runtime.js" })
+        : transpileToPython(ast, { runtimeImport: "._spl_runtime" });
     fs.writeFileSync(outFile, code, "utf8");
     emittedFiles.push(outFile);
   }
 
   if (target === "ts") {
     const barrelPath = path.join(codeDir, "index.ts");
-    const barrel = modStems.map((s) => `export * from "./${s}.js";`).join("\n") + "\n";
+    const barrel = [
+      `export { SPL_CATALOG, configureSplHost, createDefaultSplHost, setSplHost } from "./_spl_runtime.js";`,
+      `export type { SplEffectHost, SplHostConfig } from "./_spl_runtime.js";`,
+      ...modStems.map((s) => `export * from "./${s}.js";`),
+      "",
+    ].join("\n");
     fs.writeFileSync(barrelPath, barrel, "utf8");
     emittedFiles.push(barrelPath);
 
@@ -1403,7 +1158,11 @@ export async function buildSplTarget(
     emittedFiles.push(tsconfigPath);
   } else {
     const initPath = path.join(codeDir, "__init__.py");
-    const initBody = modStems.map((s) => `from .${s} import *  # noqa: F401,F403`).join("\n") + "\n";
+    const initBody = [
+      "from ._spl_runtime import DefaultSplHost, SPL_CATALOG, configure_spl_host, set_spl_host  # noqa: F401",
+      ...modStems.map((s) => `from .${s} import *  # noqa: F401,F403`),
+      "",
+    ].join("\n");
     fs.writeFileSync(initPath, initBody, "utf8");
     emittedFiles.push(initPath);
 

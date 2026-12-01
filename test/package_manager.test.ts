@@ -408,14 +408,18 @@ describe("SPL Packaging, Capability-Audited Dependencies, Sparse Registry & Dual
     );
     fs.writeFileSync(path.join(pkgDir, "src", "analytics.spl"), splSource, "utf8");
 
-    // Verify direct transpiler APIs
+    // Verify direct transpiler APIs import sidecar runtime instead of inlining helpers
     const ast = parse(splSource);
     const tsCode = transpileToTypeScript(ast);
+    assert.ok(tsCode.includes('from "./_spl_runtime.js"'));
+    assert.ok(!tsCode.includes("function _splRange("));
     assert.ok(tsCode.includes("export interface Order"));
     assert.ok(tsCode.includes("export function top_order_ids"));
     assert.ok(tsCode.includes("_splRange(1, n, true)"));
 
     const pyCode = transpileToPython(ast);
+    assert.ok(pyCode.includes("from _spl_runtime import ("));
+    assert.ok(!pyCode.includes("class _SplSeq:"));
     assert.ok(pyCode.includes("class Order(TypedDict):"));
     assert.ok(pyCode.includes("def top_order_ids(orders: list[Order], min_total: int) -> list[str]:"));
     assert.ok(pyCode.includes("for i in range(1, (n) + 1):"));
@@ -425,6 +429,8 @@ describe("SPL Packaging, Capability-Audited Dependencies, Sparse Registry & Dual
     const tsBuilt = await buildSplTarget(pkgDir, "ts", tsOut);
     assert.ok(fs.existsSync(path.join(tsOut, "package.json")));
     assert.ok(fs.existsSync(path.join(tsOut, "tsconfig.json")));
+    assert.ok(fs.existsSync(path.join(tsOut, "src", "_spl_runtime.ts")));
+    assert.ok(tsBuilt.files.some((f) => f.endsWith("_spl_runtime.ts")));
     assert.ok(tsBuilt.files.some((f) => f.endsWith("analytics.ts")));
 
     const tscCli = path.resolve("node_modules", "typescript", "bin", "tsc");
@@ -449,14 +455,22 @@ describe("SPL Packaging, Capability-Audited Dependencies, Sparse Registry & Dual
     );
     assert.equal(compiledMod.sum_inclusive(10), 55);
 
-    // Build Python package and verify layout
+    // Build Python package and verify sidecar layout
     const pyOut = path.join(root, "dist-py");
     const pyBuilt = await buildSplTarget(pkgDir, "py", pyOut);
     assert.ok(fs.existsSync(path.join(pyOut, "pyproject.toml")));
     assert.ok(fs.existsSync(path.join(pyOut, "analytics", "__init__.py")));
+    assert.ok(fs.existsSync(path.join(pyOut, "analytics", "_spl_runtime.py")));
+    assert.ok(pyBuilt.files.some((f) => f.endsWith("_spl_runtime.py")));
     assert.ok(pyBuilt.files.some((f) => f.endsWith("analytics.py")));
 
-    // If python3 / python is available on PATH, actually execute the generated Python!
+    // Single-file builds also emit _spl_runtime sidecar next to the output file
+    const singlePyOut = path.join(root, "single-py");
+    await buildSplTarget(path.join(pkgDir, "src", "analytics.spl"), "py", singlePyOut);
+    assert.ok(fs.existsSync(path.join(singlePyOut, "_spl_runtime.py")));
+    assert.ok(fs.existsSync(path.join(singlePyOut, "analytics.py")));
+
+    // If python3 / python is available on PATH, actually execute both package & single-file Python outputs!
     let pyExe: string | null = null;
     for (const cand of ["python", "python3"]) {
       try {
@@ -477,6 +491,114 @@ describe("SPL Packaging, Capability-Audited Dependencies, Sparse Registry & Dual
         { encoding: "utf8" }
       ).trim();
       assert.deepEqual(JSON.parse(pyResult), { ids: ["b", "c"], sum: 55 });
+
+      const singleResult = execFileSync(
+        pyExe,
+        [
+          "-c",
+          `import sys, json; sys.path.insert(0, ${JSON.stringify(singlePyOut)}); import analytics; print(json.dumps(analytics.sum_inclusive(5)))`,
+        ],
+        { encoding: "utf8" }
+      ).trim();
+      assert.equal(JSON.parse(singleResult), 15);
+    }
+
+    // Verify effectful package bakes catalog, emits structured model.ask schema, and runs DefaultSplHost (fs + shell)
+    const effDir = path.join(root, "eff_pkg");
+    const wsDir = path.join(root, "ws_data");
+    fs.mkdirSync(path.join(effDir, "src"), { recursive: true });
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.writeFileSync(path.join(wsDir, "hello.txt"), "hello from fs", "utf8");
+
+    fs.writeFileSync(
+      path.join(effDir, "spl.toml"),
+      [
+        "[package]",
+        'name = "eff_pkg"',
+        'version = "0.1.0"',
+        'spl_version = "5"',
+        "",
+        "[models]",
+        'default = "gpt-4.1-mini"',
+        "",
+        "[fs]",
+        'workspace = "read"',
+        "",
+        "[shell]",
+        'say_hi = "echo hi-from-shell"',
+      ].join("\n"),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(effDir, "src", "eff.spl"),
+      [
+        "module eff;",
+        "pub type Verdict = { ok: Bool, note: Str };",
+        "",
+        "pub async fn check_local() -> { file_text: Str, shell_out: Str } {",
+        '  let file_text = await fs.read("workspace", "hello.txt");',
+        '  let sh = await shell.run("say_hi", #{});',
+        "  return #{ file_text, shell_out: str.trim(sh.stdout) };",
+        "}",
+        "",
+        "pub async fn try_missing() -> Str? {",
+        '  return try? await fs.read("workspace", "does_not_exist.txt");',
+        "}",
+        "",
+        "pub async fn ask_verdict(q: Str) -> Verdict {",
+        '  return await model.ask[Verdict]("default", q);',
+        "}",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const effTsOut = path.join(root, "eff-ts");
+    await buildSplTarget(effDir, "ts", effTsOut);
+    const effTsSrc = fs.readFileSync(path.join(effTsOut, "src", "eff.ts"), "utf8");
+    assert.ok(effTsSrc.includes('"additionalProperties":false'));
+    const effTsRt = fs.readFileSync(path.join(effTsOut, "src", "_spl_runtime.ts"), "utf8");
+    assert.ok(effTsRt.includes("gpt-4.1-mini"));
+
+    execFileSync(process.execPath, [tscCli, "-p", path.join(effTsOut, "tsconfig.json")], {
+      stdio: "pipe",
+    });
+    const effCompiled = (await import(pathToFileURL(path.join(effTsOut, "dist", "index.js")).href)) as {
+      configureSplHost: (cfg: { mounts?: Record<string, string>; onError?: (ctx: string, err: unknown) => void }) => unknown;
+      check_local: () => Promise<{ file_text: string; shell_out: string }>;
+      try_missing: () => Promise<string | null>;
+    };
+    const tsErrors: string[] = [];
+    effCompiled.configureSplHost({
+      mounts: { workspace: wsDir },
+      onError: (ctx) => tsErrors.push(ctx),
+    });
+    const tsLocalRes = await effCompiled.check_local();
+    assert.deepEqual(tsLocalRes, { file_text: "hello from fs", shell_out: "hi-from-shell" });
+    assert.equal(await effCompiled.try_missing(), null);
+    assert.ok(tsErrors.some((ctx) => ctx.includes("fs.read")), `Expected TS error log for fs.read, got: ${tsErrors}`);
+
+    const effPyOut = path.join(root, "eff-py");
+    await buildSplTarget(effDir, "py", effPyOut);
+    const effPySrc = fs.readFileSync(path.join(effPyOut, "eff_pkg", "eff.py"), "utf8");
+    assert.ok(effPySrc.includes("schema=_spl_json.parse("));
+    assert.ok(effPySrc.includes('_spl_try_opt_async(') && effPySrc.includes("fs.read @line"));
+    if (pyExe) {
+      const pyLocalRes = execFileSync(
+        pyExe,
+        [
+          "-c",
+          `import sys, asyncio, json; sys.path.insert(0, ${JSON.stringify(effPyOut)}); import eff_pkg; errs = []; eff_pkg.configure_spl_host(mounts={"workspace": ${JSON.stringify(wsDir)}}, on_error=lambda ctx, e: errs.append(ctx)); local = asyncio.run(eff_pkg.check_local()); missing = asyncio.run(eff_pkg.try_missing()); print(json.dumps({"local": local, "missing": missing, "errs": errs}))`,
+        ],
+        { encoding: "utf8" }
+      ).trim();
+      const parsedPy = JSON.parse(pyLocalRes) as {
+        local: { file_text: string; shell_out: string };
+        missing: null;
+        errs: string[];
+      };
+      assert.deepEqual(parsedPy.local, { file_text: "hello from fs", shell_out: "hi-from-shell" });
+      assert.equal(parsedPy.missing, null);
+      assert.ok(parsedPy.errs.some((ctx) => ctx.includes("fs.read")));
     }
   });
 });
