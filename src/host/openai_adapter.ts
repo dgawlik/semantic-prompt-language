@@ -255,24 +255,60 @@ export class OpenAiLogprobsDecisionAdapter implements DecisionAdapter {
         : `${prompt}\n\nRespond with ONLY one label from [${labels.join(", ")}]:`;
 
     try {
-      const resp = await this.client.chat.completions.create(
-        {
-          model: profile.model,
-          messages: [
-            { role: "system", content: sysPrompt },
-            { role: "user", content: userPrompt },
-          ],
-          ...(profile.temperature !== undefined ? { temperature: profile.temperature } : {}),
-          max_tokens: 1,
-          logprobs: true,
-          top_logprobs: profile.top_logprobs ?? 20,
-          store: profile.store ?? false,
-        },
-        {
-          timeout: profile.timeout_ms ?? 30_000,
-          maxRetries: 0,
+      const baseCompletionReq = {
+        model: profile.model,
+        messages: [
+          { role: "system", content: sysPrompt },
+          { role: "user", content: userPrompt },
+        ],
+        ...(profile.temperature !== undefined ? { temperature: profile.temperature } : {}),
+        store: profile.store ?? false,
+      };
+      const reqOpts = {
+        timeout: profile.timeout_ms ?? 30_000,
+        maxRetries: 0,
+      };
+      const initialMaxTokens = options.length > 26 ? 4 : 1;
+
+      let resp: Awaited<ReturnType<OpenAiClientLike["chat"]["completions"]["create"]>>;
+      try {
+        resp = await this.client.chat.completions.create(
+          {
+            ...baseCompletionReq,
+            max_completion_tokens: initialMaxTokens,
+            logprobs: true,
+            top_logprobs: profile.top_logprobs ?? 20,
+          },
+          reqOpts
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/logprobs|top_logprobs/i.test(msg) && /unsupported|not supported|invalid/i.test(msg)) {
+          resp = await this.client.chat.completions.create(
+            {
+              ...baseCompletionReq,
+              max_completion_tokens: 512,
+            },
+            reqOpts
+          );
+        } else {
+          throw err;
         }
-      );
+      }
+
+      // Some reasoning models consume max_completion_tokens on hidden reasoning and return empty content.
+      if (
+        !resp.choices?.[0]?.message?.content?.trim() &&
+        !resp.choices?.[0]?.logprobs?.content?.length
+      ) {
+        resp = await this.client.chat.completions.create(
+          {
+            ...baseCompletionReq,
+            max_completion_tokens: 512,
+          },
+          reqOpts
+        );
+      }
 
       const firstChoice = resp.choices?.[0];
       const tokenEntry = firstChoice?.logprobs?.content?.[0];

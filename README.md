@@ -355,13 +355,17 @@ Both `[web.fetch]` and `[dependencies.<name>.grant.web.fetch]` accept **`methods
 domains = ["fakestoreapi.com", "api.frankfurter.dev"]
 methods = ["GET", "POST", "PUT", "DELETE"]
 
-[dependencies]
-fakestore = { path = "packages/fakestore" }
-frankfurter = { path = "packages/frankfurter" }
+# Note: use table headers ([dependencies.<name>]), not inline tables (`= { path = ... }`),
+# whenever adding `[dependencies.<name>.grant.*]` sub-tables (TOML 1.0 forbids extending inline tables).
+[dependencies.fakestore]
+path = "packages/fakestore"
 
 [dependencies.fakestore.grant.web.fetch]
 domains = ["fakestoreapi.com"]
 methods = ["GET", "POST", "PUT", "DELETE"]
+
+[dependencies.frankfurter]
+path = "packages/frankfurter"
 
 [dependencies.frankfurter.grant.web.fetch]
 domains = ["api.frankfurter.dev"]

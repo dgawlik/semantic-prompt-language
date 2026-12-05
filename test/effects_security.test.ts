@@ -439,6 +439,8 @@ describe("§11.5.6 Effect Boundary Security, OpenAI SDK & Translator Tests", () 
         completions: {
           async create(params) {
             seenParams.push(params);
+            assert.equal("max_tokens" in params, false, "model.decide must use max_completion_tokens instead of deprecated max_tokens");
+            assert.ok(typeof params.max_completion_tokens === "number" && params.max_completion_tokens >= 1);
             const msgs = params.messages as Array<{ content: string }>;
             const userMsg = msgs[msgs.length - 1].content;
             if (userMsg.includes("UNCERTAIN")) {

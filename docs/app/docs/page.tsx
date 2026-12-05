@@ -149,13 +149,15 @@ const WEB_FETCH_GRANT_TOML = `# Host allowlist (must be a superset of all depend
 domains = ["fakestoreapi.com", "api.frankfurter.dev"]    # alias: allowed_domains
 methods = ["GET", "POST", "PUT", "DELETE"]               # alias: allowed_methods
 
-[dependencies]
-fakestore = { path = "packages/fakestore" }
-frankfurter = { path = "packages/frankfurter" }
+[dependencies.fakestore]
+path = "packages/fakestore"
 
 [dependencies.fakestore.grant.web.fetch]
 domains = ["fakestoreapi.com"]
 methods = ["GET", "POST", "PUT", "DELETE"]
+
+[dependencies.frankfurter]
+path = "packages/frankfurter"
 
 [dependencies.frankfurter.grant.web.fetch]
 domains = ["api.frankfurter.dev"]

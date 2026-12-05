@@ -623,20 +623,20 @@ export function createDefaultSplHost(cfg: SplHostConfig = {}): SplEffectHost {
         opts: Record<string, unknown> = {}
       ): Promise<string | null> {
         const prof = decisions[profile] ?? { model: profile, top_logprobs: 20 };
-        const labels = options.map((_, i) => String.fromCharCode(65 + i));
+        const labels = options.map((_, i) => (i < 26 ? String.fromCharCode(65 + i) : String(i)));
         const mapping = options.map((o, i) => \`\${labels[i]}: \${o}\`).join("\\n");
         const messages: Array<{ role: string; content: string }> = [];
         if (typeof opts.system === "string") messages.push({ role: "system", content: opts.system });
         const ctx = opts.context !== undefined ? \`\\n\\nCONTEXT:\\n\${JSON.stringify(opts.context)}\` : "";
         messages.push({
           role: "user",
-          content: \`\${prompt}\${ctx}\\n\\nChoose EXACTLY one label letter:\\n\${mapping}\\nReply with only the single label letter.\`,
+          content: \`\${prompt}\${ctx}\\n\\nChoose EXACTLY one label:\\n\${mapping}\\nReply with only the single label.\`,
         });
 
         const resp = await openaiPost("/chat/completions", {
           model: String(prof.model ?? profile),
           messages,
-          max_tokens: 1,
+          max_completion_tokens: options.length > 26 ? 4 : 1,
           logprobs: true,
           top_logprobs: Number(prof.top_logprobs ?? 20),
           store: false,
@@ -1667,7 +1667,7 @@ class _DefaultModelAdapter:
         opts = opts or {}
         decisions = self._host.catalog.get("decisions") or {}
         prof = decisions.get(profile) or {"model": profile, "top_logprobs": 20}
-        labels = [chr(65 + i) for i in range(len(options))]
+        labels = [chr(65 + i) if i < 26 else str(i) for i in range(len(options))]
         mapping = "\\n".join(f"{labels[i]}: {options[i]}" for i in range(len(options)))
         messages: list[dict[str, str]] = []
         if isinstance(opts.get("system"), str):
@@ -1676,7 +1676,7 @@ class _DefaultModelAdapter:
         messages.append(
             {
                 "role": "user",
-                "content": f"{prompt}{ctx}\\n\\nChoose EXACTLY one label letter:\\n{mapping}\\nReply with only the single label letter.",
+                "content": f"{prompt}{ctx}\\n\\nChoose EXACTLY one label:\\n{mapping}\\nReply with only the single label.",
             }
         )
         resp = await self._host._openai_post(
@@ -1684,7 +1684,7 @@ class _DefaultModelAdapter:
             {
                 "model": str(prof.get("model") or profile),
                 "messages": messages,
-                "max_tokens": 1,
+                "max_completion_tokens": 4 if len(options) > 26 else 1,
                 "logprobs": True,
                 "top_logprobs": int(prof.get("top_logprobs") or 20),
                 "store": False,
