@@ -1,0 +1,92 @@
+{
+  "SPL Named Module": {
+    "prefix": "mod",
+    "body": [
+      "module ${1:my_module};",
+      "",
+      "pub fn ${2:run}(${3:input}: ${4:Str}) -> ${5:Str} {",
+      "  return ${3:input};",
+      "}"
+    ],
+    "description": "Create a named SPL v5 module"
+  },
+  "SPL Public Function": {
+    "prefix": "pfn",
+    "body": [
+      "pub fn ${1:name}(${2:arg}: ${3:Str}) -> ${4:Str} {",
+      "  $0",
+      "}"
+    ],
+    "description": "Define a public synchronous SPL function"
+  },
+  "SPL Public Async Function": {
+    "prefix": "pafn",
+    "body": [
+      "pub async fn ${1:name}(${2:arg}: ${3:Str}) -> ${4:Str} {",
+      "  $0",
+      "}"
+    ],
+    "description": "Define a public async SPL function"
+  },
+  "SPL Record Type (with optional fields)": {
+    "prefix": "type",
+    "body": [
+      "pub type ${1:RecordName} = {",
+      "  ${2:id}: ${3:Str},",
+      "  ${4:note}?: ${5:Str}",
+      "};"
+    ],
+    "description": "Define a public SPL record type"
+  },
+  "SPL Tagged Union Type": {
+    "prefix": "union",
+    "body": [
+      "pub type ${1:VariantA} = { ${2:kind}: \"${3:a}\", ${4:value}: ${5:Str} };",
+      "pub type ${6:VariantB} = { ${2:kind}: \"${7:b}\", ${8:items}: List[${9:Str}] };",
+      "pub type ${10:UnionType} = ${1:VariantA} | ${6:VariantB};"
+    ],
+    "description": "Define a discriminated tagged record union"
+  },
+  "SPL Use Import": {
+    "prefix": "use",
+    "body": [
+      "use ${1:pkg}::{ ${2:symbol} };"
+    ],
+    "description": "Import exported symbols from a dependency package"
+  },
+  "SPL model.ask": {
+    "prefix": "ask",
+    "body": [
+      "let ${1:res} = await model.ask[${2:Str}](\"${3:default}\", \"${4:Prompt}\", #{ input: ${5:data} });"
+    ],
+    "description": "Call model.ask[T] leaf effect"
+  },
+  "SPL model.decide": {
+    "prefix": "decide",
+    "body": [
+      "let ${1:choice} = await model.decide(\"${2:classifier_default}\", \"${3:Classify}\", [\"${4:yes}\", \"${5:no}\"], #{ min_confidence: ${6:0.8} });"
+    ],
+    "description": "Call model.decide leaf classifier effect"
+  },
+  "SPL web.fetch with headers": {
+    "prefix": "fetch",
+    "body": [
+      "let ${1:resp} = await web.fetch(${2:url}, #{",
+      "  method: \"${3:POST}\",",
+      "  headers: #{ \"Authorization\": `Bearer \\${${4:token}}`, \"Content-Type\": \"application/json\" },",
+      "  body: ${5:payload} |> json.strip_nulls() |> json.stringify()",
+      "});"
+    ],
+    "description": "Call web.fetch with method, headers, and JSON body"
+  },
+  "SPL Pipe Chain": {
+    "prefix": "pipe",
+    "body": [
+      "${1:items}",
+      "  |> seq.filter((${2:x}) => ${3:true})",
+      "  |> seq.sort_by((${2:x}) => ${4:x})",
+      "  |> seq.map((${2:x}) => ${5:x})"
+    ],
+    "description": "Pipe-based seq transform chain"
+  }
+}

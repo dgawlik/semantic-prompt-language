@@ -1,0 +1,8 @@
+[package]
+name = "math_pkg"
+version = "0.1.0"
+spl_version = "5"
+description = "Pure math helper package exporting two public functions"
+
+[exports]
+modules = ["src/math_pkg.spl"]

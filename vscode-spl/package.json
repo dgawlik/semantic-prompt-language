@@ -1,0 +1,50 @@
+{
+  "name": "spl-lang",
+  "displayName": "SPL v5 (Semantic Prompt Language)",
+  "description": "Syntax highlighting, language configuration, and snippets for SPL v5 (.spl) modules, pipes, optional record fields, tagged unions, and effects.",
+  "version": "5.0.0",
+  "publisher": "spl-lang",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "keywords": [
+    "spl",
+    "semantic prompt language",
+    "lark",
+    "llm",
+    "workflow"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "spl",
+        "aliases": [
+          "SPL",
+          "spl",
+          "Semantic Prompt Language"
+        ],
+        "extensions": [
+          ".spl"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "spl",
+        "scopeName": "source.spl",
+        "path": "./syntaxes/spl.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "spl",
+        "path": "./snippets/spl.code-snippets.json"
+      }
+    ]
+  }
+}

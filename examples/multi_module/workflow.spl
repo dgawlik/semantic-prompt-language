@@ -1,0 +1,20 @@
+module score_evaluator;
+
+use math_pkg::{ ScoreBox, clamp_score, weighted_average };
+
+pub type EvaluationReport = {
+  boxes: List[ScoreBox],
+  weighted_avg: Float,
+  passed: Bool
+};
+
+pub fn evaluate_scores(scores: List[Int], weights: List[Float]) -> EvaluationReport {
+  let boxes = scores |> seq.map((s) => clamp_score(s, 0, 100));
+  let clamped_floats = boxes |> seq.map((b) => b.clamped as Float);
+  let weighted_avg = weighted_average(clamped_floats, weights) ?? 0.0;
+  return #{
+    boxes,
+    weighted_avg,
+    passed: weighted_avg >= 70.0
+  };
+}

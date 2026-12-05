@@ -1,0 +1,37 @@
+module math_pkg;
+
+pub type ScoreBox = {
+  raw: Int,
+  clamped: Int
+};
+
+// Private helper (cannot be imported by consumers; raises E_PRIVATE_SYMBOL if imported)
+fn clamp_non_negative(w: Float) -> Float {
+  if w < 0.0 {
+    return 0.0;
+  }
+  return w;
+}
+
+pub fn clamp_score(value: Int, lo: Int, hi: Int) -> ScoreBox {
+  let clamped = math.clamp(value, lo, hi);
+  return #{ raw: value, clamped };
+}
+
+pub fn weighted_average(values: List[Float], weights: List[Float]) -> Float? {
+  let n = math.min(seq.len(values), seq.len(weights));
+  if n == 0 {
+    return null;
+  }
+  let mut weighted_sum = 0.0;
+  let mut total_weight = 0.0;
+  for i in 0..n {
+    let w = clamp_non_negative(weights[i]);
+    weighted_sum = weighted_sum + (values[i] * w);
+    total_weight = total_weight + w;
+  }
+  if total_weight == 0.0 {
+    return null;
+  }
+  return weighted_sum / total_weight;
+}
