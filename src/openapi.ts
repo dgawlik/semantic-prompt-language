@@ -220,6 +220,94 @@ export function parseYaml(yamlText: string): unknown {
     return body;
   }
 
+  function isDoubleQuotedBalanced(s: string): boolean {
+    if (!s.startsWith('"') || s.length < 2) return false;
+    let esc = false;
+    for (let i = 1; i < s.length; i++) {
+      const ch = s[i];
+      if (esc) {
+        esc = false;
+        continue;
+      }
+      if (ch === "\\") {
+        esc = true;
+        continue;
+      }
+      if (ch === '"') return i === s.length - 1;
+    }
+    return false;
+  }
+
+  function isSingleQuotedBalanced(s: string): boolean {
+    if (!s.startsWith("'") || s.length < 2) return false;
+    for (let i = 1; i < s.length; i++) {
+      if (s[i] === "'") {
+        if (s[i + 1] === "'") {
+          i++;
+          continue;
+        }
+        return i === s.length - 1;
+      }
+    }
+    return false;
+  }
+
+  function isFlowBalanced(s: string): boolean {
+    let inSingle = false;
+    let inDouble = false;
+    let esc = false;
+    let depth = 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (inDouble) {
+        if (esc) esc = false;
+        else if (ch === "\\") esc = true;
+        else if (ch === '"') inDouble = false;
+        continue;
+      }
+      if (inSingle) {
+        if (ch === "'" && s[i + 1] === "'") i++;
+        else if (ch === "'") inSingle = false;
+        continue;
+      }
+      if (ch === '"') inDouble = true;
+      else if (ch === "'") inSingle = true;
+      else if (ch === "[" || ch === "{") depth++;
+      else if (ch === "]" || ch === "}") depth--;
+    }
+    return depth <= 0 && !inSingle && !inDouble;
+  }
+
+  function parseInlineScalarValue(parentIndent: number, initialVal: string): unknown {
+    let acc = initialVal;
+    if (acc.startsWith('"')) {
+      while (!isDoubleQuotedBalanced(acc) && idx < lines.length) {
+        acc = `${acc} ${stripYamlComment(lines[idx].text)}`;
+        idx++;
+      }
+      return parseYamlScalar(acc);
+    }
+    if (acc.startsWith("'")) {
+      while (!isSingleQuotedBalanced(acc) && idx < lines.length) {
+        acc = `${acc} ${stripYamlComment(lines[idx].text)}`;
+        idx++;
+      }
+      return parseYamlScalar(acc);
+    }
+    if (acc.startsWith("[") || acc.startsWith("{")) {
+      while (!isFlowBalanced(acc) && idx < lines.length) {
+        acc = `${acc} ${stripYamlComment(lines[idx].text)}`;
+        idx++;
+      }
+      return parseYamlScalar(acc);
+    }
+    while (idx < lines.length && lines[idx].indent > parentIndent) {
+      acc = `${acc} ${stripYamlComment(lines[idx].text)}`;
+      idx++;
+    }
+    return parseYamlScalar(acc);
+  }
+
   function parseNode(minIndent: number): unknown {
     if (idx >= lines.length || lines[idx].indent < minIndent) return null;
     const cur = lines[idx];
@@ -274,7 +362,7 @@ export function parseYaml(yamlText: string): unknown {
         } else if (/^[|>][+-]?$/.test(valRaw)) {
           obj[key] = parseBlockScalar(itemIndent, valRaw);
         } else {
-          obj[key] = parseYamlScalar(valRaw);
+          obj[key] = parseInlineScalarValue(itemIndent, valRaw);
         }
         // Parse any sibling keys indented under this sequence item
         if (idx < lines.length && lines[idx].indent >= itemIndent) {
@@ -318,7 +406,7 @@ export function parseYaml(yamlText: string): unknown {
       } else if (/^[|>][+-]?$/.test(valRaw)) {
         obj[key] = parseBlockScalar(mapIndent, valRaw);
       } else {
-        obj[key] = parseYamlScalar(valRaw);
+        obj[key] = parseInlineScalarValue(mapIndent, valRaw);
       }
     }
     return obj;
@@ -649,6 +737,9 @@ export function generateSplPackageFromOpenApi(
       if (merged) {
         return wrapNull(renderRecordFields(merged.properties, merged.required, activeRefs));
       }
+      if (s.allOf.length === 1) {
+        return wrapNull(schemaToSplType(s.allOf[0], inRecordField, activeRefs));
+      }
       return "Json";
     }
 
@@ -756,6 +847,7 @@ export function generateSplPackageFromOpenApi(
     `pub type ClientConfig = { base_url?: Str, headers?: Map[Str, Str] };`,
   ];
   const emittedTypeNames: string[] = ["ClientConfig"];
+  const splTypeByName = new Map<string, string>();
 
   for (const rawName of topoOrder) {
     if (cyclicSchemas.has(rawName)) continue;
@@ -763,8 +855,43 @@ export function generateSplPackageFromOpenApi(
     const rawSchema = compSchemas[rawName];
     const active = new Set<string>([rawName]);
     const splType = schemaToSplType(rawSchema, false, active);
+    splTypeByName.set(splName, splType);
     typeDecls.push(`pub type ${splName} = ${splType};`);
     emittedTypeNames.push(splName);
+  }
+
+  function resolveSplAlias(typeExpr: string, seen = new Set<string>()): string {
+    let t = typeExpr.trim();
+    if (t.endsWith("?")) t = t.slice(0, -1).trim();
+    if (seen.has(t)) return t;
+    const aliased = splTypeByName.get(t);
+    if (aliased) {
+      seen.add(t);
+      return resolveSplAlias(aliased, seen);
+    }
+    return t;
+  }
+
+  function isTemplateScalarSplType(typeExpr: string): boolean {
+    const t = resolveSplAlias(typeExpr);
+    if (t === "Str" || t === "Int" || t === "Float" || t === "Bool") return true;
+    const parts = t.split("|").map((p) => p.trim());
+    return parts.length > 0 && parts.every((p) => p.startsWith('"') && p.endsWith('"'));
+  }
+
+  function unwrapListElementSplType(typeExpr: string): string | null {
+    const t = resolveSplAlias(typeExpr);
+    if (t.startsWith("List[") && t.endsWith("]")) {
+      return t.slice(5, -1).trim();
+    }
+    return null;
+  }
+
+  function serializeScalarToStrExpr(varExpr: string, typeExpr: string): string {
+    if (isTemplateScalarSplType(typeExpr)) {
+      return `\`${"${" + varExpr + "}"}\``;
+    }
+    return `json.stringify(${varExpr})`;
   }
 
   const usedMethods = new Set<WebMethod>();
@@ -879,6 +1006,7 @@ export function generateSplPackageFromOpenApi(
       const fnParams: string[] = [];
       const usedParamNames = new Set<string>(["config"]);
       const pathParamVarNames = new Map<string, string>();
+      const pathParamTypes = new Map<string, string>();
       for (const pp of pathParams) {
         const rawN = String(pp.name);
         let vn = toSnakeCase(rawN);
@@ -886,6 +1014,7 @@ export function generateSplPackageFromOpenApi(
         usedParamNames.add(vn);
         pathParamVarNames.set(rawN, vn);
         const pt = schemaToSplType(pp.schema ?? { type: "string" }, false);
+        pathParamTypes.set(rawN, pt);
         fnParams.push(`${vn}: ${pt}`);
       }
 
@@ -895,6 +1024,7 @@ export function generateSplPackageFromOpenApi(
       }
 
       let queryTypeName: string | null = null;
+      const queryParamTypes = new Map<string, string>();
       if (queryParams.length > 0) {
         queryTypeName = allocTypeName(`${fnName}_query`);
         const qFields = queryParams.map((qp) => {
@@ -902,6 +1032,7 @@ export function generateSplPackageFromOpenApi(
           const req = qp.required === true;
           const ft = schemaToSplType(qp.schema ?? { type: "string" }, true);
           const cleanFt = !req && ft.endsWith("?") ? ft.slice(0, -1) : ft;
+          queryParamTypes.set(String(qp.name), cleanFt);
           return `${k}${req ? "" : "?"}: ${cleanFt}`;
         });
         typeDecls.push(`pub type ${queryTypeName} = { ${qFields.join(", ")} };`);
@@ -937,7 +1068,14 @@ export function generateSplPackageFromOpenApi(
           if (m.index > cursor) segments.push(escapeJsonString(rawPath.slice(cursor, m.index)));
           const vn = pathParamVarNames.get(m[1]);
           if (vn) {
-            segments.push(`str.url_encode(\`${"${" + vn + "}"}\`)`);
+            const pt = pathParamTypes.get(m[1]) ?? "Str";
+            const elemT = unwrapListElementSplType(pt);
+            if (elemT) {
+              const itemExpr = serializeScalarToStrExpr("item", elemT);
+              segments.push(`str.url_encode(str.join(${vn} |> seq.map((item) => ${itemExpr}), ","))`);
+            } else {
+              segments.push(`str.url_encode(${serializeScalarToStrExpr(vn, pt)})`);
+            }
           } else {
             segments.push(escapeJsonString(m[0]));
           }
@@ -953,17 +1091,42 @@ export function generateSplPackageFromOpenApi(
           const rawN = String(qp.name);
           const fieldN = sanitizeFieldIdent(rawN);
           const req = qp.required === true;
+          const qt = queryParamTypes.get(rawN) ?? "Str";
+          const elemT = unwrapListElementSplType(qt);
+          const explode = qp.explode !== false;
+
+          const emitQueryPush = (valExpr: string, indent: string): void => {
+            if (elemT) {
+              const itemExpr = serializeScalarToStrExpr("item", elemT);
+              if (explode) {
+                bodyLines.push(
+                  `${indent}q_parts = seq.concat(q_parts, ${valExpr} |> seq.map((item) => ${escapeJsonString(`${rawN}=`)} + str.url_encode(${itemExpr})));`
+                );
+              } else {
+                bodyLines.push(`${indent}if seq.len(${valExpr}) > 0 {`);
+                bodyLines.push(
+                  `${indent}  let joined_${fieldN} = str.join(${valExpr} |> seq.map((item) => ${itemExpr}), ",");`
+                );
+                bodyLines.push(
+                  `${indent}  q_parts = seq.concat(q_parts, [${escapeJsonString(`${rawN}=`)} + str.url_encode(joined_${fieldN})]);`
+                );
+                bodyLines.push(`${indent}}`);
+              }
+            } else {
+              const strExpr = serializeScalarToStrExpr(valExpr, qt);
+              bodyLines.push(
+                `${indent}q_parts = seq.concat(q_parts, [${escapeJsonString(`${rawN}=`)} + str.url_encode(${strExpr})]);`
+              );
+            }
+          };
+
           if (req) {
-            bodyLines.push(
-              `  q_parts = seq.concat(q_parts, [${escapeJsonString(`${rawN}=`)} + str.url_encode(\`${"${query." + fieldN + "}"}\`)]);`
-            );
+            emitQueryPush(`query.${fieldN}`, "  ");
           } else {
             const vTmp = `q_${fieldN}`;
             bodyLines.push(`  let ${vTmp} = query.${fieldN};`);
             bodyLines.push(`  if ${vTmp} != null {`);
-            bodyLines.push(
-              `    q_parts = seq.concat(q_parts, [${escapeJsonString(`${rawN}=`)} + str.url_encode(\`${"${" + vTmp + "}"}\`)]);`
-            );
+            emitQueryPush(vTmp, "    ");
             bodyLines.push(`  }`);
           }
         }

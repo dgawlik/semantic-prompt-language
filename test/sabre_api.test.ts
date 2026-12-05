@@ -23,6 +23,7 @@ import {
   parsePackageManifestText,
   runProgram,
   validateSignatureCatalog,
+  writeGeneratedOpenApiPackage,
 } from "../src/index.js";
 
 const CLI_ENTRY = path.resolve("dist/src/cli.js");
@@ -995,6 +996,134 @@ pub async fn find_deals(origin: Str, max_budget: Float) -> List[Deal] {
       if (prevPwd === undefined) delete process.env.SABRE_PASSWORD;
       else process.env.SABRE_PASSWORD = prevPwd;
       await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("imports OpenAPI specs with array query params (exploded & comma-joined), single-element allOf aliases, and multiline YAML descriptions", async () => {
+    const yamlSpec = `
+openapi: 3.0.3
+info:
+  title: Query Array Demo
+  version: "1.0.0"
+  description: "First line of quoted description
+    continued on second line."
+servers:
+  - url: https://api.example.test
+paths:
+  /search:
+    get:
+      operationId: searchItems
+      parameters:
+        - name: tags
+          in: query
+          required: false
+          description: Plain wrapped description
+            continuing on next line.
+          schema:
+            type: array
+            items:
+              type: string
+        - name: symbols
+          in: query
+          required: false
+          explode: false
+          schema:
+            type: array
+            items:
+              $ref: '#/components/schemas/Currency'
+        - name: base
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/BaseIn'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [received_url]
+                properties:
+                  received_url:
+                    type: string
+components:
+  schemas:
+    Currency:
+      type: string
+      enum: ["USD", "EUR", "PLN"]
+    BaseIn:
+      allOf:
+        - $ref: '#/components/schemas/Currency'
+`;
+
+    const doc = parseOpenApiDocument(yamlSpec, "query_array.yml");
+
+    let capturedUrl = "";
+    const server = http.createServer((req, res) => {
+      capturedUrl = req.url ?? "";
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ received_url: capturedUrl }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as { port: number }).port;
+
+    const generated = generateSplPackageFromOpenApi(doc, {
+      packageName: "query_array_demo",
+      baseUrl: `http://127.0.0.1:${port}`,
+    });
+    assert.equal(generated.operations.length, 1);
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "spl-openapi-arr-"));
+    try {
+      const pkgDir = path.join(tmpDir, "packages", "query_array_demo");
+      writeGeneratedOpenApiPackage(generated, pkgDir);
+
+      const manifestToml = `
+[web.fetch]
+enabled = true
+allowed_domains = ["127.0.0.1"]
+allowed_methods = ["GET"]
+block_private_ips = false
+
+[dependencies.query_array_demo]
+path = "./packages/query_array_demo"
+
+[dependencies.query_array_demo.grant.web.fetch]
+domains = ["127.0.0.1"]
+methods = ["GET"]
+`;
+      const manifest = parsePackageManifestText(manifestToml, path.join(tmpDir, "catalog.toml"));
+      const consumerSrc = `
+module arr_consumer;
+use query_array_demo::{ search_items };
+
+pub async fn run_search() -> Str {
+  let res = await search_items(
+    #{ tags: ["a", "b c"], symbols: ["USD", "PLN"], base: "EUR" },
+    #{}
+  );
+  let data = res.data;
+  if data == null {
+    return "ERR";
+  }
+  return data.received_url;
+}
+`;
+      const linked = await auditAndLinkProject(consumerSrc, tmpDir, manifest);
+      const trace = await runProgram({
+        source: consumerSrc,
+        catalog: manifest.catalog,
+        entryFn: "run_search",
+        checked: linked.checked,
+        dispatcher: new HostRuntime({ catalog: manifest.catalog }),
+      });
+      assert.equal(trace.result.status, "ok", JSON.stringify(trace.result));
+      assert.equal(trace.result.value, "/search?tags=a&tags=b%20c&symbols=USD%2CPLN&base=EUR");
+      assert.equal(capturedUrl, "/search?tags=a&tags=b%20c&symbols=USD%2CPLN&base=EUR");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
