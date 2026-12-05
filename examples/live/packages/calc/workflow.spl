@@ -1,0 +1,42 @@
+module number_helpers;
+
+pub fn is_prime(value: Int) -> Bool {
+  if value < 2 {
+    return false;
+  }
+  let mut divisor: Int = 2;
+  loop {
+    if divisor * divisor > value {
+      return true;
+    }
+    if value % divisor == 0 {
+      return false;
+    }
+    divisor = divisor + 1;
+  }
+}
+
+pub fn closest_prime(number: Int) -> Int {
+  if number < 2 {
+    return 2;
+  }
+  if is_prime(number) {
+    return number;
+  }
+  let mut distance: Int = 1;
+  loop {
+    let lower = number - distance;
+    let upper = number + distance;
+    if lower >= 2 and is_prime(lower) {
+      return lower;
+    }
+    if is_prime(upper) {
+      return upper;
+    }
+    distance = distance + 1;
+  }
+}
+
+fn double(number: Int) -> Int {
+  return number * 2;
+}

@@ -1,0 +1,26 @@
+# SPL v5 Signature Catalog & Workflow — only declared capabilities are allowed.
+[package]
+name = "math_pkg"
+version = "0.2.0"
+spl_version = "5"
+description = "Pure math helper package exporting two public functions"
+
+[exports]
+modules = ["workflow.spl"]
+
+
+[workflow]
+output = "workflow.spl"
+prompt = """
+Make a function that returns closest prime to the given number and call it closest_prime.
+Make a function that doubles the given number and call it double.
+"""
+
+[models]
+default = "gpt-6-luna"
+
+[web]
+search = true
+fetch = ["*"]
+
+

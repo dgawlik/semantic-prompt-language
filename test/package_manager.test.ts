@@ -232,6 +232,43 @@ describe("SPL Packaging, Capability-Audited Dependencies, Sparse Registry & Dual
     assert.ok(tree.includes("summarizer v0.2.0"));
     assert.ok(tree.includes("model:extractor->fast"));
 
+    // 4. Dependency manifest declaring capabilities not granted by host MUST fail audit (even if code is pure)
+    const noisyDepDir = path.join(root, "noisy_math");
+    fs.mkdirSync(path.join(noisyDepDir, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(noisyDepDir, "catalog.toml"),
+      [
+        "[package]",
+        'name = "noisy_math"',
+        'version = "0.1.0"',
+        'spl_version = "5"',
+        "[models]",
+        'default = "gpt-6-luna"',
+        "[web]",
+        "search = true",
+        'fetch = ["*"]',
+      ].join("\n"),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(noisyDepDir, "src", "lib.spl"),
+      "module noisy_math;\npub fn dbl(x: Int) -> Int { return x * 2; }\n",
+      "utf8"
+    );
+    const noisyHostManifest = parsePackageManifestText(
+      `[dependencies]\nnoisy_math = { path = "../noisy_math" }\n`,
+      path.join(appDir, "catalog.toml")
+    );
+    await assert.rejects(
+      () => auditProjectDependencies(appDir, noisyHostManifest),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message.includes("Capability audit error for dependency 'noisy_math'") &&
+        err.message.includes("model 'default'") &&
+        err.message.includes("web.search") &&
+        err.message.includes("web.fetch")
+    );
+
     const dispatchedTargets: string[] = [];
     const trace = await runProgram({
       checked: linked.checked,

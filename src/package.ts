@@ -509,6 +509,117 @@ export function buildAttenuatedCatalog(
 }
 
 /**
+ * Verifies that every capability declared in a dependency package's own manifest
+ * (`spl.toml` / `catalog.toml`) is explicitly granted by the host in
+ * `[dependencies.<depName>.grant.*]`. Prevents a dependency manifest from silently
+ * introducing capabilities that are not approved by the host.
+ */
+export function validateDependencyDeclaredCapabilities(
+  depName: string,
+  depCatalog: SignatureCatalog,
+  attenuatedCatalog: SignatureCatalog,
+  grant?: DependencyGrant
+): void {
+  const ungranted: string[] = [];
+
+  for (const prof of Object.keys(depCatalog.models)) {
+    if (!attenuatedCatalog.models[prof]) {
+      ungranted.push(`model '${prof}' (grant via [dependencies.${depName}.grant.models])`);
+    }
+  }
+  for (const prof of Object.keys(depCatalog.decisions)) {
+    if (!attenuatedCatalog.decisions[prof]) {
+      ungranted.push(`decision '${prof}' (grant via [dependencies.${depName}.grant.decisions])`);
+    }
+  }
+  for (const [root, depFs] of Object.entries(depCatalog.fs_roots)) {
+    const grantedFs = attenuatedCatalog.fs_roots[root];
+    if (!grantedFs) {
+      ungranted.push(`fs root '${root}' (grant via [dependencies.${depName}.grant.fs])`);
+    } else {
+      const grantedSet = new Set(grantedFs.permissions);
+      const missing = depFs.permissions.filter((p) =>
+        p === "walk"
+          ? !(grantedSet.has("walk") || (grantedSet.has("list") && grantedSet.has("stat")))
+          : !grantedSet.has(p)
+      );
+      if (missing.length > 0) {
+        ungranted.push(
+          `fs root '${root}' permissions [${missing.join(", ")}] (grant via [dependencies.${depName}.grant.fs])`
+        );
+      }
+    }
+  }
+  if (depCatalog.web.search.enabled && !attenuatedCatalog.web.search.enabled) {
+    ungranted.push(`web.search (grant via [dependencies.${depName}.grant.web] search = true)`);
+  }
+  if (depCatalog.web.fetch.enabled) {
+    if (!attenuatedCatalog.web.fetch.enabled) {
+      ungranted.push(
+        `web.fetch (domains: ${depCatalog.web.fetch.allowed_domains.join(", ") || "none"}, methods: ${depCatalog.web.fetch.allowed_methods.join(", ")}) (grant via [dependencies.${depName}.grant.web.fetch])`
+      );
+    } else {
+      const missingMethods = depCatalog.web.fetch.allowed_methods.filter(
+        (m) => !attenuatedCatalog.web.fetch.allowed_methods.includes(m)
+      );
+      if (missingMethods.length > 0) {
+        ungranted.push(
+          `web.fetch methods [${missingMethods.join(", ")}] (grant via [dependencies.${depName}.grant.web.fetch])`
+        );
+      }
+      if (
+        depCatalog.web.fetch.allowed_domains.length > 0 &&
+        !depCatalog.web.fetch.allowed_domains.includes("*")
+      ) {
+        const hasOverlap = attenuatedCatalog.web.fetch.allowed_domains.some(
+          (gDom) =>
+            gDom === "*" ||
+            depCatalog.web.fetch.allowed_domains.some((dDom) => {
+              const testHost = gDom.startsWith("*.") ? `sub.${gDom.slice(2)}` : gDom;
+              return matchDomainPattern(testHost, dDom);
+            })
+        );
+        if (!hasOverlap) {
+          ungranted.push(
+            `web.fetch domains [${depCatalog.web.fetch.allowed_domains.join(", ")}] (none matched by granted domains [${attenuatedCatalog.web.fetch.allowed_domains.join(", ")}])`
+          );
+        }
+      }
+    }
+  }
+  if (depCatalog.env && depCatalog.env.allow.length > 0) {
+    const grantedEnv = new Set(grant?.env ?? []);
+    const missingEnv = depCatalog.env.allow.filter((k) => !grantedEnv.has(k));
+    if (missingEnv.length > 0) {
+      ungranted.push(
+        `env [${missingEnv.join(", ")}] (grant via [dependencies.${depName}.grant.env])`
+      );
+    }
+  }
+  for (const prof of Object.keys(depCatalog.shell_profiles)) {
+    if (!attenuatedCatalog.shell_profiles[prof]) {
+      ungranted.push(`shell profile '${prof}' (grant via [dependencies.${depName}.grant.shell])`);
+    }
+  }
+  for (const tool of Object.keys(depCatalog.js_tools)) {
+    if (!attenuatedCatalog.js_tools[tool]) {
+      ungranted.push(`tool '${tool}' (grant via [dependencies.${depName}.grant].tools)`);
+    }
+  }
+  for (const tool of Object.keys(depCatalog.mcp_tools)) {
+    if (!attenuatedCatalog.mcp_tools[tool]) {
+      ungranted.push(`mcp tool '${tool}' (grant via [dependencies.${depName}.grant.mcp])`);
+    }
+  }
+
+  if (ungranted.length > 0) {
+    throw new Error(
+      `Capability audit error for dependency '${depName}': package manifest declares ungranted capabilities:\n  - ${ungranted.join("\n  - ")}`
+    );
+  }
+}
+
+/**
  * Discovers exported `.spl` files for a package directory.
  * Uses `[exports].modules` if declared, else `src/*.spl`, else `*.spl` in package root.
  */
@@ -903,6 +1014,7 @@ export async function resolveDependencies(
       throw new Error(`Dependency '${spec.name}' at '${pkgDir}' is missing spl.toml`);
     }
     const depManifest = parsePackageManifestText(fs.readFileSync(depManifestPath, "utf8"), depManifestPath);
+    validateDependencyDeclaredCapabilities(spec.name, depManifest.catalog, attenuated.catalog, spec.grant);
     const files = collectPackageFiles(pkgDir, depManifestPath, depManifest);
     const pkgSha = computePackageContentSha256(files);
     if (locked && locked.sha256 && locked.sha256 !== pkgSha) {

@@ -1,0 +1,11 @@
+module closest_prime_doubled;
+
+use math_pkg::closest_prime;
+
+fn closest_prime_doubled(number_string: Str) -> Int? {
+  let number = str.parse_int(number_string);
+  if number == null {
+    return null;
+  }
+  return closest_prime(number) * 2;
+}

@@ -1,0 +1,20 @@
+# SPL v5 Signature Catalog & Workflow — only declared capabilities are allowed.
+
+[workflow]
+output = "workflow.spl"
+prompt = """
+Take a number string and return its closes prime doubled.
+Use definitions from math_pkg.
+"""
+
+[models]
+default = "gpt-6-luna"
+
+[decisions]
+classifier_default = "gpt-6-luna"
+
+[fs]
+output = "readwrite"
+
+[dependencies]
+math_pkg = { path = "packages/calc" }
