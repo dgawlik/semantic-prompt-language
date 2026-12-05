@@ -1,0 +1,15 @@
+[package]
+name = "frankfurter"
+version = "1.0.0"
+spl_version = "5"
+description = "Generated from OpenAPI 3.0: Frankfurter API"
+
+[exports]
+modules = ["src/frankfurter.spl"]
+
+[web.fetch]
+enabled = true
+allowed_methods = ["GET"]
+allowed_domains = ["api.frankfurter.dev"]
+max_response_bytes = 5242880
+timeout_ms = 30000

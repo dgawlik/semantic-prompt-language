@@ -134,12 +134,32 @@ spl pack ./packages/text_clean -o dist/text_clean-1.2.3.splpkg
 spl publish ./packages/text_clean --registry ./my-registry
 spl publish ./packages/text_clean --registry https://registry.example.com`;
 
-const OPENAPI_IMPORT_CLI = `# Generate a typed SPL package from an OpenAPI 3.0 YAML or JSON spec
-# and wire [dependencies.<pkg>] + [web.fetch] grants into ./spl.toml & spl.lock
+const OPENAPI_IMPORT_CLI = `# Generate a typed SPL package from an OpenAPI 3.x YAML or JSON spec (local file or URL)
+# and wire [web.fetch] + [dependencies.<pkg>.grant.web.fetch] into ./spl.toml or ./catalog.toml & spl.lock
 spl import ./sabre-flightsearch-v1.yml --name sabre_flight_search
+spl import https://fakestoreapi.com/docs-data --name fakestore --base-url https://fakestoreapi.com
+spl import https://api.frankfurter.dev/v1/openapi.json --name frankfurter
 
 # Optional overrides
 spl import ./api.json --name payments --out ./packages/payments --base-url https://api.sandbox.example.com`;
+
+const WEB_FETCH_GRANT_TOML = `# Host allowlist (must be a superset of all dependency grants)
+# Valid methods: "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE" (default: ["GET", "HEAD"])
+[web.fetch]
+domains = ["fakestoreapi.com", "api.frankfurter.dev"]    # alias: allowed_domains
+methods = ["GET", "POST", "PUT", "DELETE"]               # alias: allowed_methods
+
+[dependencies]
+fakestore = { path = "packages/fakestore" }
+frankfurter = { path = "packages/frankfurter" }
+
+[dependencies.fakestore.grant.web.fetch]
+domains = ["fakestoreapi.com"]
+methods = ["GET", "POST", "PUT", "DELETE"]
+
+[dependencies.frankfurter.grant.web.fetch]
+domains = ["api.frankfurter.dev"]
+methods = ["GET"]`;
 
 const OPENAPI_USAGE_SPL = `module flight_deals;
 
@@ -529,9 +549,12 @@ export default function DocsPage() {
           </p>
         </div>
 
-        <CodeBlock code={OPENAPI_IMPORT_CLI} language="bash" title="1. Import OpenAPI 3.0 Spec into an SPL Package" />
+        <CodeBlock code={OPENAPI_IMPORT_CLI} language="bash" title="1. Import OpenAPI 3.x Spec into an SPL Package" />
         <div className="mt-5">
-          <CodeBlock code={OPENAPI_USAGE_SPL} language="spl" title="2. Call Imported Client Functions with Auth Headers" showLineNumbers />
+          <CodeBlock code={WEB_FETCH_GRANT_TOML} language="toml" title="2. Configure Allowed web.fetch Methods & Dependency Grants (catalog.toml / spl.toml)" />
+        </div>
+        <div className="mt-5">
+          <CodeBlock code={OPENAPI_USAGE_SPL} language="spl" title="3. Call Imported Client Functions with Auth Headers" showLineNumbers />
         </div>
       </section>
 

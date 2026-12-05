@@ -1,0 +1,228 @@
+module fakestore;
+
+pub type ClientConfig = { base_url?: Str, headers?: Map[Str, Str] };
+pub type Product = { category?: Str, description?: Str, id?: Int, image?: Str, price?: Float, title?: Str };
+pub type Cart = { id?: Int, products?: List[Product], userId?: Int };
+pub type Login = { password?: Str, username?: Str };
+pub type LoginResponse = { token?: Str };
+pub type User = { email?: Str, id?: Int, password?: Str, username?: Str };
+pub type LoginUserResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: LoginResponse, raw_body: Str, truncated: Bool };
+pub type GetAllCartsResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: List[Cart], raw_body: Str, truncated: Bool };
+pub type AddCartResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: Cart, raw_body: Str, truncated: Bool };
+pub type GetCartByIdResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: Cart, raw_body: Str, truncated: Bool };
+pub type UpdateCartResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: Cart, raw_body: Str, truncated: Bool };
+pub type DeleteCartResult = { ok: Bool, status: Int, headers: Map[Str, Str], raw_body: Str, truncated: Bool };
+pub type GetAllProductsResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: List[Product], raw_body: Str, truncated: Bool };
+pub type AddProductResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: Product, raw_body: Str, truncated: Bool };
+pub type GetProductByIdResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: Product, raw_body: Str, truncated: Bool };
+pub type UpdateProductResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: Product, raw_body: Str, truncated: Bool };
+pub type DeleteProductResult = { ok: Bool, status: Int, headers: Map[Str, Str], raw_body: Str, truncated: Bool };
+pub type GetAllUsersResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: List[User], raw_body: Str, truncated: Bool };
+pub type AddUserResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: User, raw_body: Str, truncated: Bool };
+pub type GetUserByIdResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: User, raw_body: Str, truncated: Bool };
+pub type UpdateUserResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: User, raw_body: Str, truncated: Bool };
+pub type DeleteUserResult = { ok: Bool, status: Int, headers: Map[Str, Str], raw_body: Str, truncated: Bool };
+
+pub async fn login_user(body: Login, config: ClientConfig) -> LoginUserResult {
+  let base = config.base_url ?? "https://fakestoreapi.com";
+  let url = base + "/auth/login";
+  let mut headers: Map[Str, Str] = #{ "Content-Type": "application/json", "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let payload = body |> json.strip_nulls() |> json.stringify();
+  let resp = await web.fetch(url, #{ method: "POST", headers, body: payload });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as LoginResponse;
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn get_all_carts(config: ClientConfig) -> GetAllCartsResult {
+  let base = config.base_url ?? "https://fakestoreapi.com";
+  let url = base + "/carts";
+  let mut headers: Map[Str, Str] = #{ "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let resp = await web.fetch(url, #{ method: "GET", headers });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as List[Cart];
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn add_cart(body: Cart, config: ClientConfig) -> AddCartResult {
+  let base = config.base_url ?? "https://fakestoreapi.com";
+  let url = base + "/carts";
+  let mut headers: Map[Str, Str] = #{ "Content-Type": "application/json", "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let payload = body |> json.strip_nulls() |> json.stringify();
+  let resp = await web.fetch(url, #{ method: "POST", headers, body: payload });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as Cart;
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn get_cart_by_id(id: Int, config: ClientConfig) -> GetCartByIdResult {
+  let base = config.base_url ?? "https://fakestoreapi.com";
+  let url = base + "/carts/" + str.url_encode(`${id}`);
+  let mut headers: Map[Str, Str] = #{ "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let resp = await web.fetch(url, #{ method: "GET", headers });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as Cart;
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn update_cart(id: Int, body: Cart, config: ClientConfig) -> UpdateCartResult {
+  let base = config.base_url ?? "https://fakestoreapi.com";
+  let url = base + "/carts/" + str.url_encode(`${id}`);
+  let mut headers: Map[Str, Str] = #{ "Content-Type": "application/json", "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let payload = body |> json.strip_nulls() |> json.stringify();
+  let resp = await web.fetch(url, #{ method: "PUT", headers, body: payload });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as Cart;
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn delete_cart(id: Int, config: ClientConfig) -> DeleteCartResult {
+  let base = config.base_url ?? "https://fakestoreapi.com";
+  let url = base + "/carts/" + str.url_encode(`${id}`);
+  let mut headers = Map[Str, Str]();
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let resp = await web.fetch(url, #{ method: "DELETE", headers });
+  return #{ ok: resp.status >= 200 and resp.status < 300, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn get_all_products(config: ClientConfig) -> GetAllProductsResult {
+  let base = config.base_url ?? "https://fakestoreapi.com";
+  let url = base + "/products";
+  let mut headers: Map[Str, Str] = #{ "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let resp = await web.fetch(url, #{ method: "GET", headers });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as List[Product];
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn add_product(body: Product, config: ClientConfig) -> AddProductResult {
+  let base = config.base_url ?? "https://fakestoreapi.com";
+  let url = base + "/products";
+  let mut headers: Map[Str, Str] = #{ "Content-Type": "application/json", "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let payload = body |> json.strip_nulls() |> json.stringify();
+  let resp = await web.fetch(url, #{ method: "POST", headers, body: payload });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as Product;
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn get_product_by_id(id: Int, config: ClientConfig) -> GetProductByIdResult {
+  let base = config.base_url ?? "https://fakestoreapi.com";
+  let url = base + "/products/" + str.url_encode(`${id}`);
+  let mut headers: Map[Str, Str] = #{ "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let resp = await web.fetch(url, #{ method: "GET", headers });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as Product;
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn update_product(id: Int, body: Product, config: ClientConfig) -> UpdateProductResult {
+  let base = config.base_url ?? "https://fakestoreapi.com";
+  let url = base + "/products/" + str.url_encode(`${id}`);
+  let mut headers: Map[Str, Str] = #{ "Content-Type": "application/json", "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let payload = body |> json.strip_nulls() |> json.stringify();
+  let resp = await web.fetch(url, #{ method: "PUT", headers, body: payload });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as Product;
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn delete_product(id: Int, config: ClientConfig) -> DeleteProductResult {
+  let base = config.base_url ?? "https://fakestoreapi.com";
+  let url = base + "/products/" + str.url_encode(`${id}`);
+  let mut headers = Map[Str, Str]();
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let resp = await web.fetch(url, #{ method: "DELETE", headers });
+  return #{ ok: resp.status >= 200 and resp.status < 300, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn get_all_users(config: ClientConfig) -> GetAllUsersResult {
+  let base = config.base_url ?? "https://fakestoreapi.com";
+  let url = base + "/users";
+  let mut headers: Map[Str, Str] = #{ "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let resp = await web.fetch(url, #{ method: "GET", headers });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as List[User];
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn add_user(body: User, config: ClientConfig) -> AddUserResult {
+  let base = config.base_url ?? "https://fakestoreapi.com";
+  let url = base + "/users";
+  let mut headers: Map[Str, Str] = #{ "Content-Type": "application/json", "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let payload = body |> json.strip_nulls() |> json.stringify();
+  let resp = await web.fetch(url, #{ method: "POST", headers, body: payload });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as User;
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn get_user_by_id(id: Int, config: ClientConfig) -> GetUserByIdResult {
+  let base = config.base_url ?? "https://fakestoreapi.com";
+  let url = base + "/users/" + str.url_encode(`${id}`);
+  let mut headers: Map[Str, Str] = #{ "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let resp = await web.fetch(url, #{ method: "GET", headers });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as User;
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn update_user(id: Int, body: User, config: ClientConfig) -> UpdateUserResult {
+  let base = config.base_url ?? "https://fakestoreapi.com";
+  let url = base + "/users/" + str.url_encode(`${id}`);
+  let mut headers: Map[Str, Str] = #{ "Content-Type": "application/json", "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let payload = body |> json.strip_nulls() |> json.stringify();
+  let resp = await web.fetch(url, #{ method: "PUT", headers, body: payload });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as User;
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn delete_user(id: Int, config: ClientConfig) -> DeleteUserResult {
+  let base = config.base_url ?? "https://fakestoreapi.com";
+  let url = base + "/users/" + str.url_encode(`${id}`);
+  let mut headers = Map[Str, Str]();
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let resp = await web.fetch(url, #{ method: "DELETE", headers });
+  return #{ ok: resp.status >= 200 and resp.status < 300, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}

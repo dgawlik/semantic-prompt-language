@@ -1,0 +1,15 @@
+[package]
+name = "fakestore"
+version = "1.0.0"
+spl_version = "5"
+description = "Generated from OpenAPI 3.0: FakeStoreAPI"
+
+[exports]
+modules = ["src/fakestore.spl"]
+
+[web.fetch]
+enabled = true
+allowed_methods = ["DELETE", "GET", "POST", "PUT"]
+allowed_domains = ["fakestoreapi.com"]
+max_response_bytes = 5242880
+timeout_ms = 30000

@@ -1,0 +1,148 @@
+module frankfurter;
+
+pub type ClientConfig = { base_url?: Str, headers?: Map[Str, Str] };
+pub type Amount = Float;
+pub type Base = "AUD" | "BGN" | "BRL" | "CAD" | "CHF" | "CNY" | "CZK" | "DKK" | "EUR" | "GBP" | "HKD" | "HUF" | "IDR" | "ILS" | "INR" | "ISK" | "JPY" | "KRW" | "MXN" | "MYR" | "NOK" | "NZD" | "PHP" | "PLN" | "RON" | "SEK" | "SGD" | "THB" | "TRY" | "USD" | "ZAR";
+pub type BaseIn = Base;
+pub type Currencies = Map[Str, Str];
+pub type Date = Str;
+pub type Rates = Map[Str, Float];
+pub type RatesByDate = Map[Str, Rates];
+pub type RatesOnDate = { amount?: Amount, base: Base, date: Date, rates: Rates };
+pub type GetCurrenciesResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: Currencies, raw_body: Str, truncated: Bool };
+pub type GetLatestResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: RatesOnDate, raw_body: Str, truncated: Bool };
+pub type GetLatestQuery = { base?: BaseIn, symbols?: List[Base] };
+pub type GetDateResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: RatesOnDate, raw_body: Str, truncated: Bool };
+pub type GetDateQuery = { base?: BaseIn, symbols?: List[Base] };
+pub type GetStartDateResponse = { amount?: Amount, base: Base, end_date: Date, rates: RatesByDate, start_date: Date };
+pub type GetStartDateResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: GetStartDateResponse, raw_body: Str, truncated: Bool };
+pub type GetStartDateQuery = { base?: BaseIn, symbols?: List[Base] };
+pub type GetStartDateEndDateResponse = { amount?: Amount, base: Base, end_date: Date, rates: RatesByDate, start_date: Date };
+pub type GetStartDateEndDateResult = { ok: Bool, status: Int, headers: Map[Str, Str], data?: GetStartDateEndDateResponse, raw_body: Str, truncated: Bool };
+pub type GetStartDateEndDateQuery = { base?: BaseIn, symbols?: List[Base] };
+
+pub async fn get_currencies(config: ClientConfig) -> GetCurrenciesResult {
+  let base = config.base_url ?? "https://api.frankfurter.dev/v1";
+  let url = base + "/currencies";
+  let mut headers: Map[Str, Str] = #{ "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let resp = await web.fetch(url, #{ method: "GET", headers });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as Currencies;
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn get_latest(query: GetLatestQuery, config: ClientConfig) -> GetLatestResult {
+  let base = config.base_url ?? "https://api.frankfurter.dev/v1";
+  let mut q_parts = List[Str]();
+  let q_base = query.base;
+  if q_base != null {
+    q_parts = seq.concat(q_parts, ["base=" + str.url_encode(`${q_base}`)]);
+  }
+  let q_symbols = query.symbols;
+  if q_symbols != null {
+    if seq.len(q_symbols) > 0 {
+      let joined_symbols = str.join(q_symbols |> seq.map((item) => `${item}`), ",");
+      q_parts = seq.concat(q_parts, ["symbols=" + str.url_encode(joined_symbols)]);
+    }
+  }
+  let mut url = base + "/latest";
+  if seq.len(q_parts) > 0 {
+    url = url + "?" + str.join(q_parts, "&");
+  }
+  let mut headers: Map[Str, Str] = #{ "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let resp = await web.fetch(url, #{ method: "GET", headers });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as RatesOnDate;
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn get_date(date: Date, query: GetDateQuery, config: ClientConfig) -> GetDateResult {
+  let base = config.base_url ?? "https://api.frankfurter.dev/v1";
+  let mut q_parts = List[Str]();
+  let q_base = query.base;
+  if q_base != null {
+    q_parts = seq.concat(q_parts, ["base=" + str.url_encode(`${q_base}`)]);
+  }
+  let q_symbols = query.symbols;
+  if q_symbols != null {
+    if seq.len(q_symbols) > 0 {
+      let joined_symbols = str.join(q_symbols |> seq.map((item) => `${item}`), ",");
+      q_parts = seq.concat(q_parts, ["symbols=" + str.url_encode(joined_symbols)]);
+    }
+  }
+  let mut url = base + "/" + str.url_encode(`${date}`);
+  if seq.len(q_parts) > 0 {
+    url = url + "?" + str.join(q_parts, "&");
+  }
+  let mut headers: Map[Str, Str] = #{ "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let resp = await web.fetch(url, #{ method: "GET", headers });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as RatesOnDate;
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn get_start_date(start_date: Date, query: GetStartDateQuery, config: ClientConfig) -> GetStartDateResult {
+  let base = config.base_url ?? "https://api.frankfurter.dev/v1";
+  let mut q_parts = List[Str]();
+  let q_base = query.base;
+  if q_base != null {
+    q_parts = seq.concat(q_parts, ["base=" + str.url_encode(`${q_base}`)]);
+  }
+  let q_symbols = query.symbols;
+  if q_symbols != null {
+    if seq.len(q_symbols) > 0 {
+      let joined_symbols = str.join(q_symbols |> seq.map((item) => `${item}`), ",");
+      q_parts = seq.concat(q_parts, ["symbols=" + str.url_encode(joined_symbols)]);
+    }
+  }
+  let mut url = base + "/" + str.url_encode(`${start_date}`) + "..";
+  if seq.len(q_parts) > 0 {
+    url = url + "?" + str.join(q_parts, "&");
+  }
+  let mut headers: Map[Str, Str] = #{ "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let resp = await web.fetch(url, #{ method: "GET", headers });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as GetStartDateResponse;
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}
+pub async fn get_start_date_end_date(start_date: Date, end_date: Date, query: GetStartDateEndDateQuery, config: ClientConfig) -> GetStartDateEndDateResult {
+  let base = config.base_url ?? "https://api.frankfurter.dev/v1";
+  let mut q_parts = List[Str]();
+  let q_base = query.base;
+  if q_base != null {
+    q_parts = seq.concat(q_parts, ["base=" + str.url_encode(`${q_base}`)]);
+  }
+  let q_symbols = query.symbols;
+  if q_symbols != null {
+    if seq.len(q_symbols) > 0 {
+      let joined_symbols = str.join(q_symbols |> seq.map((item) => `${item}`), ",");
+      q_parts = seq.concat(q_parts, ["symbols=" + str.url_encode(joined_symbols)]);
+    }
+  }
+  let mut url = base + "/" + str.url_encode(`${start_date}`) + ".." + str.url_encode(`${end_date}`);
+  if seq.len(q_parts) > 0 {
+    url = url + "?" + str.join(q_parts, "&");
+  }
+  let mut headers: Map[Str, Str] = #{ "Accept": "application/json" };
+  let extra_headers = config.headers ?? Map[Str, Str]();
+  headers = rec.merge(headers, extra_headers);
+  let resp = await web.fetch(url, #{ method: "GET", headers });
+  if resp.status >= 200 and resp.status < 300 {
+    let parsed = json.parse(resp.body) as GetStartDateEndDateResponse;
+    return #{ ok: true, status: resp.status, headers: resp.headers, data: parsed, raw_body: resp.body, truncated: resp.truncated };
+  }
+  return #{ ok: false, status: resp.status, headers: resp.headers, raw_body: resp.body, truncated: resp.truncated };
+}

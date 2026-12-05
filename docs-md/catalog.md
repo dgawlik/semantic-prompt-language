@@ -372,6 +372,8 @@ fetch = ["docs.rs", "*.example.com"]       # GET/HEAD to listed domains, SSRF pr
 
 ### Full Table Form
 
+Both concise keys (`domains`, `methods`) and canonical keys (`allowed_domains`, `allowed_methods`) are accepted in `[web.fetch]`:
+
 ```toml
 [web.search]
 enabled = true
@@ -379,8 +381,8 @@ max_results_cap = 10
 
 [web.fetch]
 enabled = true
-allowed_methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]  # alias: `methods`
-allowed_domains = ["api.example.com", "*.docs.org"]  # alias: `domains`
+domains = ["api.example.com", "*.docs.org"]                          # alias: `allowed_domains`
+methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]          # alias: `allowed_methods`
 denied_domains = ["secret.docs.org"]
 block_private_ips = true
 max_redirects = 3
@@ -625,16 +627,17 @@ fetch = ["docs.rs"]              # must match host's allowed_domains (inherits h
 path = "./packages/sabre_flight_search"
 
 [dependencies.sabre_flight_search.grant.web.fetch]
-domains = ["api.cert.platform.sabre.com", "api.platform.sabre.com"]
-methods = ["POST"]               # strict subset of host's [web.fetch].allowed_methods
+domains = ["api.cert.platform.sabre.com", "api.platform.sabre.com"]  # alias: `allowed_domains`
+methods = ["POST"]               # alias: `allowed_methods`; strict subset of host's [web.fetch].methods
 
 [dependencies.sabre_flight_search.grant.env]
 allow = ["SABRE_EPR"]            # optional subset of host's [env].allow
 ```
 
+- **Works in both `spl.toml` and `catalog.toml`:** A `catalog.toml` created by `spl init` accepts `[dependencies]` and `[dependencies.<name>.grant.*]` identically to `spl.toml` (auto-discovery prefers `spl.toml` → `catalog.toml` → `catalog.json`; only `spl publish` requires a `[package]` section).
 - **Default pure:** Any dependency without a `.grant` table receives an empty `SignatureCatalog` and fails static checking (`spl audit` / `spl install` / `spl check`) if it attempts any effect.
 - **Strict attenuation:** Every granted model, decision, FS root/permission, web search cap, web fetch domain & method, env var, shell profile, JS tool, or MCP tool must be a strict subset of the host catalog. Transitive dependencies are attenuated against their parent's attenuated catalog.
-- **`pub` visibility & OpenAPI imports:** Only `pub fn`, `pub async fn`, and `pub type` symbols can be imported via `use <pkg>::{ ... };`. Non-`pub` symbols raise `E_PRIVATE_SYMBOL`. Running `spl import <spec.yml|spec.json> --name <pkg>` generates a complete SPL package (`spl.toml` + `src/<pkg>.spl`) and automatically wires `[web.fetch]`, `[dependencies.<pkg>]`, `[dependencies.<pkg>.grant.web.fetch]`, and `spl.lock`.
+- **`pub` visibility & OpenAPI imports:** Only `pub fn`, `pub async fn`, and `pub type` symbols can be imported via `use <pkg>::{ ... };`. Non-`pub` symbols raise `E_PRIVATE_SYMBOL`. Running `spl import <spec.yml|spec.json|url> --name <pkg>` generates a complete SPL package (`spl.toml` + `src/<pkg>.spl`)—supporting array query parameters (`explode: true` and `explode: false`), single-element `allOf` aliases, and multi-line YAML descriptions—and automatically wires `[web.fetch]`, `[dependencies.<pkg>]`, `[dependencies.<pkg>.grant.web.fetch]`, and `spl.lock`.
 
 ---
 

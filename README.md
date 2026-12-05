@@ -161,7 +161,7 @@ returns = { tier = '"free" | "pro" | "enterprise"', account_age_days = "int" }
 | **`[decisions]`** | `classifier_default = "gpt-4.1-mini"` | `adapter = "openai_logprobs"`, `top_logprobs = 20`, `store = false`. Override with `{ model = "...", top_logprobs = 10 }`. |
 | **`[fs]`** | `workspace = "read"` or `output = "readwrite"` | `"read"` grants `read`, `exists`, `list`, `stat` (plus `walk`); `"readwrite"` adds `write` and `append`. Max file size defaults to **1 MB**. Path traversal (`..`, absolute paths, symlink escapes) is always blocked. |
 | **`[web]` (`search`)** | `search = true` (or a number like `10`) | Enables `web.search` with `max_results_cap = 5` (or the specified number). |
-| **`[web]` (`fetch`)** | `fetch = ["example.com", "*.docs.org"]` (or `true`) | Enables `GET`/`HEAD` requests to the listed domains (`*` wildcard subdomains supported), **SSRF private/loopback IP blocking always on**, 30s default timeout, max 3 redirects (sensitive headers stripped on cross-origin redirects), 512 KB response cap, and automatic trace redaction for `Authorization`/`Cookie`/`X-Api-Key`. For `POST`/`PUT`/`PATCH`/`DELETE` or custom caps/timeouts, use `[web.fetch]`. |
+| **`[web]` (`fetch`)** | `fetch = ["example.com", "*.docs.org"]` (or `true`) | Enables `GET`/`HEAD` requests to the listed domains (`*` wildcard subdomains supported), **SSRF private/loopback IP blocking always on**, 30s default timeout, max 3 redirects (sensitive headers stripped on cross-origin redirects), 512 KB response cap, and automatic trace redaction for `Authorization`/`Cookie`/`X-Api-Key`. To allow additional methods (`"GET"`, `"HEAD"`, `"POST"`, `"PUT"`, `"PATCH"`, `"DELETE"`) or custom caps/timeouts, use `[web.fetch]` with `domains` (or `allowed_domains`) and `methods` (or `allowed_methods`). |
 | **`[env]`** | `allow = ["API_KEY", "API_USER"]` | Optional allowlist restricting `sys.env("KEY")` both statically (`E_CAPABILITY_DENIED`) and at runtime (`POLICY_DENIED`). |
 | **`[shell.<name>]`** | `cmd = ["git", "status", "--", "${path}"]`, `cwd = "workspace"`, `args = { "path?" = "string" }` | Runs directly via `execFile` (`shell: false`, zero shell interpolation!). Defaults: empty env, 10s timeout, 64 KB stdout/stderr cap. Optional `${param}` segments are omitted when `null`. |
 | **`[tools.<name>]`** | `args = { ... }`, `returns = { ... }` | Registers a typed host JS tool (`tool.<name>(args)`). Defaults to 10s timeout. Arguments and return values are statically checked at compile time and validated at runtime. |
@@ -327,11 +327,16 @@ spl run triage.spl -c catalog.toml --mcp-config mcp_servers.json --inputs inputs
 
 Generate a statically checked SPL package directly from any OpenAPI 3.0 YAML or JSON specification—complete with `pub type` request/response models and `pub async fn` client functions implemented over `web.fetch`:
 
-**Step 1 — Import an OpenAPI 3.0 spec from the CLI:**
+**Step 1 — Import an OpenAPI 3.x spec from the CLI:**
 ```bash
-# Generates ./packages/sabre_flight_search/{spl.toml, src/sabre_flight_search.spl}
-# and wires [dependencies.sabre_flight_search] + [web.fetch] grants into ./spl.toml & spl.lock
+# Generates ./packages/<name>/{spl.toml, src/<name>.spl}
+# and wires [web.fetch], [dependencies.<name>], [dependencies.<name>.grant.web.fetch] & spl.lock
 spl import ./sabre-flightsearch-v1.yml --name sabre_flight_search
+
+# Or import directly from a live public OpenAPI 3.x URL:
+spl import https://fakestoreapi.com/docs-data --name fakestore --base-url https://fakestoreapi.com
+spl import https://api.frankfurter.dev/v1/openapi.json --name frankfurter
+spl import https://api.spaceflightnewsapi.net/v4/schema/ --name spaceflight --base-url https://api.spaceflightnewsapi.net
 
 # Optional flags:
 #   -o, --out <dir>        Custom package directory (default: ./packages/<name>)
@@ -339,7 +344,29 @@ spl import ./sabre-flightsearch-v1.yml --name sabre_flight_search
 #   -c, --catalog <file>   Target spl.toml / catalog.toml to register into
 #       --no-add           Generate the package without modifying the project catalog
 ```
-*(If a documentation portal sits behind a WAF/login page and returns HTML when fetched by URL, download `spec.yml` locally and pass the file path to `spl import`.)*
+*(Works with both `spl.toml` and the `catalog.toml` created by `spl init`. Supports OpenAPI 3.x YAML/JSON including multi-line YAML descriptions, single-element `allOf` aliases, and exploded or comma-joined `explode: false` array query parameters. If a documentation portal sits behind a WAF/login page and returns HTML when fetched by URL, download `spec.yml` locally and pass the file path to `spl import`.)*
+
+**Configuring allowed `web.fetch` methods & domains (manually or via `spl import`):**
+Both `[web.fetch]` and `[dependencies.<name>.grant.web.fetch]` accept **`methods`** (alias: `allowed_methods`) and **`domains`** (alias: `allowed_domains`). Valid HTTP methods are `"GET"`, `"HEAD"`, `"POST"`, `"PUT"`, `"PATCH"`, `"DELETE"` (default: `["GET", "HEAD"]`). Remember that the host `[web.fetch]` must allow a superset of every domain and method granted to any dependency:
+
+```toml
+# Host allowlist (superset of all dependency grants)
+[web.fetch]
+domains = ["fakestoreapi.com", "api.frankfurter.dev"]
+methods = ["GET", "POST", "PUT", "DELETE"]
+
+[dependencies]
+fakestore = { path = "packages/fakestore" }
+frankfurter = { path = "packages/frankfurter" }
+
+[dependencies.fakestore.grant.web.fetch]
+domains = ["fakestoreapi.com"]
+methods = ["GET", "POST", "PUT", "DELETE"]
+
+[dependencies.frankfurter.grant.web.fetch]
+domains = ["api.frankfurter.dev"]
+methods = ["GET"]
+```
 
 **Step 2 — Use the imported functions & send custom headers via `web.fetch`:**
 Every generated operation accepts `config: ClientConfig` (`{ base_url?: Str, headers?: Map[Str, Str] }`), merges default headers (`Content-Type`, `Accept`, and OpenAPI `in: header` parameters) with `config.headers`, strips `null` optional fields via `json.strip_nulls()`, calls `await web.fetch(...)`, and permissively decodes the response (`json.parse(resp.body) as ResponseType`):
@@ -589,9 +616,9 @@ pub fn score_many(xs: List[Int]) -> List[ScoreBox] {
 
 When translating with `spl translate`, the Lark CFG automatically locks `use` declarations strictly to the `pub` symbols exported by your installed dependencies so the LLM can call library functions safely without hallucinating names.
 
-### 2. Package Manifest (`spl.toml`) & Capability Attenuation
+### 2. Package Manifest (`spl.toml` or `catalog.toml`) & Capability Attenuation
 
-Every dependency receives **zero capabilities by default (pure computation only)**. If a dependency needs model, decision, FS, web, shell, JS tool, or MCP access, you must explicitly grant it under `[dependencies.<name>.grant]`. Grants can **never** exceed the host catalog (attempting privilege escalation fails with a `Capability grant error`) and can **remap** profile/root names:
+Every dependency receives **zero capabilities by default (pure computation only)**. Both `spl.toml` and `catalog.toml` (generated by `spl init`) support `[dependencies]` and `[dependencies.<name>.grant]` identically (`spl.toml` takes precedence if both exist in the same folder; see [`examples/multi_module/`](./examples/multi_module/) for a complete working project). If a dependency needs model, decision, FS, web, env, shell, JS tool, or MCP access, you must explicitly grant it under `[dependencies.<name>.grant]`. Grants can **never** exceed the host catalog (attempting privilege escalation fails with a `Capability grant error`) and can **remap** profile/root names:
 
 ```toml
 [package]
@@ -713,12 +740,15 @@ const summary = await summarize_doc("...");
 ```
 
 ```python
-# Python consumer (works immediately with OPENAI_API_KEY)
+# Python consumer — run from the `dist/py` parent directory (or install with `pip install -e dist/py`)
+# Note: import as a package rather than running `python <pkg>/workflow.py` directly,
+# because modules use relative imports (`from ._spl_runtime import ...`).
 import asyncio
 from my_pkg import configure_spl_host, summarize_doc
 configure_spl_host(mounts={"workspace": "."}, tools={"score_risk": my_scorer})  # optional
 summary = asyncio.run(summarize_doc("..."))
 ```
+Or invoke directly from `dist/py` on the CLI: `python -c "import asyncio, my_pkg; print(asyncio.run(my_pkg.summarize_doc('...')))"`.
 
 ---
 
