@@ -18,7 +18,7 @@ import {
 } from "./types.js";
 
 export type FsPermission = "read" | "write" | "append" | "exists" | "list" | "stat" | "walk";
-export type WebMethod = "GET" | "HEAD" | "POST";
+export type WebMethod = "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high";
 
@@ -71,6 +71,11 @@ export interface WebFetchPolicy {
   block_private_ips: boolean;
   max_redirects: number;
   max_response_bytes: number;
+  timeout_ms?: number;
+}
+
+export interface EnvPolicy {
+  allow: string[];
 }
 
 export interface ToolSignature {
@@ -90,6 +95,7 @@ export interface SignatureCatalog {
     search: WebSearchPolicy;
     fetch: WebFetchPolicy;
   };
+  env?: EnvPolicy;
   js_tools: Record<string, ToolSignature>;
   mcp_tools: Record<string, Record<string, ToolSignature>>;
 }
@@ -467,6 +473,7 @@ function normalizeWebPolicy(raw: unknown): SignatureCatalog["web"] {
       max_redirects: typeof f.max_redirects === "number" ? f.max_redirects : 3,
       max_response_bytes:
         typeof f.max_response_bytes === "number" ? f.max_response_bytes : DEFAULT_MAX_RESPONSE_BYTES,
+      ...(typeof f.timeout_ms === "number" ? { timeout_ms: f.timeout_ms } : {}),
     };
   }
 
@@ -554,6 +561,23 @@ export function validateSignatureCatalog(raw: unknown): SignatureCatalog {
     }
   }
 
+  let env: EnvPolicy | undefined;
+  if (obj.env !== undefined) {
+    if (Array.isArray(obj.env)) {
+      env = { allow: obj.env.map(String) };
+    } else if (obj.env && typeof obj.env === "object") {
+      const eo = obj.env as Record<string, unknown>;
+      const rawAllow = eo.allow ?? eo.allowlist;
+      if (Array.isArray(rawAllow)) {
+        env = { allow: rawAllow.map(String) };
+      } else {
+        throw new Error("env: expected 'allow' string array");
+      }
+    } else {
+      throw new Error("env: expected table with 'allow' string array or string array");
+    }
+  }
+
   return {
     spec_version: "5",
     models,
@@ -561,6 +585,7 @@ export function validateSignatureCatalog(raw: unknown): SignatureCatalog {
     shell_profiles,
     fs_roots,
     web: normalizeWebPolicy(obj.web),
+    ...(env ? { env } : {}),
     js_tools,
     mcp_tools,
   };

@@ -7,6 +7,7 @@ import {
   EmbeddedWorkflowConfig,
   FsPermission,
   SignatureCatalog,
+  WebMethod,
   createEmptyCatalog,
   extractWorkflowConfig,
   validateSignatureCatalog,
@@ -29,14 +30,20 @@ export interface DependencyFsGrant {
   permissions: FsPermission[];
 }
 
+export interface DependencyWebFetchGrant {
+  domains?: string[];
+  methods?: WebMethod[];
+}
+
 export interface DependencyGrant {
   models?: Record<string, string>; // depProfile -> hostProfile
   decisions?: Record<string, string>; // depProfile -> hostProfile
   fs?: Record<string, DependencyFsGrant>; // depRoot -> { hostRoot, permissions }
   web?: {
     search?: boolean | number;
-    fetch?: boolean | string[];
+    fetch?: boolean | string[] | DependencyWebFetchGrant;
   };
+  env?: string[];
   shell?: Record<string, string>; // depProfile -> hostProfile
   tools?: string[];
   mcp?: Record<string, string[]>; // server -> tool names
@@ -191,6 +198,23 @@ function parseDependencyGrant(depName: string, raw: unknown): DependencyGrant | 
       grant.web.fetch = wo.fetch;
     } else if (Array.isArray(wo.fetch)) {
       grant.web.fetch = wo.fetch.map(String);
+    } else if (wo.fetch && typeof wo.fetch === "object") {
+      const fo = wo.fetch as Record<string, unknown>;
+      const fg: DependencyWebFetchGrant = {};
+      const doms = fo.domains ?? fo.allowed_domains;
+      if (Array.isArray(doms)) fg.domains = doms.map(String);
+      const meths = fo.methods ?? fo.allowed_methods;
+      if (Array.isArray(meths)) fg.methods = meths.map(String) as WebMethod[];
+      grant.web.fetch = fg;
+    }
+  }
+  if (o.env !== undefined) {
+    if (Array.isArray(o.env)) {
+      grant.env = o.env.map(String);
+    } else if (o.env && typeof o.env === "object") {
+      const eo = o.env as Record<string, unknown>;
+      const allow = eo.allow ?? eo.allowlist;
+      if (Array.isArray(allow)) grant.env = allow.map(String);
     }
   }
   if (o.shell && typeof o.shell === "object" && !Array.isArray(o.shell)) {
@@ -379,8 +403,27 @@ export function buildAttenuatedCatalog(
       if (!hostCatalog.web.fetch.enabled) {
         throw new Error(`Capability grant error for '${depName}': host catalog disables web.fetch`);
       }
-      const requestedDomains =
-        grant.web.fetch === true ? [...hostCatalog.web.fetch.allowed_domains] : [...grant.web.fetch];
+      let requestedDomains: string[];
+      let requestedMethods: WebMethod[] = [...hostCatalog.web.fetch.allowed_methods];
+      if (grant.web.fetch === true) {
+        requestedDomains = [...hostCatalog.web.fetch.allowed_domains];
+      } else if (Array.isArray(grant.web.fetch)) {
+        requestedDomains = [...grant.web.fetch];
+      } else {
+        requestedDomains = grant.web.fetch.domains
+          ? [...grant.web.fetch.domains]
+          : [...hostCatalog.web.fetch.allowed_domains];
+        if (grant.web.fetch.methods) {
+          for (const m of grant.web.fetch.methods) {
+            if (!hostCatalog.web.fetch.allowed_methods.includes(m)) {
+              throw new Error(
+                `Capability grant error for '${depName}': web.fetch method '${m}' exceeds host allowed_methods`
+              );
+            }
+          }
+          requestedMethods = [...grant.web.fetch.methods];
+        }
+      }
       if (requestedDomains.length > 0) {
         for (const dom of requestedDomains) {
           if (dom === "*" && !hostCatalog.web.fetch.allowed_domains.includes("*")) {
@@ -403,9 +446,27 @@ export function buildAttenuatedCatalog(
           ...hostCatalog.web.fetch,
           enabled: true,
           allowed_domains: requestedDomains,
+          allowed_methods: requestedMethods,
         };
       }
     }
+  }
+
+  // Env allowlist (subset of host env allowlist if host defines one)
+  if (grant.env) {
+    if (hostCatalog.env) {
+      for (const k of grant.env) {
+        if (!hostCatalog.env.allow.includes(k)) {
+          throw new Error(
+            `Capability grant error for '${depName}': env variable '${k}' is not allowed by host [env].allow`
+          );
+        }
+      }
+    }
+    cat.env = { allow: [...grant.env] };
+  } else if (hostCatalog.env) {
+    // When host restricts [env], ungranted dependencies get empty env allowlist
+    cat.env = { allow: [] };
   }
 
   // Shell profiles

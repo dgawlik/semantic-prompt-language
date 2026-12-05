@@ -134,6 +134,42 @@ spl pack ./packages/text_clean -o dist/text_clean-1.2.3.splpkg
 spl publish ./packages/text_clean --registry ./my-registry
 spl publish ./packages/text_clean --registry https://registry.example.com`;
 
+const OPENAPI_IMPORT_CLI = `# Generate a typed SPL package from an OpenAPI 3.0 YAML or JSON spec
+# and wire [dependencies.<pkg>] + [web.fetch] grants into ./spl.toml & spl.lock
+spl import ./sabre-flightsearch-v1.yml --name sabre_flight_search
+
+# Optional overrides
+spl import ./api.json --name payments --out ./packages/payments --base-url https://api.sandbox.example.com`;
+
+const OPENAPI_USAGE_SPL = `module flight_deals;
+
+use sabre_flight_search::{ flight_search_post, FlightSearchRequest };
+
+// Optional record fields (field?: T) & tagged unions with switch narrowing
+pub type SingleLoc = { locationType: "Airport" | "City", locationCode: Str };
+pub type ListLoc = { locationType: "AirportList" | "CityList", locationCodes: List[Str] };
+pub type Loc = SingleLoc | ListLoc;
+
+pub async fn find_beach_deals(origin: Str, token: Str) -> List[Str] {
+  let today = str.slice(sys.iso_date(), 0, 10);
+  let req: FlightSearchRequest = #{
+    departureLocation: #{ locationType: "Airport", locationCode: origin },
+    departureDateRange: #{ fromDate: today, toDate: sys.date_add_days(today, 60) },
+    lengthsOfStay: [3, 5]
+  };
+
+  // Generated client merges Content-Type/Accept + custom Authorization headers in web.fetch
+  // Sensitive headers are redacted to "[REDACTED]" in traces while keeping strict replay deterministic
+  let res = await flight_search_post(req, #{
+    headers: #{ "Authorization": \`Bearer \${token}\` }
+  });
+  let data = res.data;
+  if !res.ok or data == null { return List[Str](); }
+  return data.offers
+    |> seq.filter((o) => (str.parse_float(o.totalPrice.amount) ?? 999999.0) <= 500.0)
+    |> seq.map((o) => o.id);
+}`;
+
 const BUILD_CLI = `# Transpile a package (with linked dependencies) into a standalone TypeScript npm package
 spl build . --target ts -o dist/ts
 # Emits: dist/ts/package.json, dist/ts/tsconfig.json, dist/ts/src/_spl_runtime.ts, dist/ts/src/index.ts, dist/ts/src/<mod>.ts
@@ -185,9 +221,19 @@ def top_order_ids(orders: list[Order], min_total: int) -> list[str]:
 
 const TRANSPILE_MAPPING_ROWS = [
   {
-    spl: "pub type Order = { id: Str, total: Int };",
-    ts: "export interface Order { id: string; total: number; }",
-    py: "class Order(TypedDict): id: str; total: int",
+    spl: "pub type Order = { id: Str, note?: Str };",
+    ts: "export interface Order { id: string; note?: string | null; }",
+    py: "class Order(TypedDict, total=False): id: str; note: str | None",
+  },
+  {
+    spl: "type Loc = SingleLoc | ListLoc;",
+    ts: "export type Loc = SingleLoc | ListLoc;",
+    py: "Loc = SingleLoc | ListLoc",
+  },
+  {
+    spl: "json.parse(body) as Resp",
+    ts: "_splDecodeJson<Resp>(json.parse(body), schema)",
+    py: "_spl_decode_json(_spl_json.parse(body), schema)",
   },
   {
     spl: "List[T], Map[Str, T], T?",
@@ -237,6 +283,10 @@ const CLI_REFERENCE_ROWS = [
   {
     cmd: "spl replay <file.spl> --trace trace.json --strict",
     desc: "Verify byte-identical normative trace offline (0 API calls) or recover from a WAL.",
+  },
+  {
+    cmd: "spl import <openapi.yml|json|url> [-n pkg] [-o dir]",
+    desc: "Generate a typed SPL package (models + web.fetch functions) from OpenAPI 3.0 and wire it into spl.toml.",
   },
   {
     cmd: "spl add <name[@ver]> [--path|--git|--registry]",
@@ -302,8 +352,9 @@ export default function DocsPage() {
               { href: "#workflows", label: "02 Runner & TOML" },
               { href: "#packaging", label: "03 Packaging & Audit" },
               { href: "#registry", label: "04 Package Manager" },
-              { href: "#transpilation", label: "05 TS & Python Build" },
-              { href: "#cli", label: "06 CLI Reference" },
+              { href: "#openapi", label: "05 OpenAPI & HTTP" },
+              { href: "#transpilation", label: "06 TS & Python Build" },
+              { href: "#cli", label: "07 CLI Reference" },
             ].map((item) => (
               <a
                 key={item.href}
@@ -450,11 +501,45 @@ export default function DocsPage() {
         </div>
       </section>
 
-      {/* 05 Dual-Target Transpilation */}
-      <section id="transpilation" className="mx-auto max-w-6xl px-6 py-14">
+      {/* 05 OpenAPI 3.0 Import & Authenticated REST APIs */}
+      <section id="openapi" className="mx-auto max-w-6xl px-6 py-14">
         <div className="mb-6 border-b border-neutral-200 pb-4">
           <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
-            05 / Dual-Target Transpilation
+            05 / OpenAPI 3.0 &amp; Authenticated REST APIs
+          </div>
+          <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">
+            Generate SPL Packages with <code className="text-red-600">spl import</code> &amp;{" "}
+            <code className="text-red-600">web.fetch</code> Headers
+          </h2>
+          <p className="mt-2 max-w-3xl text-sm text-neutral-600">
+            Import any OpenAPI 3.0 YAML or JSON specification into a statically checked SPL package (
+            <code className="font-semibold text-neutral-950">pub type</code> models with optional{" "}
+            <code className="font-semibold text-neutral-950">field?: T</code> keys and{" "}
+            <code className="font-semibold text-neutral-950">pub async fn</code> endpoints over{" "}
+            <code className="font-semibold text-neutral-950">web.fetch</code>). Packages are wired into{" "}
+            <code className="font-semibold text-neutral-950">spl.toml</code> with attenuated{" "}
+            <code className="font-semibold text-neutral-950">[dependencies.&lt;pkg&gt;.grant.web.fetch]</code> domain &amp;
+            method grants, automatic <code className="font-semibold text-neutral-950">Authorization</code> header
+            redaction in traces, permissive <code className="font-semibold text-neutral-950">Json as T</code> decoding,
+            and REST helpers (<code className="font-semibold text-neutral-950">str.base64_encode</code>,{" "}
+            <code className="font-semibold text-neutral-950">str.url_encode</code>,{" "}
+            <code className="font-semibold text-neutral-950">str.parse_float</code>,{" "}
+            <code className="font-semibold text-neutral-950">json.strip_nulls</code>,{" "}
+            <code className="font-semibold text-neutral-950">sys.date_add_days</code>).
+          </p>
+        </div>
+
+        <CodeBlock code={OPENAPI_IMPORT_CLI} language="bash" title="1. Import OpenAPI 3.0 Spec into an SPL Package" />
+        <div className="mt-5">
+          <CodeBlock code={OPENAPI_USAGE_SPL} language="spl" title="2. Call Imported Client Functions with Auth Headers" showLineNumbers />
+        </div>
+      </section>
+
+      {/* 06 Dual-Target Transpilation */}
+      <section id="transpilation" className="border-t border-neutral-950 bg-white mx-auto max-w-6xl px-6 py-14">
+        <div className="mb-6 border-b border-neutral-200 pb-4">
+          <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
+            06 / Dual-Target Transpilation
           </div>
           <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">
             Compile SPL to Standalone TypeScript &amp; Python (<code className="text-red-600">spl build</code>)
@@ -504,15 +589,15 @@ export default function DocsPage() {
         </div>
       </section>
 
-      {/* 06 Full CLI Reference */}
+      {/* 07 Full CLI Reference */}
       <section id="cli" className="border-t border-neutral-950 bg-neutral-50 py-14">
         <div className="mx-auto max-w-6xl px-6">
           <div className="mb-6 flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
             <div>
               <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
-                06 / CLI Reference
+                07 / CLI Reference
               </div>
-              <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">All 14 SPL Commands</h2>
+              <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">All 15 SPL Commands</h2>
             </div>
             <Link
               href="/playground"

@@ -33,6 +33,7 @@ import {
   makeNullable,
   makeRecord,
   makeStrUnion,
+  findTaggedUnionDiscriminator,
   splTypeToJsonSchema,
 } from "./types.js";
 
@@ -100,7 +101,11 @@ function resolveTypeAstToSplType(t: TypeAst, aliases: Map<string, TypeAst>, seen
       return makeMap(resolveTypeAstToSplType(t.value, aliases, seen));
     case "t_record":
       return makeRecord(
-        t.fields.map((f) => ({ name: f.name, type: resolveTypeAstToSplType(f.type, aliases, seen) }))
+        t.fields.map((f) =>
+          f.optional
+            ? { name: f.name, type: resolveTypeAstToSplType(f.type, aliases, seen), optional: true }
+            : { name: f.name, type: resolveTypeAstToSplType(f.type, aliases, seen) }
+        )
       );
     case "t_nullable":
       return makeNullable(resolveTypeAstToSplType(t.inner, aliases, seen));
@@ -110,6 +115,28 @@ function resolveTypeAstToSplType(t: TypeAst, aliases: Map<string, TypeAst>, seen
           t.members.map((m) => (m as Extract<TypeAst, { kind: "t_str_lit" }>).value)
         );
       }
+      let hasNull = false;
+      const recs: Array<Extract<SplType, { kind: "record" }>> = [];
+      let allRecs = true;
+      for (const m of t.members) {
+        if (m.kind === "t_prim" && m.name === "null") {
+          hasNull = true;
+          continue;
+        }
+        const rm = resolveTypeAstToSplType(m, aliases, seen);
+        if (rm.kind === "record") {
+          recs.push(rm);
+        } else if (rm.kind === "tagged_union") {
+          for (const v of rm.variants) recs.push(v.record);
+        } else {
+          allRecs = false;
+          break;
+        }
+      }
+      if (allRecs && recs.length >= 2) {
+        const tu = findTaggedUnionDiscriminator(recs);
+        if (tu) return hasNull ? makeNullable(tu) : tu;
+      }
       return T_JSON;
     }
   }
@@ -118,7 +145,14 @@ function resolveTypeAstToSplType(t: TypeAst, aliases: Map<string, TypeAst>, seen
 function getStructuredAskSchema(t: TypeAst, aliases: Map<string, TypeAst>): JsonSchema | null {
   const splType = resolveTypeAstToSplType(t, aliases);
   if (splType.kind === "string") return null; // plain text
-  return splTypeToJsonSchema(splType);
+  const res = splTypeToJsonSchema(splType, { strict: false });
+  return res.ok ? res.schema : null;
+}
+
+function getJsonDecodeSchema(t: TypeAst, aliases: Map<string, TypeAst>): JsonSchema | null {
+  const splType = resolveTypeAstToSplType(t, aliases);
+  const res = splTypeToJsonSchema(splType, { strict: false, forJsonDecode: true });
+  return res.ok ? res.schema : null;
 }
 
 function describeTryOptLabel(expr: Expr): string {
@@ -351,7 +385,9 @@ function tsType(t: TypeAst): string {
     case "t_map":
       return `Record<string, ${tsType(t.value)}>`;
     case "t_record":
-      return `{ ${t.fields.map((f) => `${f.name}: ${tsType(f.type)}`).join("; ")} }`;
+      return `{ ${t.fields
+        .map((f) => `${f.name}${f.optional ? "?" : ""}: ${tsType(f.type)}${f.optional ? " | null" : ""}`)
+        .join("; ")} }`;
     case "t_nullable":
       return `${tsType(t.inner)} | null`;
     case "t_union":
@@ -402,7 +438,10 @@ function tsExpr(expr: Expr, typeAliases: Map<string, TypeAst>): string {
     case "unary":
       return `(${expr.op}${tsExpr(expr.operand, typeAliases)})`;
     case "binary": {
-      const op = expr.op === "==" ? "===" : expr.op === "!=" ? "!==" : expr.op;
+      const isNullCmp =
+        (expr.op === "==" || expr.op === "!=") &&
+        (expr.left.kind === "lit_null" || expr.right.kind === "lit_null");
+      const op = isNullCmp ? expr.op : expr.op === "==" ? "===" : expr.op === "!=" ? "!==" : expr.op;
       return `(${tsExpr(expr.left, typeAliases)} ${op} ${tsExpr(expr.right, typeAliases)})`;
     }
     case "range":
@@ -422,6 +461,10 @@ function tsExpr(expr: Expr, typeAliases: Map<string, TypeAst>): string {
       if (expr.targetTypeAst.kind === "t_prim" && expr.targetTypeAst.name === "int") {
         return `Math.trunc(${tsExpr(expr.expr, typeAliases)})`;
       }
+      const decodeSchema = getJsonDecodeSchema(expr.targetTypeAst, typeAliases);
+      if (decodeSchema && expr.targetTypeAst.kind !== "t_prim") {
+        return `_splDecodeJson<${tsType(expr.targetTypeAst)}>(${tsExpr(expr.expr, typeAliases)}, ${JSON.stringify(decodeSchema)})`;
+      }
       return `(${tsExpr(expr.expr, typeAliases)} as ${tsType(expr.targetTypeAst)})`;
     }
     case "try_opt": {
@@ -431,8 +474,15 @@ function tsExpr(expr: Expr, typeAliases: Map<string, TypeAst>): string {
       }
       return `_splTryOpt(() => ${tsExpr(expr.expr, typeAliases)}, ${label})`;
     }
-    case "prop_access":
-      return `${tsExpr(expr.object, typeAliases)}${expr.optional ? "?." : "."}${expr.property}`;
+    case "prop_access": {
+      if (!expr.optional && expr.object.kind === "var_ref" && BUILTIN_NAMESPACES.has(expr.object.name)) {
+        return `${expr.object.name}.${expr.property}`;
+      }
+      if (expr.optional) {
+        return `(${tsExpr(expr.object, typeAliases)}?.${expr.property} ?? null)`;
+      }
+      return `_splProp(${tsExpr(expr.object, typeAliases)}.${expr.property})`;
+    }
     case "index_access":
       return `${tsExpr(expr.object, typeAliases)}${expr.optional ? "?.[" : "["}${tsExpr(expr.index, typeAliases)}]`;
     case "call":
@@ -548,7 +598,7 @@ export function transpileToTypeScript(ast: ProgramAst, opts: TranspileOptions = 
   const runtimeImport = opts.runtimeImport === undefined ? "./_spl_runtime.js" : opts.runtimeImport;
 
   if (runtimeImport) {
-    const imports = ["_splRange", "_splTryOpt", "_splTryOptAsync", "seq", "list", "rec", "map", "str", "json", "math", "sys", "len", "log"];
+    const imports = ["_splDecodeJson", "_splProp", "_splRange", "_splTryOpt", "_splTryOptAsync", "seq", "list", "rec", "map", "str", "json", "math", "sys", "len", "log"];
     if (hasEffects) imports.push("configureSplHost", "getSplHost", "setSplHost");
     lines.push(`import { ${imports.join(", ")} } from ${JSON.stringify(runtimeImport)};`);
     if (hasEffects) {
@@ -572,7 +622,7 @@ export function transpileToTypeScript(ast: ProgramAst, opts: TranspileOptions = 
     if (td.typeAst.kind === "t_record") {
       lines.push(`${exp}interface ${td.name} {`);
       for (const f of td.typeAst.fields) {
-        lines.push(`  ${f.name}: ${tsType(f.type)};`);
+        lines.push(`  ${f.name}${f.optional ? "?" : ""}: ${tsType(f.type)}${f.optional ? " | null" : ""};`);
       }
       lines.push("}");
     } else {
@@ -744,6 +794,10 @@ function pyExpr(expr: Expr, typeAliases: Map<string, TypeAst>): string {
       if (expr.targetTypeAst.kind === "t_prim" && expr.targetTypeAst.name === "int") {
         return `int(${pyExpr(expr.expr, typeAliases)})`;
       }
+      const decodeSchema = getJsonDecodeSchema(expr.targetTypeAst, typeAliases);
+      if (decodeSchema && expr.targetTypeAst.kind !== "t_prim") {
+        return `_spl_decode_json(${pyExpr(expr.expr, typeAliases)}, _spl_json.parse(${JSON.stringify(JSON.stringify(decodeSchema))}))`;
+      }
       return pyExpr(expr.expr, typeAliases);
     }
     case "try_opt": {
@@ -899,6 +953,7 @@ export function transpileToPython(ast: ProgramAst, opts: TranspileOptions = {}):
   if (runtimeImport) {
     const imports = [
       "_spl_coalesce",
+      "_spl_decode_json",
       "_spl_get",
       "_spl_json",
       "_spl_len",
@@ -932,12 +987,13 @@ export function transpileToPython(ast: ProgramAst, opts: TranspileOptions = {}):
 
   for (const td of ast.types) {
     if (td.typeAst.kind === "t_record") {
-      lines.push(`class ${td.name}(TypedDict):`);
+      const hasOptional = td.typeAst.fields.some((f) => f.optional);
+      lines.push(hasOptional ? `class ${td.name}(TypedDict, total=False):` : `class ${td.name}(TypedDict):`);
       if (td.typeAst.fields.length === 0) {
         lines.push("    pass");
       } else {
         for (const f of td.typeAst.fields) {
-          lines.push(`    ${f.name}: ${pyType(f.type)}`);
+          lines.push(`    ${f.name}: ${pyType(f.type)}${f.optional ? " | None" : ""}`);
         }
       }
     } else {

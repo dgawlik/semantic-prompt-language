@@ -6,6 +6,7 @@ import {
   FnDecl,
   JsonSchema,
   ProgramAst,
+  RecordField,
   Span,
   SplCompileError,
   SplDiagnostic,
@@ -26,6 +27,7 @@ import {
   T_WEB_SEARCH_RESULT,
   TypeAst,
   canonicalTypeString,
+  findTaggedUnionDiscriminator,
   isAssignable,
   makeFnType,
   makeList,
@@ -33,6 +35,7 @@ import {
   makeNullable,
   makeRecord,
   makeStrUnion,
+  makeTaggedUnion,
   splTypeToJsonSchema,
   typesEqual,
 } from "./types.js";
@@ -357,7 +360,7 @@ class Checker {
     return resolved;
   }
 
-  private resolveTypeAst(ast: TypeAst): SplType {
+  private resolveTypeAst(ast: TypeAst, opts?: { allowSingleStrLit?: boolean }): SplType {
     switch (ast.kind) {
       case "t_prim":
         switch (ast.name) {
@@ -381,6 +384,9 @@ class Checker {
       case "t_named":
         return this.resolveNamedType(ast.name, ast.span);
       case "t_str_lit":
+        if (opts?.allowSingleStrLit) {
+          return makeStrUnion([ast.value]);
+        }
         this.err(
           "E_INVALID_UNION",
           "Standalone string literal type requires a closed union of at least 2 distinct string literals",
@@ -399,21 +405,21 @@ class Checker {
       }
       case "t_record": {
         const seen = new Set<string>();
-        const fields: Array<{ name: string; type: SplType }> = [];
+        const fields: RecordField[] = [];
         for (const f of ast.fields) {
           if (seen.has(f.name)) {
             this.err("E_DUPLICATE_FIELD", `Duplicate record field '${f.name}'`, f.span);
             continue;
           }
           seen.add(f.name);
-          const ft = this.resolveTypeAst(f.type);
+          const ft = this.resolveTypeAst(f.type, { allowSingleStrLit: true });
           if (ft.kind === "void") this.err("E_INVALID_TYPE", `Record field '${f.name}' cannot be void`, f.span);
-          fields.push({ name: f.name, type: ft });
+          fields.push(f.optional ? { name: f.name, type: ft, optional: true } : { name: f.name, type: ft });
         }
         return makeRecord(fields);
       }
       case "t_nullable": {
-        const inner = this.resolveTypeAst(ast.inner);
+        const inner = this.resolveTypeAst(ast.inner, opts);
         if (inner.kind === "void") {
           this.err("E_INVALID_TYPE", "void? is not valid", ast.span);
           return T_VOID;
@@ -421,8 +427,7 @@ class Checker {
         return makeNullable(inner);
       }
       case "t_union": {
-        // §4.1: Only valid for closed string literal unions (>=2 distinct literals, optionally nullable)
-        // OR T | null (nullable sugar)
+        // Closed string literal unions, T | null, or discriminated tagged record unions
         let hasNull = false;
         const strLits: string[] = [];
         const otherTypes: TypeAst[] = [];
@@ -435,6 +440,9 @@ class Checker {
           } else if (m.kind === "t_nullable" && m.inner.kind === "t_str_lit") {
             hasNull = true;
             strLits.push(m.inner.value);
+          } else if (m.kind === "t_nullable") {
+            hasNull = true;
+            otherTypes.push(m.inner);
           } else {
             otherTypes.push(m);
           }
@@ -442,7 +450,7 @@ class Checker {
 
         if (otherTypes.length === 0 && strLits.length > 0) {
           const uniq = Array.from(new Set(strLits));
-          if (uniq.length < 2) {
+          if (uniq.length < 2 && !opts?.allowSingleStrLit) {
             this.err("E_INVALID_UNION", "String literal union must have at least 2 distinct literals", ast.span);
             return hasNull ? makeNullable(T_STRING) : T_STRING;
           }
@@ -450,12 +458,39 @@ class Checker {
           return hasNull ? makeNullable(u) : u;
         }
         if (strLits.length === 0 && hasNull && otherTypes.length === 1) {
-          const inner = this.resolveTypeAst(otherTypes[0]);
+          const inner = this.resolveTypeAst(otherTypes[0], opts);
           return makeNullable(inner);
+        }
+        if (strLits.length === 0 && otherTypes.length >= 2) {
+          const records: Array<Extract<SplType, { kind: "record" }>> = [];
+          let allRecs = true;
+          for (const ot of otherTypes) {
+            const rt = this.resolveTypeAst(ot);
+            if (rt.kind === "record") {
+              records.push(rt);
+            } else if (rt.kind === "tagged_union") {
+              for (const v of rt.variants) records.push(v.record);
+            } else {
+              allRecs = false;
+              break;
+            }
+          }
+          if (allRecs && records.length >= 2) {
+            const tu = findTaggedUnionDiscriminator(records);
+            if (tu) {
+              return hasNull ? makeNullable(tu) : tu;
+            }
+            this.err(
+              "E_INVALID_UNION",
+              "Record union must share a common required discriminator field with disjoint string literal tags",
+              ast.span
+            );
+            return T_JSON;
+          }
         }
         this.err(
           "E_INVALID_UNION",
-          "General union types are not supported in SPL v5; only closed string literal unions or T | null are allowed",
+          "General union types are not supported in SPL v5; only closed string literal unions, tagged record unions, or T | null are allowed",
           ast.span
         );
         return T_JSON;
@@ -691,16 +726,21 @@ class Checker {
           this.err("E_TYPE_MISMATCH", "if condition must be bool", stmt.cond.span, "bool", canonicalTypeString(condType));
         }
 
-        // §4.4 Flow-sensitive nullability narrowing
-        const narrow = this.extractNullCheck(stmt.cond, scope);
+        // §4.4 Flow-sensitive nullability & tagged-union discriminator narrowing (including `and` / `or` compounds)
+        const thenNullNarrows = this.collectAndNotNullChecks(stmt.cond, scope);
+        const elseNullNarrows = this.collectOrIsNullChecks(stmt.cond, scope);
+        const tagNarrow = this.extractTagCheck(stmt.cond, scope);
         const thenScope = new Scope(scope);
         const elseScope = new Scope(scope);
-        if (narrow) {
-          if (narrow.isNotNull) {
-            thenScope.narrowed.set(narrow.name, narrow.nonNullType);
-          } else {
-            elseScope.narrowed.set(narrow.name, narrow.nonNullType);
-          }
+        for (const n of thenNullNarrows) {
+          thenScope.narrowed.set(n.name, n.nonNullType);
+        }
+        for (const n of elseNullNarrows) {
+          elseScope.narrowed.set(n.name, n.nonNullType);
+        }
+        if (tagNarrow) {
+          if (tagNarrow.thenType) thenScope.narrowed.set(tagNarrow.name, tagNarrow.thenType);
+          if (tagNarrow.elseType) elseScope.narrowed.set(tagNarrow.name, tagNarrow.elseType);
         }
 
         const thenTerm = this.checkBlock(stmt.thenBlock, thenScope, false);
@@ -711,9 +751,16 @@ class Checker {
           } else {
             elseTerm = this.checkBlock(stmt.elseBranch, elseScope, false);
           }
-        } else if (narrow && !narrow.isNotNull && thenTerm) {
-          // Early exit narrowing: `if (x == null) { return ...; }` narrows x in remaining block!
-          scope.narrowed.set(narrow.name, narrow.nonNullType);
+        } else {
+          if (thenTerm) {
+            // Early exit narrowing: `if x == null { return ...; }` or `if !ok or x == null { return ...; }`
+            for (const n of elseNullNarrows) {
+              scope.narrowed.set(n.name, n.nonNullType);
+            }
+          }
+          if (tagNarrow && tagNarrow.elseType && thenTerm) {
+            scope.narrowed.set(tagNarrow.name, tagNarrow.elseType);
+          }
         }
 
         return thenTerm && elseTerm;
@@ -734,15 +781,23 @@ class Checker {
           );
         }
 
+        const switchTagTarget = this.extractSwitchTagTarget(stmt.discriminant, scope);
+
         const seen = new Set<string>();
+        const coveredTags = new Set<string>();
         let allCasesTerminate = stmt.cases.length > 0;
         for (const c of stmt.cases) {
+          const caseTags: string[] = [];
           for (const lit of c.literals) {
             const key = `${lit.kind}:${String(lit.value)}`;
             if (seen.has(key)) {
               this.err("E_DUPLICATE_CASE", `Duplicate switch case literal '${String(lit.value)}'`, lit.span);
             }
             seen.add(key);
+            if (lit.kind === "string") {
+              caseTags.push(lit.value);
+              coveredTags.add(lit.value);
+            }
 
             if (discType.kind === "bool" && lit.kind !== "bool") {
               this.err("E_TYPE_MISMATCH", "Expected bool case literal", lit.span, "bool", lit.kind);
@@ -760,13 +815,26 @@ class Checker {
               }
             }
           }
-          const bodyTerm = this.checkBlock(c.body, scope, true);
+          const caseScope = new Scope(scope);
+          if (switchTagTarget && caseTags.length > 0) {
+            const narrowed = this.narrowTaggedUnionByTags(switchTagTarget.union, caseTags);
+            if (narrowed) caseScope.narrowed.set(switchTagTarget.name, narrowed);
+          }
+          const bodyTerm = this.checkBlock(c.body, caseScope, false);
           if (!bodyTerm) allCasesTerminate = false;
         }
 
         let defaultTerm = false;
         if (stmt.defaultBlock) {
-          defaultTerm = this.checkBlock(stmt.defaultBlock, scope, true);
+          const defaultScope = new Scope(scope);
+          if (switchTagTarget) {
+            const remaining = switchTagTarget.union.variants
+              .flatMap((v) => v.tags)
+              .filter((t) => !coveredTags.has(t));
+            const narrowed = this.narrowTaggedUnionByTags(switchTagTarget.union, remaining);
+            if (narrowed) defaultScope.narrowed.set(switchTagTarget.name, narrowed);
+          }
+          defaultTerm = this.checkBlock(stmt.defaultBlock, defaultScope, false);
         }
 
         // §4.5 Exhaustiveness for bool and str_union
@@ -981,6 +1049,90 @@ class Checker {
     };
   }
 
+  private collectAndNotNullChecks(
+    cond: Expr,
+    scope: Scope
+  ): Array<{ name: string; nonNullType: SplType }> {
+    const out: Array<{ name: string; nonNullType: SplType }> = [];
+    const single = this.extractNullCheck(cond, scope);
+    if (single && single.isNotNull) {
+      out.push({ name: single.name, nonNullType: single.nonNullType });
+      return out;
+    }
+    if (cond.kind === "binary" && cond.op === "&&") {
+      out.push(...this.collectAndNotNullChecks(cond.left, scope));
+      out.push(...this.collectAndNotNullChecks(cond.right, scope));
+    }
+    return out;
+  }
+
+  private collectOrIsNullChecks(
+    cond: Expr,
+    scope: Scope
+  ): Array<{ name: string; nonNullType: SplType }> {
+    const out: Array<{ name: string; nonNullType: SplType }> = [];
+    const single = this.extractNullCheck(cond, scope);
+    if (single && !single.isNotNull) {
+      out.push({ name: single.name, nonNullType: single.nonNullType });
+      return out;
+    }
+    if (cond.kind === "binary" && cond.op === "||") {
+      out.push(...this.collectOrIsNullChecks(cond.left, scope));
+      out.push(...this.collectOrIsNullChecks(cond.right, scope));
+    }
+    return out;
+  }
+
+  private narrowTaggedUnionByTags(
+    union: Extract<SplType, { kind: "tagged_union" }>,
+    tags: string[]
+  ): SplType | null {
+    const tagSet = new Set(tags);
+    const matched = union.variants.filter((v) => v.tags.some((t) => tagSet.has(t)));
+    if (matched.length === 0) return null;
+    if (matched.length === 1) return matched[0].record;
+    return makeTaggedUnion(union.tagField, matched);
+  }
+
+  private extractSwitchTagTarget(
+    disc: Expr,
+    scope: Scope
+  ): { name: string; union: Extract<SplType, { kind: "tagged_union" }> } | null {
+    if (disc.kind !== "prop_access" || disc.optional || disc.object.kind !== "var_ref") return null;
+    const varName = disc.object.name;
+    const binding = scope.lookup(varName);
+    if (!binding || binding.kind === "state" || (binding.kind === "local" && binding.mutable)) return null;
+    const curType = scope.lookupNarrowed(varName) ?? binding.type;
+    if (curType.kind !== "tagged_union" || curType.tagField !== disc.property) return null;
+    return { name: varName, union: curType };
+  }
+
+  private extractTagCheck(
+    cond: Expr,
+    scope: Scope
+  ): { name: string; thenType?: SplType; elseType?: SplType } | null {
+    if (cond.kind !== "binary" || (cond.op !== "==" && cond.op !== "!=")) return null;
+    let propExpr: Extract<Expr, { kind: "prop_access" }> | null = null;
+    let tagLit: string | null = null;
+    if (cond.left.kind === "prop_access" && cond.right.kind === "lit_string") {
+      propExpr = cond.left;
+      tagLit = cond.right.value;
+    } else if (cond.right.kind === "prop_access" && cond.left.kind === "lit_string") {
+      propExpr = cond.right;
+      tagLit = cond.left.value;
+    }
+    if (!propExpr || tagLit === null) return null;
+    const target = this.extractSwitchTagTarget(propExpr, scope);
+    if (!target) return null;
+    const matched = this.narrowTaggedUnionByTags(target.union, [tagLit]);
+    const otherTags = target.union.variants.flatMap((v) => v.tags).filter((t) => t !== tagLit);
+    const unmatched = this.narrowTaggedUnionByTags(target.union, otherTags);
+    if (cond.op === "==") {
+      return { name: target.name, thenType: matched ?? undefined, elseType: unmatched ?? undefined };
+    }
+    return { name: target.name, thenType: unmatched ?? undefined, elseType: matched ?? undefined };
+  }
+
   private isExprAssignable(expr: Expr, from: SplType, to: SplType): boolean {
     if (isAssignable(from, to)) return true;
     // Contextual string literal -> str_union or str_union?
@@ -1142,12 +1294,25 @@ class Checker {
           return finish(makeRecord([]));
         }
 
-        const expectedFieldMap = new Map<string, SplType>();
+        let targetRec: Extract<SplType, { kind: "record" }> | undefined;
         if (unwrapExp?.kind === "record") {
-          for (const f of unwrapExp.fields) expectedFieldMap.set(f.name, f.type);
+          targetRec = unwrapExp;
+        } else if (unwrapExp?.kind === "tagged_union") {
+          const tagEntry = expr.entries.find((e) => e.key === unwrapExp.tagField);
+          if (tagEntry && tagEntry.value.kind === "lit_string") {
+            const v = unwrapExp.variants.find((vr) => vr.tags.includes((tagEntry.value as Extract<Expr, { kind: "lit_string" }>).value));
+            if (v) targetRec = v.record;
+          }
         }
 
-        const fields: Array<{ name: string; type: SplType }> = [];
+        const expectedFieldMap = new Map<string, SplType>();
+        if (targetRec) {
+          for (const f of targetRec.fields) {
+            expectedFieldMap.set(f.name, f.optional ? makeNullable(f.type) : f.type);
+          }
+        }
+
+        const fields: RecordField[] = [];
         for (const e of expr.entries) {
           const ef = expectedFieldMap.get(e.key);
           const fieldExpected = ef ?? (unwrapExp?.kind === "json" ? T_JSON : undefined);
@@ -1233,7 +1398,25 @@ class Checker {
 
         if (expr.op === "&&" || expr.op === "||") {
           const lt = this.checkExpr(expr.left, scope, T_BOOL);
-          const rt = this.checkExpr(expr.right, scope, T_BOOL);
+          let rhsScope = scope;
+          if (expr.op === "&&") {
+            const narrows = this.collectAndNotNullChecks(expr.left, scope);
+            const tagNarrow = this.extractTagCheck(expr.left, scope);
+            if (narrows.length > 0 || tagNarrow?.thenType) {
+              rhsScope = new Scope(scope);
+              for (const n of narrows) rhsScope.narrowed.set(n.name, n.nonNullType);
+              if (tagNarrow?.thenType) rhsScope.narrowed.set(tagNarrow.name, tagNarrow.thenType);
+            }
+          } else {
+            const narrows = this.collectOrIsNullChecks(expr.left, scope);
+            const tagNarrow = this.extractTagCheck(expr.left, scope);
+            if (narrows.length > 0 || tagNarrow?.elseType) {
+              rhsScope = new Scope(scope);
+              for (const n of narrows) rhsScope.narrowed.set(n.name, n.nonNullType);
+              if (tagNarrow?.elseType) rhsScope.narrowed.set(tagNarrow.name, tagNarrow.elseType);
+            }
+          }
+          const rt = this.checkExpr(expr.right, rhsScope, T_BOOL);
           if (lt.kind !== "bool" || rt.kind !== "bool") {
             this.err("E_TYPE_MISMATCH", `Operator '${expr.op}' requires bool operands`, expr.span);
           }
@@ -1391,7 +1574,7 @@ class Checker {
           return finish(T_INT, { castKind: "f2i" });
         }
         if (src.kind === "json") {
-          const schemaRes = splTypeToJsonSchema(target, { strict: false });
+          const schemaRes = splTypeToJsonSchema(target, { strict: false, forJsonDecode: true });
           if (!schemaRes.ok) {
             this.err("E_INVALID_CAST", schemaRes.reason, expr.span);
             return finish(target, { castKind: "noop" });
@@ -1582,9 +1765,9 @@ class Checker {
               expr.args[1],
               scope,
               {
-                method: makeStrUnion(["GET", "HEAD", "POST"]),
-                headers: makeMap(T_STRING),
-                body: T_STRING,
+                method: makeStrUnion(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]),
+                headers: makeNullable(makeMap(T_STRING)),
+                body: makeNullable(T_STRING),
               },
               "web.fetch opts"
             );
@@ -1806,6 +1989,33 @@ class Checker {
     if (objType.kind === "error") {
       return this.lookupFieldType(T_ERROR_RECORD, prop, span);
     }
+    if (objType.kind === "tagged_union") {
+      if (prop === objType.tagField) {
+        return makeStrUnion(objType.variants.flatMap((v) => v.tags));
+      }
+      const fieldTypes: SplType[] = [];
+      for (const v of objType.variants) {
+        const f = v.record.fields.find((x) => x.name === prop);
+        if (!f) {
+          this.err(
+            "E_UNKNOWN_FIELD",
+            `Tagged union field '.${prop}' is not present on all variants; narrow via 'switch x.${objType.tagField}' or 'if x.${objType.tagField} == ...'`,
+            span
+          );
+          return T_JSON;
+        }
+        fieldTypes.push(f.optional ? makeNullable(f.type) : f.type);
+      }
+      if (fieldTypes.every((ft) => typesEqual(ft, fieldTypes[0]))) {
+        return fieldTypes[0];
+      }
+      this.err(
+        "E_TYPE_MISMATCH",
+        `Tagged union field '.${prop}' has differing types across variants; narrow via 'switch x.${objType.tagField}'`,
+        span
+      );
+      return T_JSON;
+    }
     if (objType.kind !== "record") {
       this.err("E_TYPE_MISMATCH", `Cannot access property '.${prop}' on type '${canonicalTypeString(objType)}'`, span);
       return T_JSON;
@@ -1815,7 +2025,7 @@ class Checker {
       this.err("E_UNKNOWN_FIELD", `Record type '${canonicalTypeString(objType)}' has no field '${prop}'`, span);
       return T_JSON;
     }
-    return f.type;
+    return f.optional ? makeNullable(f.type) : f.type;
   }
 
   private checkIndexTarget(objType: SplType, idxType: SplType, span: Span): SplType {
@@ -1984,8 +2194,17 @@ class Checker {
       case "str.trim":
       case "str.lower":
       case "str.upper":
+      case "str.base64_encode":
+      case "str.base64_decode":
+      case "str.url_encode":
         checkArgs([T_STRING]);
         return finish(T_STRING, { builtinId: id });
+      case "str.parse_float":
+        checkArgs([T_STRING]);
+        return finish(makeNullable(T_FLOAT), { builtinId: id });
+      case "str.parse_int":
+        checkArgs([T_STRING]);
+        return finish(makeNullable(T_INT), { builtinId: id });
       case "str.contains":
       case "str.starts_with":
       case "str.ends_with":
@@ -2578,9 +2797,32 @@ class Checker {
         checkArgs([]);
         return finish(T_STRING, { builtinId: id });
       }
+      case "sys.date_add_days": {
+        checkArgs([T_STRING, T_INT]);
+        return finish(T_STRING, { builtinId: id });
+      }
       case "sys.env": {
         if (this.pureMode) this.err("E_IMPURE_INIT", "sys.env() is forbidden in state/input initializers", span);
         checkArgs([T_STRING]);
+        if (this.catalog.env) {
+          const allowed = this.catalog.env.allow;
+          if (args[0]?.kind === "lit_string") {
+            const key = args[0].value;
+            if (!allowed.includes(key)) {
+              this.err(
+                "E_CAPABILITY_DENIED",
+                `Environment variable '${key}' is not in catalog [env].allow`,
+                args[0].span
+              );
+            } else {
+              this.capabilities.add(`env:${key}`);
+            }
+          } else if (allowed.length === 0) {
+            this.err("E_CAPABILITY_DENIED", "Catalog [env].allow is empty; sys.env is denied", span);
+          } else {
+            this.capabilities.add("env:*");
+          }
+        }
         return finish(makeNullable(T_STRING), { builtinId: id });
       }
       case "sys.sleep_ms": {
@@ -2595,12 +2837,22 @@ class Checker {
       }
       case "sys.http_req": {
         if (this.pureMode) this.err("E_IMPURE_INIT", "sys.http_req() is forbidden in state/input initializers", span);
+        if (!this.currentFnIsAsync) {
+          this.err("E_ASYNC_CALL_IN_SYNC", "sys.http_req() must be called inside an 'async fn' with 'await'", span);
+        } else if (!this.inAwaitExpr) {
+          this.err("E_MISSING_AWAIT", "sys.http_req() must be called with 'await'", span);
+        }
         if (!this.catalog.web.fetch.enabled) {
           this.err("E_UNKNOWN_CAPABILITY", "sys.http_req requires web.fetch enabled in Signature Catalog", span);
         } else {
           this.capabilities.add("web:fetch");
         }
-        checkArgs([makeStrUnion(["GET", "HEAD", "POST"]), T_STRING, makeMap(T_STRING), makeNullable(T_STRING)]);
+        checkArgs([
+          makeStrUnion(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]),
+          T_STRING,
+          makeNullable(makeMap(T_STRING)),
+          makeNullable(T_STRING),
+        ]);
         return finish(T_WEB_FETCH_RESPONSE, { builtinId: id });
       }
 
@@ -2612,6 +2864,15 @@ class Checker {
         const vt = this.checkExpr(args[0], scope);
         if (vt.kind === "void") this.err("E_TYPE_MISMATCH", "Cannot json.stringify a void value", args[0].span);
         return finish(T_STRING, { builtinId: id });
+      }
+      case "json.strip_nulls": {
+        if (args.length !== 1) {
+          this.err("E_ARITY", "json.strip_nulls expects 1 argument", span);
+          return finish(T_JSON, { builtinId: id });
+        }
+        const vt = this.checkExpr(args[0], scope);
+        if (vt.kind === "void") this.err("E_TYPE_MISMATCH", "Cannot json.strip_nulls on a void value", args[0].span);
+        return finish(T_JSON, { builtinId: id });
       }
       case "json.parse":
         checkArgs([T_STRING]);

@@ -34,6 +34,17 @@ export class SplCompileError extends Error {
 
 // --- Static Type Representation ---
 
+export interface RecordField {
+  name: string;
+  type: SplType;
+  optional?: boolean;
+}
+
+export interface TaggedUnionVariant {
+  tags: string[];
+  record: Extract<SplType, { kind: "record" }>;
+}
+
 export type SplType =
   | { kind: "null" }
   | { kind: "bool" }
@@ -45,8 +56,9 @@ export type SplType =
   | { kind: "error" }
   | { kind: "list"; elem: SplType }
   | { kind: "map"; value: SplType }
-  | { kind: "record"; fields: Array<{ name: string; type: SplType }> }
+  | { kind: "record"; fields: RecordField[] }
   | { kind: "str_union"; literals: string[] }
+  | { kind: "tagged_union"; tagField: string; variants: TaggedUnionVariant[] }
   | { kind: "nullable"; inner: SplType }
   | { kind: "fn"; params: SplType[]; ret: SplType };
 
@@ -67,14 +79,64 @@ export function makeMap(value: SplType): SplType {
   return { kind: "map", value };
 }
 
-export function makeRecord(fields: Array<{ name: string; type: SplType }>): SplType {
-  const sorted = [...fields].sort((a, b) => compareCodePoints(a.name, b.name));
+export function makeRecord(fields: RecordField[]): Extract<SplType, { kind: "record" }> {
+  const sorted = fields
+    .map((f): RecordField => (f.optional ? { name: f.name, type: f.type, optional: true } : { name: f.name, type: f.type }))
+    .sort((a, b) => compareCodePoints(a.name, b.name));
   return { kind: "record", fields: sorted };
 }
 
-export function makeStrUnion(literals: string[]): SplType {
+export function makeStrUnion(literals: string[]): Extract<SplType, { kind: "str_union" }> {
   const uniq = Array.from(new Set(literals)).sort(compareCodePoints);
   return { kind: "str_union", literals: uniq };
+}
+
+export function makeTaggedUnion(
+  tagField: string,
+  variants: TaggedUnionVariant[]
+): Extract<SplType, { kind: "tagged_union" }> {
+  const normalized = variants
+    .map((v) => ({
+      tags: Array.from(new Set(v.tags)).sort(compareCodePoints),
+      record: v.record,
+    }))
+    .sort((a, b) => compareCodePoints(a.tags[0] ?? "", b.tags[0] ?? ""));
+  return { kind: "tagged_union", tagField, variants: normalized };
+}
+
+export function findTaggedUnionDiscriminator(
+  records: Array<Extract<SplType, { kind: "record" }>>
+): Extract<SplType, { kind: "tagged_union" }> | null {
+  if (records.length < 2) return null;
+  const candidateNames = records[0].fields
+    .filter((f) => !f.optional && f.type.kind === "str_union" && f.type.literals.length >= 1)
+    .map((f) => f.name);
+
+  for (const name of candidateNames) {
+    const seenTags = new Set<string>();
+    const variants: TaggedUnionVariant[] = [];
+    let ok = true;
+    for (const rec of records) {
+      const f = rec.fields.find((x) => x.name === name);
+      if (!f || f.optional || f.type.kind !== "str_union" || f.type.literals.length === 0) {
+        ok = false;
+        break;
+      }
+      for (const lit of f.type.literals) {
+        if (seenTags.has(lit)) {
+          ok = false;
+          break;
+        }
+        seenTags.add(lit);
+      }
+      if (!ok) break;
+      variants.push({ tags: f.type.literals, record: rec });
+    }
+    if (ok && variants.length === records.length) {
+      return makeTaggedUnion(name, variants);
+    }
+  }
+  return null;
 }
 
 export function makeNullable(inner: SplType): SplType {
@@ -148,9 +210,11 @@ export function canonicalTypeString(t: SplType): string {
     case "map":
       return `map<string,${canonicalTypeString(t.value)}>`;
     case "record":
-      return `{${t.fields.map((f) => `${f.name}:${canonicalTypeString(f.type)}`).join(",")}}`;
+      return `{${t.fields.map((f) => `${f.name}${f.optional ? "?" : ""}:${canonicalTypeString(f.type)}`).join(",")}}`;
     case "str_union":
       return `(${t.literals.map((l) => escapeJsonString(l)).join("|")})`;
+    case "tagged_union":
+      return `(${t.variants.map((v) => canonicalTypeString(v.record)).join("|")})`;
     case "nullable":
       return `${canonicalTypeString(t.inner)}?`;
     case "fn":
@@ -191,13 +255,18 @@ export function parseCanonicalTypeString(input: string): SplType {
     }
     if (input[pos] === "{") {
       pos++;
-      const fields: Array<{ name: string; type: SplType }> = [];
+      const fields: RecordField[] = [];
       if (input[pos] !== "}") {
         while (true) {
           const name = parseIdent();
+          let optional = false;
+          if (input[pos] === "?") {
+            optional = true;
+            pos++;
+          }
           expect(":");
           const ft = parseType();
-          fields.push({ name, type: ft });
+          fields.push(optional ? { name, type: ft, optional: true } : { name, type: ft });
           if (input[pos] === ",") {
             pos++;
             continue;
@@ -210,6 +279,25 @@ export function parseCanonicalTypeString(input: string): SplType {
     }
     if (input[pos] === "(") {
       pos++;
+      if (input[pos] === "{") {
+        const recs: Array<Extract<SplType, { kind: "record" }>> = [];
+        while (true) {
+          const r = parseBase();
+          if (r.kind !== "record") {
+            throw new Error(`Expected record variant in tagged union in '${input}'`);
+          }
+          recs.push(r);
+          if (input[pos] === "|") {
+            pos++;
+            continue;
+          }
+          break;
+        }
+        expect(")");
+        const tu = findTaggedUnionDiscriminator(recs);
+        if (!tu) throw new Error(`Invalid tagged union in canonical type '${input}'`);
+        return tu;
+      }
       const lits: string[] = [];
       while (true) {
         lits.push(parseQuotedString());
@@ -318,12 +406,37 @@ export function isAssignable(from: SplType, to: SplType): boolean {
     return isAssignable(from.value, to.value);
   }
   if (to.kind === "record" && from.kind === "record") {
-    if (to.fields.length !== from.fields.length) return false;
-    for (let i = 0; i < to.fields.length; i++) {
-      if (to.fields[i].name !== from.fields[i].name) return false;
-      if (!isAssignable(from.fields[i].type, to.fields[i].type)) return false;
+    const fromMap = new Map(from.fields.map((f) => [f.name, f]));
+    const toMap = new Map(to.fields.map((f) => [f.name, f]));
+    for (const [k] of fromMap) {
+      if (!toMap.has(k)) return false;
+    }
+    for (const tf of to.fields) {
+      const ff = fromMap.get(tf.name);
+      if (!ff) {
+        if (!tf.optional) return false;
+        continue;
+      }
+      if (tf.optional) {
+        const targetT = makeNullable(tf.type);
+        if (!isAssignable(ff.type, targetT)) return false;
+      } else {
+        if (ff.optional) return false;
+        if (!isAssignable(ff.type, tf.type)) return false;
+      }
     }
     return true;
+  }
+  if (to.kind === "map" && from.kind === "record") {
+    return from.fields.every((f) =>
+      f.optional ? isAssignable(makeNullable(f.type), to.value) : isAssignable(f.type, to.value)
+    );
+  }
+  if (to.kind === "tagged_union" && from.kind === "record") {
+    return to.variants.some((v) => isAssignable(from, v.record));
+  }
+  if (to.kind === "tagged_union" && from.kind === "tagged_union") {
+    return from.variants.every((fv) => to.variants.some((tv) => isAssignable(fv.record, tv.record)));
   }
   if (to.kind === "record" && from.kind === "error") {
     return isAssignable(T_ERROR_RECORD, to);
@@ -337,9 +450,10 @@ export type JsonSchema = Record<string, unknown>;
 
 export function splTypeToJsonSchema(
   t: SplType,
-  opts: { strict?: boolean } = {}
+  opts: { strict?: boolean; forJsonDecode?: boolean } = {}
 ): { ok: true; schema: JsonSchema } | { ok: false; reason: string } {
   const strict = opts.strict ?? true;
+  const forJsonDecode = opts.forJsonDecode ?? false;
   switch (t.kind) {
     case "null":
       return { ok: true, schema: { type: "null" } };
@@ -364,6 +478,19 @@ export function splTypeToJsonSchema(
       return splTypeToJsonSchema(T_ERROR_RECORD, opts);
     case "str_union":
       return { ok: true, schema: { enum: [...t.literals], type: "string" } };
+    case "tagged_union": {
+      const branches: JsonSchema[] = [];
+      for (const v of t.variants) {
+        const vr = splTypeToJsonSchema(v.record, opts);
+        if (!vr.ok) return vr;
+        branches.push(vr.schema);
+      }
+      const schema: JsonSchema = { anyOf: branches };
+      if (!strict) {
+        schema["x-spl-discriminator"] = t.tagField;
+      }
+      return { ok: true, schema };
+    }
     case "nullable": {
       const inner = splTypeToJsonSchema(t.inner, opts);
       if (!inner.ok) return inner;
@@ -385,21 +512,39 @@ export function splTypeToJsonSchema(
     case "record": {
       const properties: Record<string, JsonSchema> = {};
       const required: string[] = [];
+      const optionalKeys: string[] = [];
       for (const f of t.fields) {
-        const fs = splTypeToJsonSchema(f.type, opts);
+        if (strict && f.optional) {
+          return {
+            ok: false,
+            reason: `Optional record field '${f.name}?' is not allowed in OpenAI strict JSON Schema mode; use nullable '${f.name}: T?' instead`,
+          };
+        }
+        const fieldType = f.optional ? makeNullable(f.type) : f.type;
+        const fs = splTypeToJsonSchema(fieldType, opts);
         if (!fs.ok) return fs;
         properties[f.name] = fs.schema;
-        required.push(f.name);
+        if (strict) {
+          required.push(f.name);
+        } else if (f.optional) {
+          optionalKeys.push(f.name);
+        } else if (!forJsonDecode || f.type.kind !== "nullable") {
+          required.push(f.name);
+        }
       }
-      return {
-        ok: true,
-        schema: {
-          additionalProperties: false,
-          properties,
-          required,
-          type: "object",
-        },
+      const schema: JsonSchema = {
+        additionalProperties: forJsonDecode ? true : false,
+        properties,
+        required,
+        type: "object",
       };
+      if (forJsonDecode) {
+        schema["x-spl-strip-extra"] = true;
+        if (optionalKeys.length > 0) {
+          schema["x-spl-optional"] = optionalKeys;
+        }
+      }
+      return { ok: true, schema };
     }
   }
 }
@@ -508,6 +653,23 @@ export function validateRuntimeValue(
     case "error":
       return validateRuntimeValue(val, T_ERROR_RECORD, path);
 
+    case "tagged_union": {
+      if (val === null || typeof val !== "object" || Array.isArray(val)) {
+        return { ok: false, message: `${path}: expected tagged union object` };
+      }
+      const obj = val as Record<string, unknown>;
+      const tagVal = obj[t.tagField];
+      if (typeof tagVal !== "string") {
+        return { ok: false, message: `${path}.${t.tagField}: expected discriminator string` };
+      }
+      const variant = t.variants.find((v) => v.tags.includes(tagVal));
+      if (!variant) {
+        const allTags = t.variants.flatMap((v) => v.tags).map(escapeJsonString).join(" | ");
+        return { ok: false, message: `${path}.${t.tagField}: unexpected tag '${tagVal}'; expected ${allTags}` };
+      }
+      return validateRuntimeValue(val, variant.record, path);
+    }
+
     case "record": {
       if (val === null || typeof val !== "object" || Array.isArray(val)) {
         return { ok: false, message: `${path}: expected record object` };
@@ -522,13 +684,17 @@ export function validateRuntimeValue(
       const entries: Array<[string, SplValue]> = [];
       for (const f of t.fields) {
         if (!Object.prototype.hasOwnProperty.call(obj, f.name)) {
+          if (f.optional) {
+            continue;
+          }
           if (f.type.kind === "nullable") {
             entries.push([f.name, null]);
             continue;
           }
           return { ok: false, message: `${path}: missing required field '${f.name}'` };
         }
-        const res = validateRuntimeValue(obj[f.name], f.type, `${path}.${f.name}`);
+        const expectedFieldType = f.optional ? makeNullable(f.type) : f.type;
+        const res = validateRuntimeValue(obj[f.name], expectedFieldType, `${path}.${f.name}`);
         if (!res.ok) return res;
         entries.push([f.name, res.value]);
       }
@@ -596,6 +762,19 @@ export function validateValueAgainstJsonSchema(
     return validateJsonValue(val, path);
   }
   if (Array.isArray(schema.anyOf)) {
+    const disc = typeof schema["x-spl-discriminator"] === "string" ? (schema["x-spl-discriminator"] as string) : null;
+    if (disc && val !== null && typeof val === "object" && !Array.isArray(val)) {
+      const tagVal = (val as SplObject)[disc];
+      if (typeof tagVal === "string") {
+        for (const branch of schema.anyOf as JsonSchema[]) {
+          const bProps = branch.properties as Record<string, JsonSchema> | undefined;
+          const tagSchema = bProps?.[disc];
+          if (tagSchema && Array.isArray(tagSchema.enum) && (tagSchema.enum as unknown[]).includes(tagVal)) {
+            return validateValueAgainstJsonSchema(val, branch, path);
+          }
+        }
+      }
+    }
     for (const branch of schema.anyOf as JsonSchema[]) {
       const r = validateValueAgainstJsonSchema(val, branch, path);
       if (r.ok) return r;
@@ -637,6 +816,8 @@ export function validateValueAgainstJsonSchema(
       const obj = val as SplObject;
       const props = (schema.properties ?? {}) as Record<string, JsonSchema>;
       const req = new Set(Array.isArray(schema.required) ? (schema.required as string[]) : []);
+      const optSet = new Set(Array.isArray(schema["x-spl-optional"]) ? (schema["x-spl-optional"] as string[]) : []);
+      const stripExtra = schema["x-spl-strip-extra"] === true;
       const addProps = schema.additionalProperties;
 
       const entries: Array<[string, SplValue]> = [];
@@ -645,11 +826,26 @@ export function validateValueAgainstJsonSchema(
           return { ok: false, message: `${path}: missing required property '${reqKey}'` };
         }
       }
+      // For declared non-optional nullable properties omitted in external JSON, materialize as null
+      for (const pk of sortKeysCodePoint(Object.keys(props))) {
+        if (!Object.prototype.hasOwnProperty.call(obj, pk) && !optSet.has(pk)) {
+          const ps = props[pk];
+          const acceptsNull =
+            ps.type === "null" ||
+            (Array.isArray(ps.anyOf) && (ps.anyOf as JsonSchema[]).some((b) => b.type === "null"));
+          if (acceptsNull) {
+            entries.push([pk, null]);
+          }
+        }
+      }
       for (const k of sortKeysCodePoint(Object.keys(obj))) {
         if (Object.prototype.hasOwnProperty.call(props, k)) {
           const r = validateValueAgainstJsonSchema(obj[k], props[k], `${path}.${k}`);
           if (!r.ok) return r;
           entries.push([k, r.value]);
+        } else if (stripExtra) {
+          // Ignore undeclared extra fields from evolving external REST responses
+          continue;
         } else if (addProps === false) {
           return { ok: false, message: `${path}: additional property '${k}' not allowed` };
         } else if (addProps && typeof addProps === "object") {
@@ -677,7 +873,7 @@ export type TypeAst =
   | { kind: "t_str_lit"; value: string; span: Span }
   | { kind: "t_list"; elem: TypeAst; span: Span }
   | { kind: "t_map"; value: TypeAst; span: Span }
-  | { kind: "t_record"; fields: Array<{ name: string; type: TypeAst; span: Span }>; span: Span }
+  | { kind: "t_record"; fields: Array<{ name: string; type: TypeAst; optional?: boolean; span: Span }>; span: Span }
   | { kind: "t_nullable"; inner: TypeAst; span: Span }
   | { kind: "t_union"; members: TypeAst[]; span: Span };
 

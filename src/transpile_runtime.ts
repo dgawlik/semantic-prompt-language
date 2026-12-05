@@ -16,6 +16,106 @@ export function getSplTypeScriptRuntime(catalog: SignatureCatalog = createEmptyC
 
 export const SPL_CATALOG = ${catalogJson} as const;
 
+export function _splProp<T>(v: T): undefined extends T ? Exclude<T, undefined> | null : T {
+  return (v === undefined ? null : v) as undefined extends T ? Exclude<T, undefined> | null : T;
+}
+
+export function _splDecodeJson<T = unknown>(val: unknown, schema: Record<string, unknown>, path = "$"): T {
+  if (!schema || Object.keys(schema).length === 0) return val as T;
+  if (Array.isArray(schema.anyOf)) {
+    const disc = typeof schema["x-spl-discriminator"] === "string" ? (schema["x-spl-discriminator"] as string) : null;
+    if (disc && val !== null && typeof val === "object" && !Array.isArray(val)) {
+      const tagVal = (val as Record<string, unknown>)[disc];
+      if (typeof tagVal === "string") {
+        for (const branch of schema.anyOf as Array<Record<string, unknown>>) {
+          const bProps = branch.properties as Record<string, Record<string, unknown>> | undefined;
+          const tagSchema = bProps?.[disc];
+          if (tagSchema && Array.isArray(tagSchema.enum) && tagSchema.enum.includes(tagVal)) {
+            return _splDecodeJson<T>(val, branch, path);
+          }
+        }
+      }
+    }
+    let lastErr: unknown = null;
+    for (const branch of schema.anyOf as Array<Record<string, unknown>>) {
+      try {
+        return _splDecodeJson<T>(val, branch, path);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(\`CAST_ERROR: \${path}: value did not match anyOf schema\`);
+  }
+  if (Array.isArray(schema.enum)) {
+    if (typeof val !== "string" || !schema.enum.includes(val)) {
+      throw new Error(\`CAST_ERROR: \${path}: value not in enum\`);
+    }
+    return val as T;
+  }
+  switch (schema.type) {
+    case "null":
+      if (val !== null) throw new Error(\`CAST_ERROR: \${path}: expected null\`);
+      return null as T;
+    case "boolean":
+      if (typeof val !== "boolean") throw new Error(\`CAST_ERROR: \${path}: expected boolean\`);
+      return val as T;
+    case "integer":
+      if (typeof val !== "number" || !Number.isInteger(val)) throw new Error(\`CAST_ERROR: \${path}: expected integer\`);
+      return val as T;
+    case "number":
+      if (typeof val !== "number" || !Number.isFinite(val)) throw new Error(\`CAST_ERROR: \${path}: expected number\`);
+      return val as T;
+    case "string":
+      if (typeof val !== "string") throw new Error(\`CAST_ERROR: \${path}: expected string\`);
+      return val as T;
+    case "array": {
+      if (!Array.isArray(val)) throw new Error(\`CAST_ERROR: \${path}: expected array\`);
+      const itemSchema = (schema.items ?? {}) as Record<string, unknown>;
+      return val.map((it, idx) => _splDecodeJson(it, itemSchema, \`\${path}[\${idx}]\`)) as unknown as T;
+    }
+    case "object": {
+      if (val === null || typeof val !== "object" || Array.isArray(val)) {
+        throw new Error(\`CAST_ERROR: \${path}: expected object\`);
+      }
+      const obj = val as Record<string, unknown>;
+      const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+      const req = new Set(Array.isArray(schema.required) ? (schema.required as string[]) : []);
+      const optSet = new Set(Array.isArray(schema["x-spl-optional"]) ? (schema["x-spl-optional"] as string[]) : []);
+      const stripExtra = schema["x-spl-strip-extra"] === true;
+      const addProps = schema.additionalProperties;
+      for (const rk of req) {
+        if (!Object.prototype.hasOwnProperty.call(obj, rk)) {
+          throw new Error(\`CAST_ERROR: \${path}: missing required property '\${rk}'\`);
+        }
+      }
+      const out: Record<string, unknown> = {};
+      for (const pk of Object.keys(props)) {
+        if (!Object.prototype.hasOwnProperty.call(obj, pk) && !optSet.has(pk)) {
+          const ps = props[pk];
+          const acceptsNull = ps.type === "null" || (Array.isArray(ps.anyOf) && (ps.anyOf as Array<Record<string, unknown>>).some((b) => b.type === "null"));
+          if (acceptsNull) out[pk] = null;
+        }
+      }
+      for (const k of Object.keys(obj)) {
+        if (Object.prototype.hasOwnProperty.call(props, k)) {
+          out[k] = _splDecodeJson(obj[k], props[k], \`\${path}.\${k}\`);
+        } else if (stripExtra) {
+          continue;
+        } else if (addProps === false) {
+          throw new Error(\`CAST_ERROR: \${path}: additional property '\${k}' not allowed\`);
+        } else if (addProps && typeof addProps === "object") {
+          out[k] = _splDecodeJson(obj[k], addProps as Record<string, unknown>, \`\${path}.\${k}\`);
+        } else {
+          out[k] = obj[k];
+        }
+      }
+      return out as T;
+    }
+    default:
+      return val as T;
+  }
+}
+
 export function _splRange(start: number, end: number, inclusive: boolean): number[] {
   const out: number[] = [];
   const limit = inclusive ? end + 1 : end;
@@ -173,11 +273,59 @@ export const str = {
   contains: (s: string, sub: string): boolean => s.includes(sub),
   starts_with: (s: string, p: string): boolean => s.startsWith(p),
   ends_with: (s: string, p: string): boolean => s.endsWith(p),
+  base64_encode: (s: string): string => {
+    const B = (globalThis as { Buffer?: { from: (v: string, enc: string) => { toString: (enc: string) => string } } }).Buffer;
+    if (B) return B.from(s, "utf8").toString("base64");
+    const bytes = new TextEncoder().encode(s);
+    let bin = "";
+    for (const b of bytes) bin += String.fromCharCode(b);
+    return btoa(bin);
+  },
+  base64_decode: (s: string): string => {
+    const trimmed = s.trim();
+    if (trimmed.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(trimmed)) {
+      throw new Error("ENCODING_ERROR: Invalid Base64 string");
+    }
+    const B = (globalThis as { Buffer?: { from: (v: string, enc: string) => Uint8Array & { toString: (enc: string) => string } } }).Buffer;
+    if (B) {
+      const buf = B.from(trimmed, "base64");
+      if (buf.toString("base64") !== trimmed) throw new Error("ENCODING_ERROR: Invalid Base64 string");
+      return new TextDecoder("utf-8", { fatal: true }).decode(buf);
+    }
+    const bin = atob(trimmed);
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  },
+  url_encode: (s: string): string =>
+    encodeURIComponent(s).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase()),
+  parse_float: (s: string): number | null => {
+    const raw = s.trim();
+    if (!/^[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?$/.test(raw)) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? (Object.is(n, -0) ? 0 : n) : null;
+  },
+  parse_int: (s: string): number | null => {
+    const raw = s.trim();
+    if (!/^[+-]?\\d+$/.test(raw)) return null;
+    const n = Number(raw);
+    return Number.isSafeInteger(n) ? n : null;
+  },
 };
+
+function _stripNulls(v: unknown): unknown {
+  if (v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) return v.map(_stripNulls);
+  const out: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    if (val !== null && val !== undefined) out[k] = _stripNulls(val);
+  }
+  return out;
+}
 
 export const json = {
   parse: (s: string): unknown => JSON.parse(s),
   stringify: (v: unknown): string => JSON.stringify(v),
+  strip_nulls: (v: unknown): unknown => _stripNulls(v),
 };
 
 export const math = {
@@ -205,29 +353,39 @@ function _getEnv(name: string): string | null {
 export const sys = {
   now_ms: (): number => Date.now(),
   iso_date: (ms?: number): string => new Date(ms ?? Date.now()).toISOString(),
+  date_add_days: (ymd: string, days: number): string => {
+    const m = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(ymd);
+    if (!m) throw new Error(\`INVALID_ARGUMENT: sys.date_add_days expects YYYY-MM-DD, got '\${ymd}'\`);
+    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    const base = new Date(Date.UTC(y, mo - 1, d));
+    if (base.getUTCFullYear() !== y || base.getUTCMonth() !== mo - 1 || base.getUTCDate() !== d) {
+      throw new Error(\`INVALID_ARGUMENT: Invalid calendar date '\${ymd}'\`);
+    }
+    const out = new Date(base.getTime() + days * 86_400_000);
+    return \`\${String(out.getUTCFullYear()).padStart(4, "0")}-\${String(out.getUTCMonth() + 1).padStart(2, "0")}-\${String(out.getUTCDate()).padStart(2, "0")}\`;
+  },
   sleep_ms: (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms)),
-  env: (name: string): string | null => _getEnv(name),
+  env: (name: string): string | null => {
+    const envCfg = (SPL_CATALOG as Record<string, unknown>).env as { allow?: readonly string[] } | undefined;
+    if (envCfg && Array.isArray(envCfg.allow) && !envCfg.allow.includes(name)) {
+      throw new Error(\`POLICY_DENIED: Environment variable '\${name}' is not allowed by catalog [env].allow\`);
+    }
+    return _getEnv(name);
+  },
   log: (msg: unknown, ...rest: unknown[]): void => {
     console.log(msg, ...rest);
   },
   http_req: async (
     method: string,
     url: string,
-    headers: Record<string, string> = {},
+    headers?: Record<string, string> | null,
     body?: string | null
   ): Promise<{ status: number; url: string; content_type: string; headers: Record<string, string>; body: string; truncated: boolean }> => {
-    const res = await fetch(url, { method, headers, body: body ?? undefined });
-    const text = await res.text();
-    const outHeaders: Record<string, string> = {};
-    res.headers.forEach((v, k) => { outHeaders[k] = v; });
-    return {
-      status: res.status,
-      url: res.url,
-      content_type: res.headers.get("content-type") ?? "",
-      headers: outHeaders,
-      body: text,
-      truncated: false,
-    };
+    return getSplHost().web.fetch(url, {
+      method,
+      headers: headers ?? undefined,
+      body: body ?? undefined,
+    });
   },
 };
 
@@ -356,7 +514,7 @@ export function createDefaultSplHost(cfg: SplHostConfig = {}): SplEffectHost {
   const fsRoots = (cat.fs_roots ?? {}) as Record<string, { permissions?: string[]; max_file_bytes?: number }>;
   const webCfg = (cat.web ?? {}) as {
     search?: { enabled?: boolean; max_results_cap?: number };
-    fetch?: { enabled?: boolean; allowed_methods?: string[]; allowed_domains?: string[]; denied_domains?: string[]; max_response_bytes?: number };
+    fetch?: { enabled?: boolean; allowed_methods?: string[]; allowed_domains?: string[]; denied_domains?: string[]; max_response_bytes?: number; timeout_ms?: number };
   };
   const shellProfiles = (cat.shell_profiles ?? {}) as Record<string, Record<string, unknown>>;
 
@@ -562,6 +720,10 @@ export function createDefaultSplHost(cfg: SplHostConfig = {}): SplEffectHost {
       async fetch(url: string, opts: Record<string, unknown> = {}) {
         try {
           const method = String(opts.method ?? "GET").toUpperCase();
+          const allowedMethods = webCfg.fetch?.allowed_methods;
+          if (allowedMethods && allowedMethods.length > 0 && !allowedMethods.includes(method)) {
+            throw new Error(\`POLICY_DENIED: HTTP method '\${method}' is not allowed\`);
+          }
           const allowed = webCfg.fetch?.allowed_domains;
           const denied = webCfg.fetch?.denied_domains ?? [];
           const parsedUrl = new URL(url);
@@ -571,12 +733,31 @@ export function createDefaultSplHost(cfg: SplHostConfig = {}): SplEffectHost {
           if (allowed && allowed.length > 0 && !allowed.some((d) => _matchDomain(parsedUrl.hostname, d))) {
             throw new Error(\`POLICY_DENIED: Domain '\${parsedUrl.hostname}' is not in allowed_domains\`);
           }
-          const res = await sys.http_req(
+          const reqHeaders: Record<string, string> = {};
+          if (opts.headers && typeof opts.headers === "object" && !Array.isArray(opts.headers)) {
+            for (const [k, v] of Object.entries(opts.headers as Record<string, unknown>)) {
+              if (v !== null && v !== undefined) reqHeaders[k] = String(v);
+            }
+          }
+          const sendBody = typeof opts.body === "string" && ["POST", "PUT", "PATCH", "DELETE"].includes(method) ? opts.body : undefined;
+          const timeoutMs = webCfg.fetch?.timeout_ms ?? 30_000;
+          const rawRes = await fetch(url, {
             method,
-            url,
-            (opts.headers as Record<string, string> | undefined) ?? {},
-            typeof opts.body === "string" ? opts.body : null
-          );
+            headers: reqHeaders,
+            body: sendBody,
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          const text = await rawRes.text();
+          const outHeaders: Record<string, string> = {};
+          rawRes.headers.forEach((v, k) => { outHeaders[k.toLowerCase()] = v; });
+          const res = {
+            status: rawRes.status,
+            url: rawRes.url || url,
+            content_type: rawRes.headers.get("content-type") ?? "",
+            headers: outHeaders,
+            body: text,
+            truncated: false,
+          };
           if (res.status >= 400) {
             _splLogWarn(\`web.fetch (\${url})\`, \`HTTP \${res.status}\`);
           }
@@ -743,6 +924,7 @@ export function getSplPythonRuntime(catalog: SignatureCatalog = createEmptyCatal
 from __future__ import annotations
 
 import asyncio as _asyncio
+import base64 as _base64
 import json as _json
 import math as _math
 import os as _os
@@ -753,7 +935,7 @@ import time as _time
 import urllib.error as _urllib_error
 import urllib.parse as _urllib_parse
 import urllib.request as _urllib_request
-from datetime import datetime as _datetime, timezone as _timezone
+from datetime import date as _date, datetime as _datetime, timedelta as _timedelta, timezone as _timezone
 from pathlib import Path as _Path
 from typing import Any
 
@@ -809,8 +991,95 @@ async def _spl_try_opt_async(coro: Any, label: str = "expr") -> Any:
 
 def _spl_get(obj: Any, key: str) -> Any:
     if isinstance(obj, dict):
-        return obj[key]
-    return getattr(obj, key)
+        return obj.get(key, None)
+    return getattr(obj, key, None)
+
+
+def _spl_decode_json(val: Any, schema: dict[str, Any], path: str = "$") -> Any:
+    if not schema:
+        return val
+    any_of = schema.get("anyOf")
+    if isinstance(any_of, list):
+        disc = schema.get("x-spl-discriminator")
+        if isinstance(disc, str) and isinstance(val, dict):
+            tag_val = val.get(disc)
+            if isinstance(tag_val, str):
+                for branch in any_of:
+                    if isinstance(branch, dict):
+                        b_props = branch.get("properties") or {}
+                        tag_schema = b_props.get(disc) if isinstance(b_props, dict) else None
+                        if isinstance(tag_schema, dict) and isinstance(tag_schema.get("enum"), list) and tag_val in tag_schema["enum"]:
+                            return _spl_decode_json(val, branch, path)
+        last_err: Exception | None = None
+        for branch in any_of:
+            try:
+                return _spl_decode_json(val, branch, path)
+            except Exception as err:
+                last_err = err
+        raise last_err or ValueError(f"CAST_ERROR: {path}: value did not match anyOf schema")
+    enum_vals = schema.get("enum")
+    if isinstance(enum_vals, list):
+        if not isinstance(val, str) or val not in enum_vals:
+            raise ValueError(f"CAST_ERROR: {path}: value not in enum")
+        return val
+    stype = schema.get("type")
+    if stype == "null":
+        if val is not None:
+            raise ValueError(f"CAST_ERROR: {path}: expected null")
+        return None
+    if stype == "boolean":
+        if not isinstance(val, bool):
+            raise ValueError(f"CAST_ERROR: {path}: expected boolean")
+        return val
+    if stype == "integer":
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"CAST_ERROR: {path}: expected integer")
+        return val
+    if stype == "number":
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not _math.isfinite(float(val)):
+            raise ValueError(f"CAST_ERROR: {path}: expected number")
+        return float(val)
+    if stype == "string":
+        if not isinstance(val, str):
+            raise ValueError(f"CAST_ERROR: {path}: expected string")
+        return val
+    if stype == "array":
+        if not isinstance(val, list):
+            raise ValueError(f"CAST_ERROR: {path}: expected array")
+        item_schema = schema.get("items") or {}
+        return [_spl_decode_json(it, item_schema, f"{path}[{i}]") for i, it in enumerate(val)]
+    if stype == "object":
+        if not isinstance(val, dict):
+            raise ValueError(f"CAST_ERROR: {path}: expected object")
+        props = schema.get("properties") or {}
+        req = set(schema.get("required") or [])
+        opt_set = set(schema.get("x-spl-optional") or [])
+        strip_extra = schema.get("x-spl-strip-extra") is True
+        add_props = schema.get("additionalProperties")
+        for rk in req:
+            if rk not in val:
+                raise ValueError(f"CAST_ERROR: {path}: missing required property '{rk}'")
+        out: dict[str, Any] = {}
+        for pk, ps in props.items():
+            if pk not in val and pk not in opt_set and isinstance(ps, dict):
+                accepts_null = ps.get("type") == "null" or (
+                    isinstance(ps.get("anyOf"), list) and any(isinstance(b, dict) and b.get("type") == "null" for b in ps["anyOf"])
+                )
+                if accepts_null:
+                    out[pk] = None
+        for k, v in val.items():
+            if k in props:
+                out[k] = _spl_decode_json(v, props[k], f"{path}.{k}")
+            elif strip_extra:
+                continue
+            elif add_props is False:
+                raise ValueError(f"CAST_ERROR: {path}: additional property '{k}' not allowed")
+            elif isinstance(add_props, dict):
+                out[k] = _spl_decode_json(v, add_props, f"{path}.{k}")
+            else:
+                out[k] = v
+        return out
+    return val
 
 
 def _spl_opt_get(obj: Any, key: str) -> Any:
@@ -1037,6 +1306,49 @@ class _SplStr:
     def ends_with(s: str, suffix: str) -> bool:
         return s.endswith(suffix)
 
+    @staticmethod
+    def base64_encode(s: str) -> str:
+        return _base64.b64encode(s.encode("utf-8")).decode("ascii")
+
+    @staticmethod
+    def base64_decode(s: str) -> str:
+        try:
+            return _base64.b64decode(s.strip(), validate=True).decode("utf-8")
+        except Exception as err:
+            raise ValueError(f"ENCODING_ERROR: Invalid Base64 string: {err}") from err
+
+    @staticmethod
+    def url_encode(s: str) -> str:
+        return _urllib_parse.quote(s, safe="")
+
+    @staticmethod
+    def parse_float(s: str) -> float | None:
+        raw = s.strip()
+        if not _re.match(r"^[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?$", raw):
+            return None
+        n = float(raw)
+        if not _math.isfinite(n):
+            return None
+        return 0.0 if n == 0.0 else n
+
+    @staticmethod
+    def parse_int(s: str) -> int | None:
+        raw = s.strip()
+        if not _re.match(r"^[+-]?\\d+$", raw):
+            return None
+        v = int(raw)
+        if v < -(1 << 63) or v > (1 << 63) - 1:
+            return None
+        return v
+
+
+def _spl_strip_nulls(v: Any) -> Any:
+    if isinstance(v, list):
+        return [_spl_strip_nulls(it) for it in v]
+    if isinstance(v, dict):
+        return {k: _spl_strip_nulls(val) for k, val in v.items() if val is not None}
+    return v
+
 
 class _SplJson:
     @staticmethod
@@ -1046,6 +1358,10 @@ class _SplJson:
     @staticmethod
     def stringify(v: Any) -> str:
         return _json.dumps(v, separators=(",", ":"))
+
+    @staticmethod
+    def strip_nulls(v: Any) -> Any:
+        return _spl_strip_nulls(v)
 
 
 class _SplMath:
@@ -1117,11 +1433,21 @@ class _SplSys:
         return _datetime.fromtimestamp(ts, tz=_timezone.utc).isoformat()
 
     @staticmethod
+    def date_add_days(ymd: str, days: int) -> str:
+        if not _re.match(r"^\\d{4}-\\d{2}-\\d{2}$", ymd):
+            raise ValueError(f"INVALID_ARGUMENT: sys.date_add_days expects YYYY-MM-DD, got '{ymd}'")
+        base = _date.fromisoformat(ymd)
+        return (base + _timedelta(days=int(days))).isoformat()
+
+    @staticmethod
     async def sleep_ms(ms: int) -> None:
         await _asyncio.sleep(ms / 1000.0)
 
     @staticmethod
     def env(name: str) -> str | None:
+        env_cfg = SPL_CATALOG.get("env")
+        if isinstance(env_cfg, dict) and isinstance(env_cfg.get("allow"), list) and name not in env_cfg["allow"]:
+            raise PermissionError(f"POLICY_DENIED: Environment variable '{name}' is not allowed by catalog [env].allow")
         return _os.environ.get(name)
 
     @staticmethod
@@ -1135,11 +1461,21 @@ class _SplSys:
         headers: dict[str, str] | None = None,
         body: str | None = None,
     ) -> dict[str, Any]:
+        return await get_spl_host().web.fetch(url, {"method": method, "headers": headers, "body": body})
+
+    @staticmethod
+    async def _raw_http_req(
+        method: str,
+        url: str,
+        headers: dict[str, str] | None = None,
+        body: str | None = None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
         def _do() -> dict[str, Any]:
-            data = body.encode("utf-8") if body is not None else None
+            data = body.encode("utf-8") if body is not None and method in ("POST", "PUT", "PATCH", "DELETE") else None
             req = _urllib_request.Request(url, data=data, headers=headers or {}, method=method)
             try:
-                with _urllib_request.urlopen(req, timeout=30) as res:
+                with _urllib_request.urlopen(req, timeout=timeout) as res:
                     raw = res.read().decode("utf-8", errors="replace")
                     hdrs = {k.lower(): v for k, v in res.headers.items()}
                     return {
@@ -1446,6 +1782,10 @@ class _DefaultWebAdapter:
         try:
             opts = opts or {}
             fetch_cfg = (self._host.catalog.get("web") or {}).get("fetch") or {}
+            method = str(opts.get("method") or "GET").upper()
+            allowed_methods = fetch_cfg.get("allowed_methods")
+            if isinstance(allowed_methods, list) and len(allowed_methods) > 0 and method not in allowed_methods:
+                raise PermissionError(f"POLICY_DENIED: HTTP method '{method}' is not allowed")
             parsed_url = _urllib_parse.urlparse(url)
             host = parsed_url.hostname or ""
             denied = fetch_cfg.get("denied_domains") or []
@@ -1454,11 +1794,15 @@ class _DefaultWebAdapter:
             allowed = fetch_cfg.get("allowed_domains")
             if isinstance(allowed, list) and len(allowed) > 0 and not any(_match_domain(host, d) for d in allowed):
                 raise PermissionError(f"POLICY_DENIED: Domain '{host}' is not in allowed_domains")
-            res = await _SplSys.http_req(
-                str(opts.get("method") or "GET").upper(),
+            raw_hdrs = opts.get("headers")
+            clean_hdrs = {str(k): str(v) for k, v in raw_hdrs.items() if v is not None} if isinstance(raw_hdrs, dict) else None
+            timeout_s = float(fetch_cfg.get("timeout_ms") or 30000) / 1000.0
+            res = await _SplSys._raw_http_req(
+                method,
                 url,
-                opts.get("headers") if isinstance(opts.get("headers"), dict) else None,
+                clean_hdrs,
                 opts.get("body") if isinstance(opts.get("body"), str) else None,
+                timeout=timeout_s,
             )
             if int(res["status"]) >= 400:
                 _spl_log_warn(f"web.fetch ({url})", f"HTTP {res['status']}")

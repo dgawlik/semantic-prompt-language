@@ -16,13 +16,14 @@ The **Manifest & Signature Catalog** (`spl.toml` or `catalog.toml`) is the capab
 6. [Decisions (`[decisions]`)](#6-decisions-decisions)
 7. [Virtual Filesystem (`[fs]` / `[fs_roots]`)](#7-virtual-filesystem-fs--fs_roots)
 8. [Web Search & Fetch (`[web]`)](#8-web-search--fetch-web)
-9. [Shell Profiles (`[shell]` / `[shell_profiles]`)](#9-shell-profiles-shell--shell_profiles)
-10. [Host JS Tools (`[tools]` / `[js_tools]`)](#10-host-js-tools-tools--js_tools)
-11. [External MCP Tools (`[mcp]` / `[mcp_tools]`)](#11-external-mcp-tools-mcp--mcp_tools)
-12. [Packages, Dependencies & Capability Grants (`[package]`, `[exports]`, `[dependencies]`, `[workflow]`)](#12-packages-dependencies--capability-grants)
-13. [Canonical Normalization, `catalog_sha256` & `lock_sha256`](#13-canonical-normalization--catalog_sha256)
-14. [Programmatic Loading & Legacy JSON Support](#14-programmatic-loading--legacy-json-support)
-15. [Common Errors & Troubleshooting](#15-common-errors--troubleshooting)
+9. [Environment Variable Allowlist (`[env]`)](#9-environment-variable-allowlist-env)
+10. [Shell Profiles (`[shell]` / `[shell_profiles]`)](#10-shell-profiles-shell--shell_profiles)
+11. [Host JS Tools (`[tools]` / `[js_tools]`)](#11-host-js-tools-tools--js_tools)
+12. [External MCP Tools (`[mcp]` / `[mcp_tools]`)](#12-external-mcp-tools-mcp--mcp_tools)
+13. [Packages, Dependencies, OpenAPI Imports & Capability Grants](#13-packages-dependencies-openapi-imports--capability-grants)
+14. [Canonical Normalization, `catalog_sha256` & `lock_sha256`](#14-canonical-normalization--catalog_sha256)
+15. [Programmatic Loading & Legacy JSON Support](#15-programmatic-loading--legacy-json-support)
+16. [Common Errors & Troubleshooting](#16-common-errors--troubleshooting)
 
 ---
 
@@ -118,12 +119,17 @@ max_results_cap = 10
 
 [web.fetch]
 enabled = true
-allowed_methods = ["GET", "HEAD"]
+allowed_methods = ["GET", "HEAD", "POST"]
 allowed_domains = ["docs.rs", "*.example.com"]
 denied_domains = ["internal.example.com"]
 block_private_ips = true
 max_redirects = 3
 max_response_bytes = 524_288 # 512 KB
+timeout_ms = 30_000          # 30s
+
+# 4b. Optional environment variable allowlist (sys.env)
+[env]
+allow = ["API_USER", "API_PASSWORD"]
 
 # 5. Named shell commands (shell.run)
 [shell]
@@ -164,6 +170,7 @@ timeout_ms = 10_000
 | `decisions` | table | No | `{}` | Named classifier profiles for `model.decide`. |
 | `fs` / `fs_roots` | table | No | `{}` | Named virtual filesystem roots for `fs.*`. `fs_roots` takes precedence if both are present. |
 | `web` | table | No | disabled | Policy for `web.search` and `web.fetch`. |
+| `env` | table / `string[]` | No | *(unrestricted)* | Optional allowlist restricting `sys.env("KEY")` calls (`[env] allow = [...]`). |
 | `shell` / `shell_profiles` | table | No | `{}` | Named argv-only shell templates for `shell.run`. `shell_profiles` takes precedence if both are present. |
 | `tools` / `js_tools` | table | No | `{}` | Typed host JS tool signatures for `tool.<name>`. `js_tools` takes precedence if both are present. |
 | `mcp` / `mcp_tools` | table | No | `{}` | Typed external MCP tool signatures for `mcp.<server>.<tool>`. `mcp_tools` takes precedence if both are present. |
@@ -372,12 +379,13 @@ max_results_cap = 10
 
 [web.fetch]
 enabled = true
-allowed_methods = ["GET", "HEAD", "POST"]  # alias: `methods`
+allowed_methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]  # alias: `methods`
 allowed_domains = ["api.example.com", "*.docs.org"]  # alias: `domains`
 denied_domains = ["secret.docs.org"]
 block_private_ips = true
 max_redirects = 3
-max_response_bytes = 524_288               # 512 KB
+max_response_bytes = 5_242_880             # 5 MB (default: 512 KB)
+timeout_ms = 30_000                        # request timeout in ms (default: 30000)
 ```
 
 ### Field Reference
@@ -393,17 +401,37 @@ max_response_bytes = 524_288               # 512 KB
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `enabled` | bool | `false` (or `true` when `[web.fetch]` has non-empty `allowed_domains`) | Enables `web.fetch(url, opts?)`. |
-| `allowed_methods` (alias: `methods`) | `string[]` | `["GET", "HEAD"]` | Permitted HTTP methods (`"GET"`, `"HEAD"`, `"POST"`). |
+| `enabled` | bool | `false` (or `true` when `[web.fetch]` has non-empty `allowed_domains`) | Enables `web.fetch(url, opts?)` and `sys.http_req(...)`. |
+| `allowed_methods` (alias: `methods`) | `string[]` | `["GET", "HEAD"]` | Permitted HTTP methods (`"GET"`, `"HEAD"`, `"POST"`, `"PUT"`, `"PATCH"`, `"DELETE"`). Request `body` is forwarded for `POST`, `PUT`, `PATCH`, and `DELETE`. |
 | `allowed_domains` (alias: `domains`) | `string[]` | `[]` | Domain allowlist. Empty array `[]` blocks all requests (deny-by-default). Use `["*"]` to allow any public domain (subject to `denied_domains` and `block_private_ips`), or `"*.example.com"` to match `example.com` and any subdomain. |
 | `denied_domains` | `string[]` | `[]` | Domain denylist checked **before** `allowed_domains` (supports same wildcard syntax). |
 | `block_private_ips` | bool | `true` | Blocks requests (and redirect targets) whose DNS resolves to loopback (`127.0.0.0/8`, `::1`), RFC1918 private ranges (`10/8`, `172.16/12`, `192.168/16`), link-local / cloud metadata (`169.254/16`, `fe80::/10`), CGNAT (`100.64/10`), ULA (`fc00::/7`), or multicast/reserved IPs. |
-| `max_redirects` | int | `3` | Maximum HTTP redirects followed (each redirect target is re-validated against domain and SSRF policies). |
+| `max_redirects` | int | `3` | Maximum HTTP redirects followed (each redirect target is re-validated against domain and SSRF policies; `Authorization`, `Proxy-Authorization`, and `Cookie` headers are stripped automatically on cross-origin redirects). |
 | `max_response_bytes` | int | `524288` (512 KB) | Response body cap in bytes. Larger responses are cleanly truncated and return `truncated: true`. |
+| `timeout_ms` | int | `30000` (30s) | Request timeout in milliseconds (enforced in the AST interpreter and transpiled TS/Python runtimes). |
+
+#### Sending Custom Headers & Trace Redaction
+
+`web.fetch(url, #{ method, headers, body })` accepts `headers` as an inline record (`#{ "Authorization": "Bearer ...", "Content-Type": "application/json" }`), a string-valued record variable, a `Map[Str, Str]`, or `null` (likewise `body` may be `Str` or `null`). Sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `X-Auth-Token`) are sent live to the target host but redacted to `"[REDACTED]"` before writing `NormativeTrace` or WAL entries—allowing `spl replay --strict` to succeed offline without leaking credentials.
 
 ---
 
-## 9. Shell Profiles (`[shell]` / `[shell_profiles]`)
+## 9. Environment Variable Allowlist (`[env]`)
+
+Optionally restrict which environment variables a program may read via `sys.env("KEY")`:
+
+```toml
+[env]
+allow = ["SABRE_EPR", "SABRE_PASSWORD"]
+```
+
+- When `[env]` is present, literal keys not listed in `allow` fail statically with `E_CAPABILITY_DENIED` (and dynamic keys not in `allow` raise a catchable `POLICY_DENIED` at runtime and in transpiled TS/Python).
+- Allowed literal keys appear in `spl inspect` capabilities as `env:<KEY>`.
+- Dependencies receive an empty `env` allowlist when the host declares `[env]` unless explicitly granted a subset under `[dependencies.<name>.grant.env]`.
+
+---
+
+## 10. Shell Profiles (`[shell]` / `[shell_profiles]`)
 
 Declares named shell commands callable via `shell.run("profile", args)`.
 
@@ -452,7 +480,7 @@ max_stderr_bytes = 65_536
 
 ---
 
-## 10. Host JS Tools (`[tools]` / `[js_tools]`)
+## 11. Host JS Tools (`[tools]` / `[js_tools]`)
 
 Declares typed host JavaScript/TypeScript functions callable via `tool.<name>(args)`.
 
@@ -504,7 +532,7 @@ export function score_risk({ amount_cents, account_age_days }) {
 
 ---
 
-## 11. External MCP Tools (`[mcp]` / `[mcp_tools]`)
+## 12. External MCP Tools (`[mcp]` / `[mcp_tools]`)
 
 Declares typed tools exposed by external Model Context Protocol servers, callable via `mcp.<server>.<tool>(args)`.
 
@@ -545,7 +573,7 @@ spl run triage.spl -c catalog.toml --mcp-config mcp_servers.json
 
 ---
 
-## 12. Packages, Dependencies & Capability Grants
+## 13. Packages, Dependencies, OpenAPI Imports & Capability Grants
 
 A unified `spl.toml` adds package metadata, module exports, embedded workflow prompts, and capability-audited dependencies alongside the Signature Catalog:
 
@@ -590,16 +618,27 @@ workspace = "read"               # must be a subset of host's [fs].workspace
 
 [dependencies.summarizer.grant.web]
 search = 5                       # capped to host's max_results_cap
-fetch = ["docs.rs"]              # must match host's allowed_domains
+fetch = ["docs.rs"]              # must match host's allowed_domains (inherits host methods)
+
+# OpenAPI-generated REST API package (created & auto-wired via `spl import ./spec.yml`)
+[dependencies.sabre_flight_search]
+path = "./packages/sabre_flight_search"
+
+[dependencies.sabre_flight_search.grant.web.fetch]
+domains = ["api.cert.platform.sabre.com", "api.platform.sabre.com"]
+methods = ["POST"]               # strict subset of host's [web.fetch].allowed_methods
+
+[dependencies.sabre_flight_search.grant.env]
+allow = ["SABRE_EPR"]            # optional subset of host's [env].allow
 ```
 
 - **Default pure:** Any dependency without a `.grant` table receives an empty `SignatureCatalog` and fails static checking (`spl audit` / `spl install` / `spl check`) if it attempts any effect.
-- **Strict attenuation:** Every granted model, decision, FS root/permission, web search cap, web fetch domain, shell profile, JS tool, or MCP tool must be a strict subset of the host catalog. Transitive dependencies are attenuated against their parent's attenuated catalog.
-- **`pub` visibility:** Only `pub fn`, `pub async fn`, and `pub type` symbols can be imported via `use <pkg>::{ ... };`. Non-`pub` symbols raise `E_PRIVATE_SYMBOL`.
+- **Strict attenuation:** Every granted model, decision, FS root/permission, web search cap, web fetch domain & method, env var, shell profile, JS tool, or MCP tool must be a strict subset of the host catalog. Transitive dependencies are attenuated against their parent's attenuated catalog.
+- **`pub` visibility & OpenAPI imports:** Only `pub fn`, `pub async fn`, and `pub type` symbols can be imported via `use <pkg>::{ ... };`. Non-`pub` symbols raise `E_PRIVATE_SYMBOL`. Running `spl import <spec.yml|spec.json> --name <pkg>` generates a complete SPL package (`spl.toml` + `src/<pkg>.spl`) and automatically wires `[web.fetch]`, `[dependencies.<pkg>]`, `[dependencies.<pkg>.grant.web.fetch]`, and `spl.lock`.
 
 ---
 
-## 13. Canonical Normalization, `catalog_sha256` & `lock_sha256`
+## 14. Canonical Normalization, `catalog_sha256` & `lock_sha256`
 
 Whether you write concise shorthand TOML (`[fs]`, `[shell]`, `[tools]`, `[mcp]`, `args`, `returns`) or verbose canonical form (`[fs_roots]`, `[shell_profiles]`, `[js_tools]`, `[mcp_tools]`, `params_schema`, `result_schema`), `validateSignatureCatalog` deterministically normalizes the catalog into the exact same canonical `SignatureCatalog` object before computing `catalog_sha256`:
 
@@ -622,7 +661,7 @@ spl audit
 
 ---
 
-## 14. Programmatic Loading & Legacy JSON Support
+## 15. Programmatic Loading & Legacy JSON Support
 
 From TypeScript / Node.js (`spl-lang-v5`):
 
@@ -660,7 +699,7 @@ Legacy `.json` catalog files remain supported when explicitly passed via `-c cat
 
 ---
 
-## 15. Common Errors & Troubleshooting
+## 16. Common Errors & Troubleshooting
 
 | Error | Cause | Fix |
 |---|---|---|
@@ -668,10 +707,10 @@ Legacy `.json` catalog files remain supported when explicitly passed via `-c cat
 | `TOML parse error at L:C: Duplicate table header` | Defining `[models]` twice in the same file. | Merge keys under one `[models]` table, or use distinct subtables `[models.default]` and `[models.fast]`. |
 | `TOML parse error at L:C: Cannot extend inline table` | Defining `[web]` with `fetch = { ... }` and later adding `[web.fetch]`. | Pick either inline table syntax or `[web.fetch]` subtable syntax, not both. |
 | `E_UNKNOWN_CAPABILITY` | SPL calls a model/decision/fs/shell/tool name not declared in `spl.toml` / `catalog.toml` (or ungranted to a dependency). | Add the entry to the manifest (or grant it under `[dependencies.<name>.grant]`). |
-| `E_CAPABILITY_DENIED` | SPL calls `fs.write` or `fs.walk` on a root without that permission. | Grant the needed permission in `[fs]` (e.g. `"readwrite"` or `permissions = ["write"]`). |
-| `Capability grant error for '<dep>'` | `[dependencies.<dep>.grant]` tries to grant a model/root/permission/domain the host catalog does not have. | Declare the capability on the host catalog first, or narrow the dependency grant. |
+| `E_CAPABILITY_DENIED` | SPL calls `fs.write`/`fs.walk` without permission, or `sys.env("KEY")` not in `[env].allow`. | Grant the needed permission in `[fs]` or add the variable to `[env] allow = [...]`. |
+| `Capability grant error for '<dep>'` | `[dependencies.<dep>.grant]` tries to grant a model/root/permission/domain/method/env var the host catalog does not have. | Declare the capability on the host catalog first, or narrow the dependency grant. |
 | `E_PRIVATE_SYMBOL` | `use pkg::sym;` imports a function or type not marked `pub` in the dependency. | Mark the symbol `pub fn` / `pub async fn` / `pub type` in the library package. |
 | `E_UNRESOLVED_IMPORT` | Running `checkSource` directly on a file with `use` declarations without a project manifest. | Run with `spl.toml` (`spl check` / `spl run`) or call `auditAndLinkProject(...)`. |
-| `E_SCHEMA_NOT_STRICT` | `model.ask[Json]` or `model.ask[Map[Str, T]]` used with a `strict_schema = true` profile. | Use a closed record type `model.ask[{ ... }]`, or set `strict_schema = false` on that model profile. |
+| `E_SCHEMA_NOT_STRICT` | `model.ask[Json]`, `model.ask[Map[Str, T]]`, or optional record fields (`field?: T`) used with a `strict_schema = true` profile. | Use closed records with nullable `field: T?`, or set `strict_schema = false` on that model profile. |
 | `POLICY_DENIED: Shell profile cwd_root 'workspace' is not mounted` | A shell profile ran without `--mount workspace=<dir>`. | Pass `--mount workspace=.` (or the target directory) to `spl run`. |
 | `POLICY_DENIED: Unknown or unmounted fs root` | An `fs.*` call referenced a root declared in `spl.toml` that wasn't mounted. | Pass `--mount <root>=<dir>` to `spl run`. |

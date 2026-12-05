@@ -33,6 +33,36 @@ import {
   canonicalTypeString,
 } from "./types.js";
 
+function formatTypeAstForPrompt(t: TypeAst): string {
+  switch (t.kind) {
+    case "t_prim":
+      switch (t.name) {
+        case "null": return "Null";
+        case "bool": return "Bool";
+        case "int": return "Int";
+        case "float": return "Float";
+        case "string": return "Str";
+        case "json": return "Json";
+        case "void": return "Void";
+        case "Error": return "Error";
+      }
+    case "t_named":
+      return t.name;
+    case "t_str_lit":
+      return JSON.stringify(t.value);
+    case "t_list":
+      return `List[${formatTypeAstForPrompt(t.elem)}]`;
+    case "t_map":
+      return `Map[Str, ${formatTypeAstForPrompt(t.value)}]`;
+    case "t_nullable":
+      return `${formatTypeAstForPrompt(t.inner)}?`;
+    case "t_union":
+      return t.members.map(formatTypeAstForPrompt).join(" | ");
+    case "t_record":
+      return `{ ${t.fields.map((f) => `${f.name}${f.optional ? "?" : ""}: ${formatTypeAstForPrompt(f.type)}`).join(", ")} }`;
+  }
+}
+
 export interface ExportedSymbolInfo {
   kind: "fn" | "type";
   name: string;
@@ -710,6 +740,7 @@ export async function auditProjectDependencies(
           name: td.name,
           mangledName: typeMap.get(td.name)!,
           isPub: Boolean(td.isPub),
+          signature: `pub type ${td.name} = ${formatTypeAstForPrompt(td.typeAst)}`,
           pkgName: pkg.name,
           moduleName: modName,
           moduleIndex: i,
@@ -823,7 +854,7 @@ export async function auditProjectDependencies(
         if (info.kind === "fn" && info.signature) {
           importedSignatures.push(`use ${depName}::${name}; // ${info.signature}`);
         } else if (info.kind === "type") {
-          importedSignatures.push(`use ${depName}::${name}; // pub type ${name}`);
+          importedSignatures.push(`use ${depName}::${name}; // ${info.signature ?? `pub type ${name}`}`);
         }
       }
     }

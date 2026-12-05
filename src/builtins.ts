@@ -159,6 +159,59 @@ export function callBuiltin(id: string, args: SplValue[], hooks?: BuiltinHooks):
       });
       return { value: out, workUnits: codePointLength(tpl) + codePointLength(out) };
     }
+    case "str.base64_encode": {
+      const s = args[0] as string;
+      const encoded = Buffer.from(s, "utf8").toString("base64");
+      return { value: encoded, workUnits: codePointLength(s) + encoded.length };
+    }
+    case "str.base64_decode": {
+      const s = (args[0] as string).trim();
+      if (s.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(s)) {
+        throw new SplRecoverableError("ENCODING_ERROR", "Invalid Base64 string", false);
+      }
+      const buf = Buffer.from(s, "base64");
+      if (buf.toString("base64") !== s) {
+        throw new SplRecoverableError("ENCODING_ERROR", "Invalid Base64 string", false);
+      }
+      const dec = new TextDecoder("utf-8", { fatal: true });
+      try {
+        const out = dec.decode(buf);
+        return { value: out, workUnits: s.length + codePointLength(out) };
+      } catch {
+        throw new SplRecoverableError("ENCODING_ERROR", "Decoded Base64 bytes are not valid UTF-8", false);
+      }
+    }
+    case "str.url_encode": {
+      const s = args[0] as string;
+      const encoded = encodeURIComponent(s).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+      return { value: encoded, workUnits: codePointLength(s) + encoded.length };
+    }
+    case "str.parse_float": {
+      const raw = (args[0] as string).trim();
+      if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw)) {
+        return { value: null, workUnits: Math.max(1, raw.length) };
+      }
+      const n = Number(raw);
+      if (!Number.isFinite(n)) {
+        return { value: null, workUnits: Math.max(1, raw.length) };
+      }
+      return { value: normalizeFloat(n), workUnits: Math.max(1, raw.length) };
+    }
+    case "str.parse_int": {
+      const raw = (args[0] as string).trim();
+      if (!/^[+-]?\d+$/.test(raw)) {
+        return { value: null, workUnits: Math.max(1, raw.length) };
+      }
+      try {
+        const bi = BigInt(raw);
+        if (bi < -(1n << 63n) || bi > (1n << 63n) - 1n) {
+          return { value: null, workUnits: Math.max(1, raw.length) };
+        }
+        return { value: bi, workUnits: Math.max(1, raw.length) };
+      } catch {
+        return { value: null, workUnits: Math.max(1, raw.length) };
+      }
+    }
 
     // --- seq.* (pure non-callback list builtins) ---
     case "seq.len": {
@@ -491,6 +544,34 @@ export function callBuiltin(id: string, args: SplValue[], hooks?: BuiltinHooks):
       return { value: BigInt(Date.now()), workUnits: 1 };
     case "sys.iso_date":
       return { value: new Date().toISOString(), workUnits: 1 };
+    case "sys.date_add_days": {
+      const ymd = args[0] as string;
+      const days = args[1] as bigint;
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd);
+      if (!m) {
+        throw new SplRecoverableError("INVALID_ARGUMENT", `sys.date_add_days expects YYYY-MM-DD, got '${ymd}'`, false);
+      }
+      const year = Number(m[1]);
+      const month = Number(m[2]);
+      const day = Number(m[3]);
+      const base = new Date(Date.UTC(year, month - 1, day));
+      if (
+        base.getUTCFullYear() !== year ||
+        base.getUTCMonth() !== month - 1 ||
+        base.getUTCDate() !== day
+      ) {
+        throw new SplRecoverableError("INVALID_ARGUMENT", `Invalid calendar date '${ymd}'`, false);
+      }
+      const ms = base.getTime() + Number(days) * 86_400_000;
+      const out = new Date(ms);
+      if (!Number.isFinite(out.getTime())) {
+        throw new SplRecoverableError("INVALID_ARGUMENT", `Date arithmetic overflow for '${ymd}' + ${days}`, false);
+      }
+      const yy = String(out.getUTCFullYear()).padStart(4, "0");
+      const mm = String(out.getUTCMonth() + 1).padStart(2, "0");
+      const dd = String(out.getUTCDate()).padStart(2, "0");
+      return { value: `${yy}-${mm}-${dd}`, workUnits: 1 };
+    }
     case "sys.env": {
       const key = args[0] as string;
       const val = process.env[key];
@@ -501,6 +582,22 @@ export function callBuiltin(id: string, args: SplValue[], hooks?: BuiltinHooks):
     case "json.stringify": {
       const s = canonicalJsonStringify(args[0]);
       return { value: s, workUnits: codePointLength(s) };
+    }
+    case "json.strip_nulls": {
+      let work = 1;
+      const strip = (v: SplValue): SplValue => {
+        work++;
+        if (v === null || typeof v !== "object") return v;
+        if (Array.isArray(v)) return v.map(strip);
+        const entries: Array<[string, SplValue]> = [];
+        for (const k of sortKeysCodePoint(Object.keys(v))) {
+          if (v[k] !== null) {
+            entries.push([k, strip(v[k])]);
+          }
+        }
+        return makeSplObject(entries);
+      };
+      return { value: strip(args[0]), workUnits: work };
     }
     case "json.parse": {
       const text = args[0] as string;

@@ -27,7 +27,8 @@ Verified SPL v5 Module (.spl) + Content-Addressed Lockfile (spl.lock)
    └──► spl build --target ts|py: Dual-Target Transpiler -> standalone TypeScript or Python package
 ```
 
-- **Runtime owns control flow:** Named modules (`module <name>;`), `pub`/`use` imports, pipes (`|>`), lambdas (`(x) => expr`), ranges (`0..n`, `1..=n`), `loop {}`, `while`/`for`, exhaustive `switch`, `async`/`await`, `try`/`catch`, `try?`, checked 64-bit `Int`, finite `Float`, and orthogonal stdlib (`seq`, `rec`, `str`, `json`, `math`, `sys`) execute deterministically inside the AST interpreter.
+- **Runtime owns control flow:** Named modules (`module <name>;`), `pub`/`use` imports, optional record fields (`field?: T`), discriminated tagged record unions, pipes (`|>`), lambdas (`(x) => expr`), ranges (`0..n`, `1..=n`), `loop {}`, `while`/`for`, exhaustive `switch` with tag narrowing, `async`/`await`, `try`/`catch`, `try?`, checked 64-bit `Int`, finite `Float`, and orthogonal stdlib (`seq`, `rec`, `str`, `json`, `math`, `sys`) execute deterministically inside the AST interpreter.
+- **OpenAPI 3.0 package import:** Run `spl import <spec.yml|spec.json>` to generate a statically checked SPL package (`pub type` models + `pub async fn` clients calling `web.fetch` with custom/auth headers) and wire its `[dependencies]` + `[web.fetch]` grant into `spl.toml` automatically.
 - **Models are typed leaf data effects:**
   - `await model.decide`: Closed-set judgment via OpenAI logprob-scored softmax classifier with optional `min_confidence` thresholds and full probability vectors in the trace.
   - `await model.ask[T]`: Plain text or strict JSON-Schema-constrained generation via OpenAI Responses API, runtime-validated against `T`.
@@ -49,8 +50,8 @@ Translating natural language into verified SPL is a **4-stage pipeline** that se
    The emitted code is lexed (UTF-8 without BOM, CRLF normalized, 64-bit signed integer literal bounds checked, finite float literals verified) and parsed into a typed AST. Entry points are normalized to `fn main()` (either explicit `fn main` or script-shorthand top-level statements lowered to `main`, never both).
 3. **Static Type Checking & Capability Verification (`src/checker.ts`):**
    A Context-Free Grammar guarantees *syntax*, not *semantics*—so the static checker enforces every language and security invariant before anything runs:
-   - **Strict types & numerics:** No implicit `int`/`float` coercion (must cast explicitly via `as float` / `as int`), bitwise ops and `%` restricted to `int`, recursive type aliases forbidden (`E_RECURSIVE_TYPE`), and general unions forbidden (only closed string literal unions `"a" | "b"` and `T?`). Any non-void value widens directly into `json` fields such as `model.ask`'s `input` and `model.decide`'s `context`.
-   - **Nullability & flow-sensitive narrowing:** Direct `.field` or `[i]` access on `T?` fails with `E_NULLABLE_ACCESS` unless narrowed via `if (x != null)` or early-exit `if (x == null) { return ...; }` (immutable bindings only), coalesced with `??`, optional-chained with `?.`, or produced via `try? <expr>`.
+   - **Strict types & numerics:** No implicit `int`/`float` coercion (must cast explicitly via `as float` / `as int`), bitwise ops and `%` restricted to `int`, recursive type aliases forbidden (`E_RECURSIVE_TYPE`), and general unions forbidden (only closed string literal unions `"a" | "b"`, discriminated tagged record unions, and `T?`). Record types support optional fields (`field?: T`), string-valued records widen to `Map[Str, Str]` (e.g. for HTTP headers), and `Json as T` performs permissive external JSON decoding (tolerating omitted optional/nullable fields and stripping unknown extra API properties). Any non-void value widens directly into `json` fields such as `model.ask`'s `input` and `model.decide`'s `context`.
+   - **Nullability & flow-sensitive narrowing:** Direct `.field` or `[i]` access on `T?` fails with `E_NULLABLE_ACCESS` unless narrowed via `if (x != null)`, compound checks (`if (a != null and b != null)`, `if (!ok or x == null) { return ...; }`, `p == null or p > 0`), coalesced with `??`, optional-chained with `?.`, or produced via `try? <expr>`. Tagged record unions narrow automatically inside `switch x.<tag>` and `if x.<tag> == "..."`.
    - **Control flow & purity:** `switch` over `bool` or string literal unions must be exhaustive (`E_NON_EXHAUSTIVE_SWITCH`); `let` bindings and `input`s are immutable unless declared `let mut`; non-void functions must return on every path (`E_MISSING_RETURN`); `state` initializers must be pure (no effects or input/state reads).
    - **Catalog & schema compliance:** Every profile/root name passed to `model.ask`, `model.decide`, `fs.*`, and `shell.run` MUST be a compile-time string literal present in `catalog.toml` (with required `fs` permissions verified statically). Tool/shell args and returns are type-checked against catalog schemas, and `model.ask<T>` verifies `T` maps to OpenAI strict JSON Schema (`E_SCHEMA_NOT_STRICT`).
 4. **Bounded Check-Repair Loop (`src/host/openai_adapter.ts`):**
@@ -160,7 +161,8 @@ returns = { tier = '"free" | "pro" | "enterprise"', account_age_days = "int" }
 | **`[decisions]`** | `classifier_default = "gpt-4.1-mini"` | `adapter = "openai_logprobs"`, `top_logprobs = 20`, `store = false`. Override with `{ model = "...", top_logprobs = 10 }`. |
 | **`[fs]`** | `workspace = "read"` or `output = "readwrite"` | `"read"` grants `read`, `exists`, `list`, `stat` (plus `walk`); `"readwrite"` adds `write` and `append`. Max file size defaults to **1 MB**. Path traversal (`..`, absolute paths, symlink escapes) is always blocked. |
 | **`[web]` (`search`)** | `search = true` (or a number like `10`) | Enables `web.search` with `max_results_cap = 5` (or the specified number). |
-| **`[web]` (`fetch`)** | `fetch = ["example.com", "*.docs.org"]` (or `true`) | Enables `GET`/`HEAD` requests to the listed domains (`*` wildcard subdomains supported), **SSRF private/loopback IP blocking always on**, max 3 redirects, 512 KB response cap. For `POST` or custom caps, use `[web.fetch]`. |
+| **`[web]` (`fetch`)** | `fetch = ["example.com", "*.docs.org"]` (or `true`) | Enables `GET`/`HEAD` requests to the listed domains (`*` wildcard subdomains supported), **SSRF private/loopback IP blocking always on**, 30s default timeout, max 3 redirects (sensitive headers stripped on cross-origin redirects), 512 KB response cap, and automatic trace redaction for `Authorization`/`Cookie`/`X-Api-Key`. For `POST`/`PUT`/`PATCH`/`DELETE` or custom caps/timeouts, use `[web.fetch]`. |
+| **`[env]`** | `allow = ["API_KEY", "API_USER"]` | Optional allowlist restricting `sys.env("KEY")` both statically (`E_CAPABILITY_DENIED`) and at runtime (`POLICY_DENIED`). |
 | **`[shell.<name>]`** | `cmd = ["git", "status", "--", "${path}"]`, `cwd = "workspace"`, `args = { "path?" = "string" }` | Runs directly via `execFile` (`shell: false`, zero shell interpolation!). Defaults: empty env, 10s timeout, 64 KB stdout/stderr cap. Optional `${param}` segments are omitted when `null`. |
 | **`[tools.<name>]`** | `args = { ... }`, `returns = { ... }` | Registers a typed host JS tool (`tool.<name>(args)`). Defaults to 10s timeout. Arguments and return values are statically checked at compile time and validated at runtime. |
 | **`[mcp.<server>.<tool>]`** | `args = { ... }`, `returns = { ... }` | Registers a typed MCP server tool (`mcp.<server>.<tool>(args)`). Defaults to 10s timeout. |
@@ -318,6 +320,66 @@ spl run triage.spl -c catalog.toml --mcp-config mcp_servers.json --inputs inputs
 ```
 
 *(For local mocks or custom programmatic MCP bridges, you can also pass `--mcp-module ./my_mcp_bridge.mjs` exporting `export default async function(server, tool, args) { ... }`.)*
+
+---
+
+### 4. OpenAPI 3.0 Import & Authenticated REST APIs (`spl import` + `web.fetch` Headers)
+
+Generate a statically checked SPL package directly from any OpenAPI 3.0 YAML or JSON specification—complete with `pub type` request/response models and `pub async fn` client functions implemented over `web.fetch`:
+
+**Step 1 — Import an OpenAPI 3.0 spec from the CLI:**
+```bash
+# Generates ./packages/sabre_flight_search/{spl.toml, src/sabre_flight_search.spl}
+# and wires [dependencies.sabre_flight_search] + [web.fetch] grants into ./spl.toml & spl.lock
+spl import ./sabre-flightsearch-v1.yml --name sabre_flight_search
+
+# Optional flags:
+#   -o, --out <dir>        Custom package directory (default: ./packages/<name>)
+#       --base-url <url>   Override OpenAPI servers[0].url
+#   -c, --catalog <file>   Target spl.toml / catalog.toml to register into
+#       --no-add           Generate the package without modifying the project catalog
+```
+*(If a documentation portal sits behind a WAF/login page and returns HTML when fetched by URL, download `spec.yml` locally and pass the file path to `spl import`.)*
+
+**Step 2 — Use the imported functions & send custom headers via `web.fetch`:**
+Every generated operation accepts `config: ClientConfig` (`{ base_url?: Str, headers?: Map[Str, Str] }`), merges default headers (`Content-Type`, `Accept`, and OpenAPI `in: header` parameters) with `config.headers`, strips `null` optional fields via `json.strip_nulls()`, calls `await web.fetch(...)`, and permissively decodes the response (`json.parse(resp.body) as ResponseType`):
+
+```spl
+module flight_deals;
+
+use sabre_flight_search::{ flight_search_post, FlightSearchRequest };
+
+pub async fn search_beach(origin: Str, token: Str) -> List[Str] {
+  let today = str.slice(sys.iso_date(), 0, 10);
+  let req: FlightSearchRequest = #{
+    departureLocation: #{ locationType: "Airport", locationCode: origin },
+    arrivalLocations: [#{
+      locationFilter: "Limit To",
+      location: #{ locationType: "Theme", locationCode: "BEACH" }
+    }],
+    departureDateRange: #{ fromDate: today, toDate: sys.date_add_days(today, 60) },
+    lengthsOfStay: [3, 5]
+  };
+
+  let res = await flight_search_post(req, #{
+    headers: #{ "Authorization": `Bearer ${token}` }
+  });
+  let data = res.data;
+  if !res.ok or data == null {
+    return List[Str]();
+  }
+  return data.offers
+    |> seq.filter((o) => (str.parse_float(o.totalPrice.amount) ?? 999999.0) <= 500.0)
+    |> seq.map((o) => o.id);
+}
+```
+
+**REST-Friendly Language, Stdlib & Security Features:**
+- **Sending headers in `web.fetch`:** Pass `headers` as either an inline literal (`#{ "Authorization": "Bearer ...", "Content-Type": "application/json" }`), a string-valued record variable, or a `Map[Str, Str]` (`headers` and `body` may also be `null`). Supported methods: `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`.
+- **Automatic secret safety:** `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, and `X-Auth-Token` headers are automatically redacted to `"[REDACTED]"` in `NormativeTrace` and WAL files (while preserving `spl replay --strict`) and stripped on cross-origin 3xx redirects.
+- **Optional record fields & tagged unions:** Declare optional keys with `field?: T` (omitted keys read as `null`; use `json.strip_nulls()` before `json.stringify()` to omit `null` values) and polymorphic variants as discriminated unions (`SingleLocation | ListLocation`) with exhaustive `switch loc.locationType` narrowing.
+- **Encoding, parsing & date builtins:** `str.base64_encode`, `str.base64_decode`, `str.url_encode`, `str.parse_float`, `str.parse_int`, `json.strip_nulls`, and `sys.date_add_days(ymd, days)`.
+- **Environment allowlist (`[env]`):** Optionally restrict `sys.env("KEY")` in `spl.toml` with `[env] allow = ["SABRE_EPR", "SABRE_PASSWORD"]` (and grant subsets to dependencies via `[dependencies.<name>.grant.env]`).
 
 ---
 
@@ -630,7 +692,9 @@ spl build src/analytics.spl --target py -o out_py
 
 | SPL Construct | TypeScript (`--target ts`) | Python (`--target py`) |
 |---|---|---|
-| `pub type Order = { id: Str, total: Int };` | `export interface Order { id: string; total: number; }` | `class Order(TypedDict): id: str; total: int` |
+| `pub type Order = { id: Str, note?: Str };` | `export interface Order { id: string; note?: string \| null; }` | `class Order(TypedDict, total=False): id: str; note: str \| None` |
+| `type Loc = SingleLoc \| ListLoc;` | `export type Loc = SingleLoc \| ListLoc;` | `Loc = SingleLoc \| ListLoc` |
+| `json.parse(body) as Resp` | `_splDecodeJson<Resp>(json.parse(body), schema)` | `_spl_decode_json(_spl_json.parse(body), schema)` |
 | `List[T]`, `Map[Str, T]`, `T?` | `T[]`, `Record<string, T>`, `T \| null` | `list[T]`, `dict[str, T]`, `T \| None` |
 | `pub fn f(...) -> R` / `pub async fn` | `export function f(...): R` / `export async function` | `def f(...) -> R:` / `async def f(...) -> R:` |
 | `xs \|> seq.filter((o) => o.total >= 20)` | `seq.filter(xs, ((o) => (o.total >= 20)))` | `_spl_seq.filter(xs, (lambda o: (_spl_get(o, "total") >= 20)))` |
@@ -685,6 +749,7 @@ Run `spl <command> --help` for detailed flags and examples.
 | `spl check <file.spl\|-> [-c spl.toml]` | Parse, link dependencies, and statically type/capability-check an `.spl` file without executing |
 | `spl run <file.spl\|spl.toml\|.txt> [spl.toml] [--fn name] [-i inputs.json] [--arg k=v\|@file]... [-s state.json] [--commit-state] [--mount root=dir]... [--js-tools mod.mjs] [--mcp-config file.json] [--wal wal.jsonl] [--trace-out trace.json] [--json\|--result-only]` | Interpret `.spl` AST in Node.js (opens interactive function menu for named modules when `--fn` is omitted) |
 | `spl replay <file.spl> [-c spl.toml] -t <trace.json> [--strict] [--wal wal.jsonl]` | Strictly verify a trace offline or resume from a WAL |
+| `spl import <openapi.yml\|json\|url> [-n pkg] [-o dir] [--base-url url] [-c spl.toml] [--no-add]` | Generate a statically checked SPL package (types + `web.fetch` functions) from an OpenAPI 3.0 spec and wire it into `spl.toml` & `spl.lock` |
 | `spl add <name[@version]> [--path dir \| --git url [--tag\|--rev\|--branch] \| --registry dir\|url]` | Add a dependency to `spl.toml` (defaults to pure), audit capabilities, and update `spl.lock` |
 | `spl remove <name>` | Remove a dependency (and its `[dependencies.<name>.grant]` tables) from `spl.toml` and update `spl.lock` |
 | `spl install [--frozen] [--registry dir\|url]` | Fetch, cache (`~/.spl/cache`), statically audit capabilities, and verify/write `spl.lock` |

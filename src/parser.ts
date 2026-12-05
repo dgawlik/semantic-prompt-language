@@ -394,12 +394,22 @@ class Parser {
     }
     if (this.isPunct("{")) {
       const start = this.advance().span;
-      const fields: Array<{ name: string; type: TypeAst; span: Span }> = [];
+      const fields: Array<{ name: string; type: TypeAst; optional?: boolean; span: Span }> = [];
       while (!this.isPunct("}")) {
         const fName = this.expectIdent(true);
+        let optional = false;
+        if (this.isPunct("?")) {
+          this.advance();
+          optional = true;
+        }
         this.expectPunct(":");
         const fType = this.parseTypeExpr();
-        fields.push({ name: fName.value, type: fType, span: this.mergeSpan(fName.span, fType.span) });
+        fields.push({
+          name: fName.value,
+          type: fType,
+          ...(optional ? { optional: true } : {}),
+          span: this.mergeSpan(fName.span, fType.span),
+        });
         if (this.isPunct(",")) {
           this.advance();
           if (this.isPunct("}")) break;

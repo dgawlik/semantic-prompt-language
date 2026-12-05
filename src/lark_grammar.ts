@@ -380,8 +380,8 @@ export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): strin
       : "";
 
   const sysOps = allowSysHttpReq
-    ? '"now_ms" | "iso_date" | "sleep_ms" | "env" | "log" | "http_req"'
-    : '"now_ms" | "iso_date" | "sleep_ms" | "env" | "log"';
+    ? '"now_ms" | "iso_date" | "date_add_days" | "sleep_ms" | "env" | "log" | "http_req"'
+    : '"now_ms" | "iso_date" | "date_add_days" | "sleep_ms" | "env" | "log"';
 
   const genericUseRule =
     'use_decl: "use" IDENT "::" ("{" (IDENT | TYPE_IDENT) ("," (IDENT | TYPE_IDENT))* ","? "}" | IDENT | TYPE_IDENT) ";"';
@@ -436,8 +436,11 @@ ${programHeaderSection}
 param_list: param ("," param)*
 param: IDENT ":" type_expr
 
-type_expr: str_union_type | nullable_type
+type_expr: str_union_type | union_or_nullable_type
 str_union_type: STRING ("|" STRING)+ "?"?
+union_or_nullable_type: record_or_named_type ("|" record_or_named_type)+ "?"?
+                      | nullable_type
+record_or_named_type: "{" field_type_list? "}" | TYPE_IDENT
 nullable_type: base_type "?"?
 base_type: "Null" | "Bool" | "Int" | "Float" | "Str" | "Json" | "Void" | "Error"
          | "List" "[" type_expr "]"
@@ -445,7 +448,8 @@ base_type: "Null" | "Bool" | "Int" | "Float" | "Str" | "Json" | "Void" | "Error"
          | "{" field_type_list? "}"
          | TYPE_IDENT
 field_type_list: field_type ("," field_type)* ","?
-field_type: FIELD_IDENT ":" type_expr
+field_type: FIELD_IDENT "?"? ":" field_value_type
+field_value_type: STRING ("|" STRING)* "?"? | union_or_nullable_type
 
 strict_type_expr: str_union_type | strict_base_type "?"?
 strict_base_type: "Null" | "Bool" | "Int" | "Float" | "Str"
@@ -508,8 +512,8 @@ builtin_call: "seq" "." ("map" | "filter" | "flat_map" | "sort_by" | "group_by" 
             | "seq" "." "reduce" "(" expr "," expr "," lambda2 ")"
             | "seq" "." ("slice" | "concat" | "len" | "unique") "(" arg_list ")"
             | "rec" "." ("keys" | "values" | "entries" | "get" | "del" | "has" | "merge" | "set") "(" arg_list ")"
-            | "str" "." ("trim" | "lower" | "upper" | "len" | "split" | "join" | "match" | "contains" | "starts_with" | "ends_with" | "slice" | "replace" | "fmt") "(" arg_list ")"
-            | "json" "." ("stringify" | "parse") "(" expr ")"
+            | "str" "." ("trim" | "lower" | "upper" | "len" | "split" | "join" | "match" | "contains" | "starts_with" | "ends_with" | "slice" | "replace" | "fmt" | "base64_encode" | "base64_decode" | "url_encode" | "parse_float" | "parse_int") "(" arg_list ")"
+            | "json" "." ("stringify" | "parse" | "strip_nulls") "(" expr ")"
             | "math" "." ("abs" | "floor" | "ceil" | "round" | "min" | "max" | "pow" | "clamp") "(" arg_list ")"
             | "sys" "." (${sysOps}) "(" arg_list? ")"
 
@@ -517,8 +521,8 @@ pipe_builtin_call: "seq" "." ("map" | "filter" | "flat_map" | "sort_by" | "group
                  | "seq" "." "reduce" "(" expr "," lambda2 ")"
                  | "seq" "." ("slice" | "concat" | "len" | "unique") "(" arg_list? ")"
                  | "rec" "." ("keys" | "values" | "entries" | "get" | "del" | "has" | "merge" | "set") "(" arg_list? ")"
-                 | "str" "." ("trim" | "lower" | "upper" | "len" | "split" | "join" | "match" | "contains" | "starts_with" | "ends_with" | "slice" | "replace") "(" arg_list? ")"
-                 | "json" "." ("stringify" | "parse") "(" ")"
+                 | "str" "." ("trim" | "lower" | "upper" | "len" | "split" | "join" | "match" | "contains" | "starts_with" | "ends_with" | "slice" | "replace" | "base64_encode" | "base64_decode" | "url_encode" | "parse_float" | "parse_int") "(" arg_list? ")"
+                 | "json" "." ("stringify" | "parse" | "strip_nulls") "(" ")"
                  | "math" "." ("abs" | "floor" | "ceil" | "round" | "min" | "max" | "pow" | "clamp") "(" arg_list? ")"
 
 ${effectSection}literal: "null" | "true" | "false" | FLOAT | INT | STRING

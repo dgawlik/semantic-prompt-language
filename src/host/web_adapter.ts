@@ -15,6 +15,9 @@ export type WebSearchProvider = (
   opts: { max_results: number; domain?: string }
 ) => Promise<WebSearchResultItem[]>;
 
+const SENSITIVE_REDIRECT_HEADERS = new Set(["authorization", "proxy-authorization", "cookie"]);
+const METHODS_WITH_BODY = new Set<WebMethod>(["POST", "PUT", "PATCH", "DELETE"]);
+const DEFAULT_WEB_FETCH_TIMEOUT_MS = 30_000;
 export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
 export type FetchFn = typeof fetch;
 
@@ -148,24 +151,40 @@ export class WebAdapter {
     }
 
     let currentUrl = args.url as string;
-    const reqHeaders = (args.headers as SplObject | undefined) ?? {};
+    const rawHeaders = args.headers;
+    const reqHeaders =
+      rawHeaders && typeof rawHeaders === "object" && !Array.isArray(rawHeaders)
+        ? (rawHeaders as SplObject)
+        : {};
     const body = typeof args.body === "string" ? args.body : undefined;
+    const timeoutMs = policy.timeout_ms ?? DEFAULT_WEB_FETCH_TIMEOUT_MS;
+    const initialOrigin = (() => {
+      try {
+        return new URL(currentUrl).origin;
+      } catch {
+        return "";
+      }
+    })();
 
     const startMs = Date.now();
     try {
       for (let hops = 0; hops <= policy.max_redirects; hops++) {
         await this.checkUrlPolicy(currentUrl);
+        const currentOrigin = new URL(currentUrl).origin;
+        const crossOrigin = hops > 0 && currentOrigin !== initialOrigin;
 
         const headersInit: Record<string, string> = {};
         for (const [k, v] of Object.entries(reqHeaders)) {
+          if (crossOrigin && SENSITIVE_REDIRECT_HEADERS.has(k.toLowerCase())) continue;
           headersInit[k] = String(v);
         }
 
         const resp = await this.fetchFn(currentUrl, {
           method,
           headers: headersInit,
-          body: method === "POST" ? body : undefined,
+          body: METHODS_WITH_BODY.has(method) ? body : undefined,
           redirect: "manual",
+          signal: AbortSignal.timeout(timeoutMs),
         });
 
         if (resp.status >= 300 && resp.status < 400 && resp.headers.get("location")) {

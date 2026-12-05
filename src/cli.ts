@@ -29,9 +29,11 @@ import {
   createOfficialOpenAiClient,
   findManifestInDir,
   formatAuditTree,
+  generateSplPackageFromOpenApi,
   linkAndCheckSource,
   packSplPackage,
   parseLockfile,
+  parseOpenApiDocument,
   parsePackageManifestText,
   publishSplPackage,
   removeDependencyFromToml,
@@ -40,6 +42,8 @@ import {
   translateProseToSpl,
   upsertDependencyInToml,
   validateRuntimeValue,
+  wireImportedPackageIntoCatalogToml,
+  writeGeneratedOpenApiPackage,
 } from "./index.js";
 import { EffectRecord, EffectStartEvent, NormativeTrace, RuntimeLimits, formatEffectArgsForDisplay } from "./interpreter.js";
 import { StreamingSplPrinter, formatSplSource } from "./cli_highlight.js";
@@ -192,6 +196,7 @@ function printMainHelp(): void {
       `  ${c.cyan("init")}       Scaffold a starter spl.toml (or catalog.toml) with embedded [workflow]`,
       "",
       c.bold("PACKAGE & BUILD COMMANDS"),
+      `  ${c.cyan("import")}     Generate a typed SPL package from an OpenAPI 3.0 YAML/JSON spec and wire into catalog`,
       `  ${c.cyan("add")}        Add a dependency (--path, --git, or registry version) to spl.toml & lock`,
       `  ${c.cyan("remove")}     Remove a dependency from spl.toml and update spl.lock`,
       `  ${c.cyan("install")}    Fetch, cache, verify, and audit dependencies into spl.lock`,
@@ -327,6 +332,23 @@ function printCommandHelp(cmd: string): void {
       "",
       c.bold("OPTIONS"),
       "      --force                Overwrite existing files if present",
+    ],
+    import: [
+      `${c.bold("spl import")} <openapi.yml|openapi.json|url> [options]`,
+      "",
+      "Generate a statically verified SPL v5 package (types + async web.fetch client functions) from an OpenAPI 3.0 specification and register it in the project catalog.",
+      "",
+      c.bold("OPTIONS"),
+      "  -n, --name <pkg>           SPL package & module name (default: sanitized OpenAPI info.title)",
+      "  -o, --out <dir>            Output package directory (default: ./packages/<pkg>)",
+      "      --base-url <url>       Override default server base URL from the OpenAPI spec",
+      "  -c, --catalog <file>       Target spl.toml / catalog.toml to wire dependency + web.fetch grant into",
+      "      --no-add               Generate the SPL package without modifying the project catalog",
+      "      --json                 Print machine-readable summary JSON",
+      "  -q, --quiet                Suppress status output",
+      "",
+      c.bold("EXAMPLE"),
+      "  spl import ./sabre-flightsearch-v1.yml --name sabre_flight_search",
     ],
     add: [
       `${c.bold("spl add")} <name[@version]> [options]`,
@@ -1924,6 +1946,136 @@ function resolveManifestForPkgCmd(flagPath?: string, fallbackDir = "."): { manif
   return { manifestPath: found, projectDir: path.dirname(found) };
 }
 
+async function cmdImport(rawArgs: string[]): Promise<void> {
+  const parsed = parseFlags(rawArgs, [
+    { name: "name", short: "n", takesValue: true },
+    { name: "out", short: "o", takesValue: true },
+    { name: "base-url", aliases: ["baseUrl"], takesValue: true },
+    { name: "catalog", short: "c", aliases: ["manifest"], takesValue: true },
+    { name: "no-add", takesValue: false },
+    { name: "json", takesValue: false },
+    { name: "quiet", short: "q", takesValue: false },
+    { name: "help", short: "h", takesValue: false },
+  ]);
+  if (parsed.bools.help || parsed.positionals.length === 0) {
+    printCommandHelp("import");
+    if (!parsed.bools.help) process.exitCode = 1;
+    return;
+  }
+
+  const specArg = parsed.positionals[0];
+  let specText: string;
+  if (/^https?:\/\//i.test(specArg)) {
+    const resp = await fetch(specArg, { headers: { Accept: "application/yaml, application/json, text/yaml, */*" } });
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch OpenAPI spec '${specArg}': HTTP ${resp.status}`);
+    }
+    specText = await resp.text();
+  } else {
+    const absSpec = path.resolve(specArg);
+    if (!fs.existsSync(absSpec)) {
+      throw new Error(`OpenAPI spec file not found: '${specArg}'`);
+    }
+    specText = fs.readFileSync(absSpec, "utf8");
+  }
+
+  const doc = parseOpenApiDocument(specText, specArg);
+  const generated = generateSplPackageFromOpenApi(doc, {
+    packageName: parsed.values.name,
+    baseUrl: parsed.values["base-url"],
+  });
+
+  // Determine project catalog (if wiring into current project)
+  let manifestPath: string | undefined;
+  let projectDir = process.cwd();
+  if (!parsed.bools["no-add"]) {
+    if (parsed.values.catalog) {
+      manifestPath = path.resolve(parsed.values.catalog);
+      projectDir = path.dirname(manifestPath);
+      if (!fs.existsSync(manifestPath)) {
+        fs.writeFileSync(
+          manifestPath,
+          `[package]\nname = ${JSON.stringify(path.basename(projectDir))}\nversion = "0.1.0"\nspl_version = "5"\n`,
+          "utf8"
+        );
+      }
+    } else {
+      const found = findManifestInDir(process.cwd());
+      if (found) {
+        manifestPath = found;
+        projectDir = path.dirname(found);
+      }
+    }
+  }
+
+  const outDir = parsed.values.out
+    ? path.resolve(parsed.values.out)
+    : path.resolve(projectDir, "packages", generated.packageName);
+  const written = writeGeneratedOpenApiPackage(generated, outDir);
+
+  let lockPath: string | undefined;
+  let lockSha256: string | undefined;
+  if (manifestPath && !parsed.bools["no-add"]) {
+    let relPath = path.relative(projectDir, written.outDir).replace(/\\/g, "/");
+    if (!relPath.startsWith(".")) relPath = `./${relPath}`;
+    const before = fs.readFileSync(manifestPath, "utf8");
+    const updated = wireImportedPackageIntoCatalogToml(before, {
+      packageName: generated.packageName,
+      relPath,
+      domains: generated.domains,
+      methods: generated.methods,
+    });
+    const manifest = parsePackageManifestText(updated, manifestPath);
+    const audit = await auditProjectDependencies(projectDir, manifest);
+    fs.writeFileSync(manifestPath, updated, "utf8");
+    lockPath = path.join(projectDir, "spl.lock");
+    fs.writeFileSync(lockPath, serializeLockfile(audit.lock), "utf8");
+    lockSha256 = audit.lockSha256;
+  }
+
+  if (parsed.bools.json || !process.stdout.isTTY) {
+    process.stdout.write(
+      JSON.stringify(
+        {
+          packageName: generated.packageName,
+          version: generated.version,
+          outDir: formatDisplayPath(written.outDir),
+          splToml: formatDisplayPath(written.tomlPath),
+          splFile: formatDisplayPath(written.splPath),
+          defaultBaseUrl: generated.defaultBaseUrl,
+          domains: generated.domains,
+          methods: generated.methods,
+          types: generated.types,
+          operations: generated.operations,
+          ...(manifestPath ? { catalog: formatDisplayPath(manifestPath) } : {}),
+          ...(lockPath ? { lockfile: formatDisplayPath(lockPath), lock_sha256: lockSha256 } : {}),
+        },
+        null,
+        2
+      ) + "\n"
+    );
+    return;
+  }
+
+  if (!parsed.bools.quiet) {
+    console.log(
+      `${c.green("✓")} Imported OpenAPI package ${c.cyan(generated.packageName)} ${c.dim(`v${generated.version}`)} -> ${c.cyan(formatDisplayPath(written.outDir))}`
+    );
+    console.log(
+      c.dim(
+        `  Generated ${generated.types.length} type(s) and ${generated.operations.length} function(s) (${generated.operations.map((o) => o.name).join(", ")})`
+      )
+    );
+    if (manifestPath) {
+      console.log(
+        c.dim(
+          `  Wired into ${formatDisplayPath(manifestPath)} with web.fetch grant [${generated.methods.join(", ")}] -> [${generated.domains.join(", ")}]`
+        )
+      );
+    }
+  }
+}
+
 async function cmdAdd(rawArgs: string[]): Promise<void> {
   const parsed = parseFlags(rawArgs, [
     { name: "path", takesValue: true },
@@ -2321,6 +2473,9 @@ async function main(): Promise<void> {
       return cmdRun(rest);
     case "replay":
       return cmdReplay(rest);
+    case "import":
+    case "import-openapi":
+      return cmdImport(rest);
     case "add":
       return cmdAdd(rest);
     case "remove":
@@ -2345,6 +2500,7 @@ async function main(): Promise<void> {
         "translate",
         "run",
         "replay",
+        "import",
         "add",
         "remove",
         "install",

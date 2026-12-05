@@ -1146,6 +1146,9 @@ class AstInterpreter {
         if (obj === null || typeof obj !== "object" || Array.isArray(obj)) {
           throw new SplTrapError("VM_INVARIANT_VIOLATION", `Property access '.${expr.property}' on non-record`);
         }
+        if (!Object.prototype.hasOwnProperty.call(obj, expr.property)) {
+          return null;
+        }
         return deepCloneSpl(obj[expr.property]);
       }
 
@@ -1204,16 +1207,30 @@ class AstInterpreter {
           return null;
         }
 
+        if (meta.builtinId === "sys.env") {
+          const envKey = callArgs[0] as string;
+          if (this.options.catalog?.env && !this.options.catalog.env.allow.includes(envKey)) {
+            throw new SplRecoverableError(
+              "POLICY_DENIED",
+              `Environment variable '${envKey}' is not allowed by catalog [env].allow`,
+              false
+            );
+          }
+          const res = callBuiltin(meta.builtinId, callArgs, { onLog: this.options.onLog });
+          this.checkMemory(logicalSizeBytes(res.value));
+          return res.value;
+        }
+
         if (meta.builtinId === "sys.http_req") {
           const method = callArgs[0] as string;
           const url = callArgs[1] as string;
-          const headers = callArgs[2] as SplObject;
+          const headers = callArgs[2] as SplObject | null;
           const body = callArgs[3] as string | null;
           const entries: Array<[string, SplValue]> = [
-            ["headers", headers],
             ["method", method],
             ["url", url],
           ];
+          if (headers !== null) entries.push(["headers", headers]);
           if (body !== null) entries.push(["body", body]);
           const effArgs = makeSplObject(entries);
           const res = await this.invokeEffect(
@@ -1316,7 +1333,11 @@ class AstInterpreter {
       case "eff_web_fetch": {
         const url = (await this.evalExpr(expr.args[0])) as string;
         const opts = expr.args[1] ? ((await this.evalExpr(expr.args[1])) as SplObject) : {};
-        const effArgs = makeSplObject([["url", url], ...Object.entries(opts)]);
+        const optEntries: Array<[string, SplValue]> = [["url", url]];
+        for (const [k, v] of Object.entries(opts)) {
+          if (v !== null) optEntries.push([k, v]);
+        }
+        const effArgs = makeSplObject(optEntries);
         const res = await this.invokeEffect(
           "web.fetch",
           "fetch",
@@ -1533,17 +1554,19 @@ class AstInterpreter {
     }
 
     const seq = this.effects.length;
-    const canonArgs = deepCloneSpl(args) as SplObject;
+    const liveArgs = deepCloneSpl(args) as SplObject;
+    const traceArgs = redactEffectArgsForTrace(kind, liveArgs);
 
     // Replay check
     if (seq < this.replayLog.length) {
       const recorded = this.replayLog[seq];
-      const expectedSig = canonicalJsonStringify({ seq, kind, target, args: canonArgs });
+      const recordedRedactedArgs = redactEffectArgsForTrace(recorded.kind, recorded.args);
+      const expectedSig = canonicalJsonStringify({ seq, kind, target, args: traceArgs });
       const recordedSig = canonicalJsonStringify({
         seq: recorded.seq,
         kind: recorded.kind,
         target: recorded.target,
-        args: recorded.args,
+        args: recordedRedactedArgs,
       });
       if (expectedSig !== recordedSig) {
         throw new SplTrapError(
@@ -1557,7 +1580,7 @@ class AstInterpreter {
           seq,
           kind,
           target,
-          args: deepCloneSpl(canonArgs) as SplObject,
+          args: deepCloneSpl(traceArgs) as SplObject,
           replayed: true,
         });
       }
@@ -1572,7 +1595,7 @@ class AstInterpreter {
           seq,
           kind,
           target,
-          args: canonArgs,
+          args: traceArgs,
           outcome: {
             status: "ok",
             value: vRes.value,
@@ -1597,7 +1620,7 @@ class AstInterpreter {
           seq,
           kind,
           target,
-          args: canonArgs,
+          args: traceArgs,
           outcome: { status: "error", error: errVal },
           ...(recorded.non_normative_meta ? { non_normative_meta: recorded.non_normative_meta } : {}),
         });
@@ -1621,7 +1644,7 @@ class AstInterpreter {
         seq,
         kind,
         target,
-        args: deepCloneSpl(canonArgs) as SplObject,
+        args: deepCloneSpl(traceArgs) as SplObject,
         replayed: false,
       });
     }
@@ -1631,7 +1654,7 @@ class AstInterpreter {
       seq,
       kind,
       target,
-      args: canonArgs,
+      args: liveArgs,
       schema: extra.schema,
       decideOptions: extra.decideOptions,
     });
@@ -1644,7 +1667,7 @@ class AstInterpreter {
           seq,
           kind,
           target,
-          args: canonArgs,
+          args: traceArgs,
           outcome: { status: "error", error: recErr.errObj },
           ...(dispatched.non_normative_meta ? { non_normative_meta: dispatched.non_normative_meta } : {}),
         };
@@ -1665,7 +1688,7 @@ class AstInterpreter {
         seq,
         kind,
         target,
-        args: canonArgs,
+        args: traceArgs,
         outcome: {
           status: "ok",
           value: vRes.value,
@@ -1691,7 +1714,7 @@ class AstInterpreter {
         seq,
         kind,
         target,
-        args: canonArgs,
+        args: traceArgs,
         outcome: { status: "error", error: recErr.errObj },
         ...(dispatched.non_normative_meta ? { non_normative_meta: dispatched.non_normative_meta } : {}),
       };
@@ -1700,6 +1723,28 @@ class AstInterpreter {
       throw recErr;
     }
   }
+}
+
+const SENSITIVE_TRACE_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "set-cookie",
+  "x-api-key",
+  "x-auth-token",
+]);
+
+export function redactEffectArgsForTrace(kind: EffectKind, args: SplObject): SplObject {
+  const copy = deepCloneSpl(args) as SplObject;
+  if (kind === "web.fetch" && copy.headers && typeof copy.headers === "object" && !Array.isArray(copy.headers)) {
+    const hdrs = copy.headers as SplObject;
+    const entries: Array<[string, SplValue]> = [];
+    for (const [k, v] of Object.entries(hdrs)) {
+      entries.push([k, SENSITIVE_TRACE_HEADERS.has(k.toLowerCase()) ? "[REDACTED]" : v]);
+    }
+    copy.headers = makeSplObject(entries);
+  }
+  return copy;
 }
 
 function caseLiteralValue(lit: CaseLiteral): SplValue {
