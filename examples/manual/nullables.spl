@@ -1,0 +1,15 @@
+
+
+
+type Person = {name: Str, age: Int} | null
+
+
+let mut p1: Person = #{ name: "Alice", age: 30 };
+
+// p1.name -> Error: cannot access property on a nullable type directly
+
+sys.log(p1?.name);
+
+p1?.name = "Bob";
+
+sys.log(p1?.name);
