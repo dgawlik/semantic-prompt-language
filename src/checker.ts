@@ -1257,21 +1257,52 @@ class Checker {
       case "record_lit": {
         const seen = new Set<string>();
         for (const e of expr.entries) {
-          if (seen.has(e.key)) {
-            this.err("E_DUPLICATE_FIELD", `Duplicate field '${e.key}' in object literal`, e.span);
+          if (e.kind === "field") {
+            if (seen.has(e.key)) {
+              this.err("E_DUPLICATE_FIELD", `Duplicate field '${e.key}' in object literal`, e.span);
+            }
+            seen.add(e.key);
           }
-          seen.add(e.key);
         }
 
         if (unwrapExp?.kind === "map") {
           for (const e of expr.entries) {
-            const vt = this.checkExpr(e.value, scope, unwrapExp.value);
-            if (!this.isExprAssignable(e.value, vt, unwrapExp.value)) {
-              this.err(
-                "E_TYPE_MISMATCH",
-                `Map value for '${e.key}' has type '${canonicalTypeString(vt)}', expected '${canonicalTypeString(unwrapExp.value)}'`,
-                e.value.span
-              );
+            if (e.kind === "spread") {
+              const st = this.checkExpr(e.expr, scope);
+              if (st.kind === "map") {
+                if (!isAssignable(st.value, unwrapExp.value)) {
+                  this.err(
+                    "E_TYPE_MISMATCH",
+                    `Spread map value type '${canonicalTypeString(st.value)}' is not assignable to '${canonicalTypeString(unwrapExp.value)}'`,
+                    e.span
+                  );
+                }
+              } else if (st.kind === "record") {
+                for (const f of st.fields) {
+                  if (!isAssignable(f.type, unwrapExp.value)) {
+                    this.err(
+                      "E_TYPE_MISMATCH",
+                      `Spread record field '${f.name}' has type '${canonicalTypeString(f.type)}', expected '${canonicalTypeString(unwrapExp.value)}'`,
+                      e.span
+                    );
+                  }
+                }
+              } else {
+                this.err(
+                  "E_TYPE_MISMATCH",
+                  `Cannot spread value of type '${canonicalTypeString(st)}' into '${canonicalTypeString(unwrapExp)}'`,
+                  e.span
+                );
+              }
+            } else {
+              const vt = this.checkExpr(e.value, scope, unwrapExp.value);
+              if (!this.isExprAssignable(e.value, vt, unwrapExp.value)) {
+                this.err(
+                  "E_TYPE_MISMATCH",
+                  `Map value for '${e.key}' has type '${canonicalTypeString(vt)}', expected '${canonicalTypeString(unwrapExp.value)}'`,
+                  e.value.span
+                );
+              }
             }
           }
           return finish(unwrapExp, { isMapLiteral: true });
@@ -1282,7 +1313,6 @@ class Checker {
             return finish(unwrapExp);
           }
           if (unwrapExp?.kind === "record") {
-            // Check if all fields are nullable -> fill implicitly in record check? No, require explicit or match empty record
             const allNullable = unwrapExp.fields.every((f) => f.type.kind === "nullable");
             if (allNullable) {
               return finish(makeRecord([]));
@@ -1298,9 +1328,13 @@ class Checker {
         if (unwrapExp?.kind === "record") {
           targetRec = unwrapExp;
         } else if (unwrapExp?.kind === "tagged_union") {
-          const tagEntry = expr.entries.find((e) => e.key === unwrapExp.tagField);
+          const tagEntry = expr.entries.find(
+            (e): e is Extract<typeof e, { kind: "field" }> => e.kind === "field" && e.key === unwrapExp.tagField
+          );
           if (tagEntry && tagEntry.value.kind === "lit_string") {
-            const v = unwrapExp.variants.find((vr) => vr.tags.includes((tagEntry.value as Extract<Expr, { kind: "lit_string" }>).value));
+            const v = unwrapExp.variants.find((vr) =>
+              vr.tags.includes((tagEntry.value as Extract<Expr, { kind: "lit_string" }>).value)
+            );
             if (v) targetRec = v.record;
           }
         }
@@ -1312,17 +1346,89 @@ class Checker {
           }
         }
 
-        const fields: RecordField[] = [];
+        const mergedFields = new Map<string, RecordField>();
+        let inferredMapVal: SplType | null = null;
         for (const e of expr.entries) {
-          const ef = expectedFieldMap.get(e.key);
-          const fieldExpected = ef ?? (unwrapExp?.kind === "json" ? T_JSON : undefined);
-          const vt = this.checkExpr(e.value, scope, fieldExpected);
-          if (vt.kind === "void") {
-            this.err("E_INVALID_TYPE", `Record field '${e.key}' cannot have void value`, e.value.span);
+          if (e.kind === "spread") {
+            const st = this.checkExpr(e.expr, scope);
+            if (inferredMapVal !== null) {
+              if (st.kind === "map") {
+                if (!isAssignable(st.value, inferredMapVal)) {
+                  this.err(
+                    "E_TYPE_MISMATCH",
+                    `Spread map value type '${canonicalTypeString(st.value)}' is not assignable to '${canonicalTypeString(inferredMapVal)}'`,
+                    e.span
+                  );
+                }
+              } else if (st.kind === "record") {
+                for (const f of st.fields) {
+                  if (!isAssignable(f.type, inferredMapVal)) {
+                    this.err(
+                      "E_TYPE_MISMATCH",
+                      `Spread record field '${f.name}' has type '${canonicalTypeString(f.type)}', expected '${canonicalTypeString(inferredMapVal)}'`,
+                      e.span
+                    );
+                  }
+                }
+              } else {
+                this.err(
+                  "E_TYPE_MISMATCH",
+                  `Cannot spread value of type '${canonicalTypeString(st)}' in map literal; expected a map or record`,
+                  e.span
+                );
+              }
+            } else if (st.kind === "record") {
+              for (const f of st.fields) {
+                mergedFields.set(f.name, {
+                  name: f.name,
+                  type: f.type,
+                  ...(f.optional ? { optional: true } : {}),
+                });
+              }
+            } else if (st.kind === "map") {
+              inferredMapVal = st.value;
+              for (const f of mergedFields.values()) {
+                if (!isAssignable(f.type, inferredMapVal)) {
+                  this.err(
+                    "E_TYPE_MISMATCH",
+                    `Field '${f.name}' has type '${canonicalTypeString(f.type)}', incompatible with spread map value type '${canonicalTypeString(inferredMapVal)}'`,
+                    e.span
+                  );
+                }
+              }
+            } else {
+              this.err(
+                "E_TYPE_MISMATCH",
+                `Cannot spread value of type '${canonicalTypeString(st)}' in record literal; expected a record or map`,
+                e.span
+              );
+            }
+          } else if (inferredMapVal !== null) {
+            const vt = this.checkExpr(e.value, scope, inferredMapVal);
+            if (!this.isExprAssignable(e.value, vt, inferredMapVal)) {
+              this.err(
+                "E_TYPE_MISMATCH",
+                `Map value for '${e.key}' has type '${canonicalTypeString(vt)}', expected '${canonicalTypeString(inferredMapVal)}'`,
+                e.value.span
+              );
+            }
+          } else {
+            const ef = expectedFieldMap.get(e.key);
+            const fieldExpected = ef ?? (unwrapExp?.kind === "json" ? T_JSON : undefined);
+            const vt = this.checkExpr(e.value, scope, fieldExpected);
+            if (vt.kind === "void") {
+              this.err("E_INVALID_TYPE", `Record field '${e.key}' cannot have void value`, e.value.span);
+            }
+            mergedFields.set(e.key, {
+              name: e.key,
+              type: ef && this.isExprAssignable(e.value, vt, ef) ? ef : vt,
+            });
           }
-          fields.push({ name: e.key, type: ef && this.isExprAssignable(e.value, vt, ef) ? ef : vt });
         }
-        return finish(makeRecord(fields));
+        if (inferredMapVal !== null) {
+          return finish(makeMap(inferredMapVal), { isMapLiteral: true });
+        }
+        return finish(makeRecord(Array.from(mergedFields.values())));
       }
 
       case "var_ref": {
@@ -1943,11 +2049,49 @@ class Checker {
       this.checkExpr(expr, scope);
       return present;
     }
-    const fields: Array<{ name: string; type: SplType }> = [];
+    const fieldMap = new Map<string, SplType>();
+    const explicitSeen = new Set<string>();
     for (const entry of expr.entries) {
-      if (present.has(entry.key)) {
+      if (entry.kind === "spread") {
+        const st = this.checkExpr(entry.expr, scope);
+        if (st.kind !== "record") {
+          this.err(
+            "E_TYPE_MISMATCH",
+            `Cannot spread non-record type '${canonicalTypeString(st)}' in ${label}`,
+            entry.span
+          );
+          continue;
+        }
+        for (const f of st.fields) {
+          const expected = allowed[f.name];
+          if (!expected) {
+            const allowedList = Object.keys(allowed).join(", ");
+            this.err(
+              "E_UNKNOWN_FIELD",
+              `Unknown option '${f.name}' from spread in ${label}. Allowed options: ${allowedList}`,
+              entry.span,
+              allowedList,
+              f.name
+            );
+            continue;
+          }
+          const ft = f.optional ? makeNullable(f.type) : f.type;
+          if (!isAssignable(ft, expected)) {
+            this.err(
+              "E_TYPE_MISMATCH",
+              `${label}.${f.name} expected '${canonicalTypeString(expected)}', got '${canonicalTypeString(ft)}'`,
+              entry.span
+            );
+          }
+          present.add(f.name);
+          fieldMap.set(f.name, expected);
+        }
+        continue;
+      }
+      if (explicitSeen.has(entry.key)) {
         this.err("E_DUPLICATE_FIELD", `Duplicate option '${entry.key}' in ${label}`, entry.span);
       }
+      explicitSeen.add(entry.key);
       present.add(entry.key);
       const expected = allowed[entry.key];
       if (!expected) {
@@ -1970,9 +2114,12 @@ class Checker {
           entry.value.span
         );
       }
-      fields.push({ name: entry.key, type: expected });
+      fieldMap.set(entry.key, expected);
     }
-    this.exprMeta.set(expr, { type: makeRecord(fields) });
+    this.exprMeta.set(
+      expr,
+      { type: makeRecord(Array.from(fieldMap.entries()).map(([name, type]) => ({ name, type }))) }
+    );
     return present;
   }
 

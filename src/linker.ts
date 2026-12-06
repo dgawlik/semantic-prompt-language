@@ -195,7 +195,11 @@ function rewriteExpr(expr: Expr, env: RewriteEnv, bound: Set<string>): Expr {
     case "record_lit":
       return {
         ...expr,
-        entries: expr.entries.map((e) => ({ ...e, value: rewriteExpr(e.value, env, bound) })),
+        entries: expr.entries.map((e) =>
+          e.kind === "spread"
+            ? { ...e, expr: rewriteExpr(e.expr, env, bound) }
+            : { ...e, value: rewriteExpr(e.value, env, bound) }
+        ),
       };
     case "var_ref": {
       if (bound.has(expr.name)) return expr;

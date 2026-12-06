@@ -1,0 +1,15 @@
+
+pub type SingleLoc = { locationType: "Airport" | "City", locationCode: Str };
+pub type ListLoc   = { locationType: "AirportList" | "CityList", locationCodes: List[Str] };
+pub type Location  = SingleLoc | ListLoc;  // discriminated tagged record union
+
+pub fn format_loc(loc: Location) -> Str {
+  switch loc.locationType {
+    case "Airport", "City": { return loc.locationCode; }
+    case "AirportList", "CityList": { return str.join(loc.locationCodes, ","); }
+  }
+}
+
+sys.log("Discriminated unions example");
+sys.log(format_loc({ locationType: "Airport", locationCode: "JFK" }));
+sys.log(format_loc({ locationType: "CityList", locationCodes: ["NYC", "LA"] }));

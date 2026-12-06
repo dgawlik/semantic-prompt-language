@@ -14,6 +14,8 @@ import {
   loadSplV5LarkGrammar,
   parse,
   runProgram,
+  transpileToPython,
+  transpileToTypeScript,
   validateSignatureCatalog,
 } from "../src/index.js";
 
@@ -197,6 +199,7 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
     assert.ok(fileGrammar.includes("use_decl:"));
     assert.ok(fileGrammar.includes('unary_expr: ("await" | "try" "?" | UNARY_OP) unary_expr'));
     assert.ok(fileGrammar.includes('record_lit: "#{" record_entry_list? "}"'));
+    assert.ok(fileGrammar.includes('record_entry: "..." expr | (FIELD_IDENT | STRING) ":" expr | IDENT'));
     assert.ok(fileGrammar.includes('"List" "[" type_expr "]"'));
     assert.ok(fileGrammar.includes('"Map" "[" "Str" "," type_expr "]"'));
     assert.ok(fileGrammar.includes("typed_empty_ctor:"));
@@ -517,6 +520,102 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
           createEmptyCatalog()
         ),
       (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_MISSING_AWAIT")
+    );
+  });
+
+  it("supports object spread (#{ ...base, k: v }) in grammar, checker, interpreter, and TS/Python transpilers", async () => {
+    const lark = buildCatalogLarkGrammar(createEmptyCatalog());
+    assert.ok(lark.includes('record_entry: "..." expr | (FIELD_IDENT | STRING) ":" expr | IDENT'));
+
+    const src = `
+      module spread_demo;
+
+      pub type User = { name: Str, role: Str, tags: List[Str], note?: Str };
+      pub type SingleLoc = { locationType: "Airport" | "City", locationCode: Str };
+      pub type ListLoc = { locationType: "AirportList" | "CityList", locationCodes: List[Str] };
+      pub type Location = SingleLoc | ListLoc;
+
+      pub fn run_spread() -> {
+        updated: User,
+        orig_role: Str,
+        orig_tags_len: Int,
+        loc_code: Str,
+        hdr_auth: Str?,
+        hdr_ct: Str?,
+        merged_val: Int
+      } {
+        let base: User = #{ name: "Ada", role: "viewer", tags: ["core"] };
+        let mut updated: User = #{ ...base, role: "admin", note: "promoted" };
+        updated.tags = seq.concat(updated.tags, ["ops"]);
+
+        let loc_a: SingleLoc = #{ locationType: "Airport", locationCode: "KRK" };
+        let loc_b: Location = #{ ...loc_a, locationCode: "WAW" };
+        let mut loc_code = "";
+        switch loc_b.locationType {
+          case "Airport", "City": { loc_code = loc_b.locationCode; }
+          case "AirportList", "CityList": { loc_code = str.join(loc_b.locationCodes, ","); }
+        }
+
+        let base_hdrs: Map[Str, Str] = #{ "Content-Type": "application/json" };
+        let full_hdrs = #{ ...base_hdrs, "Authorization": "Bearer xyz" };
+
+        let a = #{ x: 1, y: 2 };
+        let b = #{ y: 99, z: 3 };
+        let merged = #{ ...a, ...b };
+
+        return #{
+          updated,
+          orig_role: base.role,
+          orig_tags_len: seq.len(base.tags),
+          loc_code,
+          hdr_auth: rec.get(full_hdrs, "Authorization"),
+          hdr_ct: rec.get(full_hdrs, "Content-Type"),
+          merged_val: merged.x + merged.y + merged.z
+        };
+      }
+    `;
+
+    const checked = checkSource(src, createEmptyCatalog());
+    const trace = await runProgram({ source: src, entryFn: "run_spread" });
+    assert.equal(trace.result.status, "ok");
+    assert.deepStrictEqual(trace.result.value, {
+      hdr_auth: "Bearer xyz",
+      hdr_ct: "application/json",
+      loc_code: "WAW",
+      merged_val: 103n,
+      orig_role: "viewer",
+      orig_tags_len: 1n,
+      updated: { name: "Ada", note: "promoted", role: "admin", tags: ["core", "ops"] },
+    });
+
+    // Verify 1:1 transpilation to TypeScript (`...base`) and Python (`**base`)
+    const tsCode = transpileToTypeScript(checked.ast);
+    assert.ok(tsCode.includes("...base"), "TS output should emit object spread");
+    assert.ok(tsCode.includes("...base_hdrs"), "TS output should emit map spread");
+    const pyCode = transpileToPython(checked.ast);
+    assert.ok(pyCode.includes("**base"), "Python output should emit dict unpacking spread");
+    assert.ok(pyCode.includes("**base_hdrs"), "Python output should emit map dict unpacking");
+
+    // Negative checks: non-record spread, nullable spread, duplicate explicit key
+    assert.throws(
+      () => checkSource(`module bad_sp1; pub fn f() -> { x: Int } { return #{ ...42, x: 1 }; }`, createEmptyCatalog()),
+      (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_TYPE_MISMATCH")
+    );
+    assert.throws(
+      () =>
+        checkSource(
+          `module bad_sp2; pub fn f(u: { x: Int }?) -> { x: Int } { return #{ ...u, x: 1 }; }`,
+          createEmptyCatalog()
+        ),
+      (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_TYPE_MISMATCH")
+    );
+    assert.throws(
+      () =>
+        checkSource(
+          `module bad_sp3; pub fn f(u: { x: Int }) -> { x: Int } { return #{ ...u, x: 1, x: 2 }; }`,
+          createEmptyCatalog()
+        ),
+      (err: unknown) => err instanceof SplCompileError && err.diagnostics.some((d) => d.code === "E_DUPLICATE_FIELD")
     );
   });
 });

@@ -1013,6 +1013,10 @@ export type TemplatePart =
   | { kind: "text"; value: string; span: Span }
   | { kind: "expr"; expr: Expr; span: Span };
 
+export type RecordLitEntry =
+  | { kind: "field"; key: string; value: Expr; span: Span }
+  | { kind: "spread"; expr: Expr; span: Span };
+
 export type Expr =
   | { kind: "lit_null"; span: Span }
   | { kind: "lit_bool"; value: boolean; span: Span }
@@ -1023,7 +1027,7 @@ export type Expr =
   | { kind: "list_lit"; items: Expr[]; span: Span }
   | { kind: "typed_empty_list"; elemTypeAst: TypeAst; span: Span }
   | { kind: "typed_empty_map"; valueTypeAst: TypeAst; span: Span }
-  | { kind: "record_lit"; entries: Array<{ key: string; value: Expr; span: Span }>; span: Span }
+  | { kind: "record_lit"; entries: RecordLitEntry[]; span: Span }
   | { kind: "var_ref"; name: string; span: Span }
   | { kind: "unary"; op: UnaryOp; operand: Expr; span: Span }
   | { kind: "binary"; op: BinaryOp; left: Expr; right: Expr; span: Span }

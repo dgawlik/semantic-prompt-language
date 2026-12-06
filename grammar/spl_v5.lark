@@ -130,7 +130,7 @@ literal: "null" | "true" | "false" | FLOAT | INT | STRING
 list_lit: "[" arg_list? "]"
 record_lit: "#{" record_entry_list? "}"
 record_entry_list: record_entry ("," record_entry)* ","?
-record_entry: (FIELD_IDENT | STRING) ":" expr | IDENT
+record_entry: "..." expr | (FIELD_IDENT | STRING) ":" expr | IDENT
 
 template_str: "`" template_part* "`"
 template_part: TEMPLATE_TEXT | "${" expr "}"

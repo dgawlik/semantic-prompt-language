@@ -205,7 +205,7 @@ function exprContainsAwait(expr: Expr): boolean {
     case "list_lit":
       return expr.items.some(exprContainsAwait);
     case "record_lit":
-      return expr.entries.some((e) => exprContainsAwait(e.value));
+      return expr.entries.some((e) => exprContainsAwait(e.kind === "spread" ? e.expr : e.value));
     case "unary":
       return exprContainsAwait(expr.operand);
     case "binary":
@@ -258,7 +258,7 @@ function programUsesEffects(ast: ProgramAst): boolean {
         e.items.forEach(visitExpr);
         return;
       case "record_lit":
-        e.entries.forEach((en) => visitExpr(en.value));
+        e.entries.forEach((en) => visitExpr(en.kind === "spread" ? en.expr : en.value));
         return;
       case "unary":
         visitExpr(e.operand);
@@ -432,7 +432,9 @@ function tsExpr(expr: Expr, typeAliases: Map<string, TypeAst>): string {
     case "typed_empty_map":
       return `({} as Record<string, ${tsType(expr.valueTypeAst)}>)`;
     case "record_lit":
-      return `{ ${expr.entries.map((e) => `${JSON.stringify(e.key)}: ${tsExpr(e.value, typeAliases)}`).join(", ")} }`;
+      return `{ ${expr.entries
+        .map((e) => (e.kind === "spread" ? `...${tsExpr(e.expr, typeAliases)}` : `${JSON.stringify(e.key)}: ${tsExpr(e.value, typeAliases)}`))
+        .join(", ")} }`;
     case "var_ref":
       return expr.name;
     case "unary":
@@ -755,7 +757,9 @@ function pyExpr(expr: Expr, typeAliases: Map<string, TypeAst>): string {
     case "typed_empty_map":
       return "{}";
     case "record_lit":
-      return `{${expr.entries.map((e) => `${JSON.stringify(e.key)}: ${pyExpr(e.value, typeAliases)}`).join(", ")}}`;
+      return `{${expr.entries
+        .map((e) => (e.kind === "spread" ? `**${pyExpr(e.expr, typeAliases)}` : `${JSON.stringify(e.key)}: ${pyExpr(e.value, typeAliases)}`))
+        .join(", ")}}`;
     case "var_ref":
       return expr.name;
     case "unary": {

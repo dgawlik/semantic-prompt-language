@@ -60,7 +60,7 @@ function ansi(enabled: boolean, code: string, text: string): string {
 }
 
 const TOKEN_RX =
-  /(\/\/.*$|`(?:\\.|[^`])*`|"(?:\\.|[^"\\])*"|\b(?:model|web|fs|shell|tool|mcp)\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?|\b(?:seq|rec|str|list|map|math|json|sys)\.[A-Za-z_][A-Za-z0-9_]*|\b0[xX][0-9a-fA-F_]+\b|\b\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b|\?\?|\?\.\[|\?\.|\|>|=>|\.\.=|\.\.|#\{|::|->|>>>|<<|>>|==|!=|<=|>=|&&|\|\|)/g;
+  /(\/\/.*$|`(?:\\.|[^`])*`|"(?:\\.|[^"\\])*"|\b(?:model|web|fs|shell|tool|mcp)\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?|\b(?:seq|rec|str|list|map|math|json|sys)\.[A-Za-z_][A-Za-z0-9_]*|\b0[xX][0-9a-fA-F_]+\b|\b\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b|\?\?|\?\.\[|\?\.|\|>|=>|\.\.\.|\.\.=|\.\.|#\{|::|->|>>>|<<|>>|==|!=|<=|>=|&&|\|\|)/g;
 
 /**
  * Syntax-highlight a single line of SPL v5 source using ANSI escape codes.
@@ -104,6 +104,7 @@ export function highlightSplLine(line: string, useColor: boolean): string {
       word === "->" ||
       word === "|>" ||
       word === "=>" ||
+      word === "..." ||
       word === ".." ||
       word === "..=" ||
       word === "#{"

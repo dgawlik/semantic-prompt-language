@@ -1189,35 +1189,41 @@ class Parser {
     this.noBareRecordBrace = false;
     try {
       const start = this.isPunct("#{") ? this.advance().span : this.expectPunct("{").span;
-      const entries: Array<{ key: string; value: Expr; span: Span }> = [];
+      const entries: import("./types.js").RecordLitEntry[] = [];
       if (!this.isPunct("}")) {
         while (true) {
-          const kt = this.peek();
-          let key: string;
-          if (kt.kind === "STRING") {
-            this.advance();
-            key = kt.value;
-          } else if (kt.kind === "IDENT") {
-            this.advance();
-            key = kt.value;
+          if (this.isPunct("...")) {
+            const spreadTok = this.advance();
+            const spreadExpr = this.parseExpr();
+            entries.push({ kind: "spread", expr: spreadExpr, span: this.mergeSpan(spreadTok.span, spreadExpr.span) });
           } else {
-            this.fail("E_PARSE_RECORD_KEY", `Expected identifier or string key, found '${kt.value || kt.kind}'`, kt.span);
-          }
-          let value: Expr;
-          if (kt.kind === "IDENT" && !this.isPunct(":")) {
-            if (KEYWORDS.has(kt.value)) {
-              this.fail(
-                "E_PARSE_RECORD_KEY",
-                `Shorthand record field cannot be keyword '${kt.value}'; use '${kt.value}: <expr>'`,
-                kt.span
-              );
+            const kt = this.peek();
+            let key: string;
+            if (kt.kind === "STRING") {
+              this.advance();
+              key = kt.value;
+            } else if (kt.kind === "IDENT") {
+              this.advance();
+              key = kt.value;
+            } else {
+              this.fail("E_PARSE_RECORD_KEY", `Expected identifier, string key, or '...' spread, found '${kt.value || kt.kind}'`, kt.span);
             }
-            value = { kind: "var_ref", name: kt.value, span: kt.span };
-          } else {
-            this.expectPunct(":");
-            value = this.parseExpr();
+            let value: Expr;
+            if (kt.kind === "IDENT" && !this.isPunct(":")) {
+              if (KEYWORDS.has(kt.value)) {
+                this.fail(
+                  "E_PARSE_RECORD_KEY",
+                  `Shorthand record field cannot be keyword '${kt.value}'; use '${kt.value}: <expr>'`,
+                  kt.span
+                );
+              }
+              value = { kind: "var_ref", name: kt.value, span: kt.span };
+            } else {
+              this.expectPunct(":");
+              value = this.parseExpr();
+            }
+            entries.push({ kind: "field", key, value, span: this.mergeSpan(kt.span, value.span) });
           }
-          entries.push({ key, value, span: this.mergeSpan(kt.span, value.span) });
           if (this.isPunct(",")) {
             this.advance();
             if (this.isPunct("}")) break;

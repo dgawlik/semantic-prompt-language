@@ -948,12 +948,22 @@ class AstInterpreter {
         return makeSplObject([]);
 
       case "record_lit": {
-        const entries: Array<[string, SplValue]> = [];
+        const outMap = new Map<string, SplValue>();
         for (const e of expr.entries) {
-          entries.push([e.key, deepCloneSpl(await this.evalExpr(e.value))]);
+          if (e.kind === "spread") {
+            const sv = await this.evalExpr(e.expr);
+            if (sv === null || typeof sv !== "object" || Array.isArray(sv)) {
+              throw new SplTrapError("VM_INVARIANT_VIOLATION", "Spread operand in record literal must be a record or map");
+            }
+            for (const [k, v] of Object.entries(sv as SplObject)) {
+              outMap.set(k, deepCloneSpl(v));
+            }
+          } else {
+            outMap.set(e.key, deepCloneSpl(await this.evalExpr(e.value)));
+          }
         }
-        if (entries.length >= 64) this.chargeSteps(Math.floor(entries.length / 64));
-        const obj = makeSplObject(entries);
+        if (outMap.size >= 64) this.chargeSteps(Math.floor(outMap.size / 64));
+        const obj = makeSplObject(outMap.entries());
         this.checkMemory(logicalSizeBytes(obj));
         return obj;
       }

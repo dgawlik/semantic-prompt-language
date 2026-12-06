@@ -1,0 +1,22 @@
+# SPL v5 Signature Catalog & Workflow — only declared capabilities are allowed.
+
+[workflow]
+output = "workflow.spl"
+prompt = """
+Take a string input called text.
+Use classifier_default to decide whether text is "positive", "negative", or "neutral" with min_confidence 0.7.
+If uncertain, return { sentiment: "uncertain", summary: "Needs human review" }.
+Otherwise ask the default model for a 1-sentence summary and return { sentiment, summary }.
+"""
+
+[workflow.inputs]
+text = "Loved the fast delivery!"
+
+[models]
+default = "gpt-6-luna"
+
+[decisions]
+classifier_default = "gpt-6-luna"
+
+[fs]
+output = "readwrite"

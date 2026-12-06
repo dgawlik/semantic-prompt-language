@@ -346,6 +346,10 @@
           "match": "->"
         },
         {
+          "name": "keyword.operator.spread.spl",
+          "match": "\\.\\.\\."
+        },
+        {
           "name": "keyword.operator.range.spl",
           "match": "\\.\\.=|\\.\\."
         },
