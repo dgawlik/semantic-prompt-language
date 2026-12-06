@@ -12,7 +12,7 @@ dependencies = []
 [[package]]
 name = "frankfurter"
 version = "1.0.0"
-source = "path:packages/frankfurter"
+source = "path:./packages/frankfurter"
 sha256 = "a79833a99802de18862dda6352038e1c4638f14bdd85394af61ba121b8e13484"
 capabilities = ["web:fetch"]
 dependencies = []

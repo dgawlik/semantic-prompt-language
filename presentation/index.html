@@ -1,0 +1,1682 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SPL v5 — Semantic Prompt Language</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <style>
+    :root {
+      --bg: #ffffff;
+      --bg-subtle: #fafafa;
+      --ink: #0a0a0a;
+      --ink-muted: #525252;
+      --ink-soft: #737373;
+      --border: #0a0a0a;
+      --border-light: #e5e5e5;
+      --red: #dc2626;
+      --red-soft: #fef2f2;
+      --code-bg: #0f0f10;
+      --code-header: #18181b;
+      --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --slide-w: 1280px;
+      --slide-h: 720px;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      background: #141414;
+      color: var(--ink);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    /* Stage & Responsive 16:9 Scaling */
+    .viewport {
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .deck-scaler {
+      width: var(--slide-w);
+      height: var(--slide-h);
+      position: relative;
+      transform-origin: center center;
+      box-shadow: 0 28px 90px rgba(0, 0, 0, 0.55);
+    }
+
+    .slide {
+      position: absolute;
+      inset: 0;
+      width: var(--slide-w);
+      height: var(--slide-h);
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      opacity: 0;
+      pointer-events: none;
+      transform: translateX(24px);
+      transition: opacity 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+        transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+      overflow: hidden;
+    }
+
+    .slide.active {
+      opacity: 1;
+      pointer-events: auto;
+      transform: translateX(0);
+      z-index: 2;
+    }
+
+    .slide.prev {
+      transform: translateX(-24px);
+    }
+
+    /* Swiss Engineering Grid */
+    .bg-swiss-grid {
+      background-color: #ffffff;
+      background-image:
+        linear-gradient(to right, rgba(10, 10, 10, 0.045) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(10, 10, 10, 0.045) 1px, transparent 1px);
+      background-size: 32px 32px;
+    }
+
+    /* Shared Slide Chrome */
+    .slide-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 26px 52px 18px;
+      border-bottom: 1.5px solid var(--ink);
+      background: rgba(255, 255, 255, 0.94);
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+    }
+
+    .badge-red {
+      background: var(--red);
+      color: #ffffff;
+      padding: 4px 10px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+
+    .badge-black {
+      background: var(--ink);
+      color: #ffffff;
+      padding: 4px 10px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+
+    .header-meta {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--ink-soft);
+    }
+
+    .slide-body {
+      flex: 1;
+      padding: 32px 52px 24px;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .slide-title-row {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 24px;
+      margin-bottom: 24px;
+    }
+
+    .slide-h2 {
+      font-size: 38px;
+      font-weight: 900;
+      letter-spacing: -0.03em;
+      line-height: 1.06;
+      color: var(--ink);
+    }
+
+    .slide-h2 .accent {
+      color: var(--red);
+    }
+
+    .slide-sub {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink-muted);
+      text-align: right;
+      line-height: 1.5;
+    }
+
+    .slide-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 52px;
+      border-top: 1px solid var(--border-light);
+      background: var(--bg-subtle);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-soft);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .slide-footer strong {
+      color: var(--ink);
+      font-weight: 700;
+    }
+
+    /* ===========================
+       SLIDE 1 — COVER
+       =========================== */
+    .cover-body {
+      flex: 1;
+      padding: 58px 64px 40px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      position: relative;
+    }
+
+    .cover-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .cover-tags {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+    }
+
+    .cover-tags .sep {
+      color: var(--red);
+    }
+
+    .cover-hero {
+      max-width: 980px;
+      margin-top: 10px;
+    }
+
+    .cover-h1 {
+      font-size: 74px;
+      font-weight: 900;
+      letter-spacing: -0.04em;
+      line-height: 0.99;
+      color: var(--ink);
+    }
+
+    .cover-h1 .red {
+      color: var(--red);
+      display: block;
+      margin-top: 8px;
+    }
+
+    .cover-lead {
+      margin-top: 26px;
+      max-width: 760px;
+      font-size: 20px;
+      line-height: 1.5;
+      color: var(--ink-muted);
+      font-weight: 400;
+    }
+
+    .cover-lead strong {
+      color: var(--ink);
+      font-weight: 700;
+    }
+
+    .cover-pillars {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
+      margin-top: 28px;
+    }
+
+    .cover-pillar {
+      border: 1.5px solid var(--ink);
+      background: #ffffff;
+      padding: 18px 20px;
+      box-shadow: 4px 4px 0 var(--ink);
+    }
+
+    .cover-pillar-num {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--red);
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      margin-bottom: 6px;
+    }
+
+    .cover-pillar-title {
+      font-size: 15px;
+      font-weight: 800;
+      color: var(--ink);
+      margin-bottom: 4px;
+    }
+
+    .cover-pillar-desc {
+      font-size: 13px;
+      color: var(--ink-muted);
+      line-height: 1.45;
+    }
+
+    .cover-corner-mark {
+      position: absolute;
+      top: 56px;
+      right: 64px;
+      width: 118px;
+      height: 118px;
+      border: 2px solid var(--ink);
+      background: var(--ink);
+      color: #ffffff;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 6px 6px 0 var(--red);
+    }
+
+    .cover-corner-mark .big {
+      font-family: var(--font-mono);
+      font-size: 32px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1;
+    }
+
+    .cover-corner-mark .sub {
+      margin-top: 6px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.18em;
+      color: #fca5a5;
+      text-transform: uppercase;
+    }
+
+    /* ===========================
+       SLIDE 2 — WHAT IS SPL?
+       =========================== */
+    .split-2 {
+      display: grid;
+      grid-template-columns: 1fr 1.12fr;
+      gap: 28px;
+      flex: 1;
+      min-height: 0;
+    }
+
+    .pillar-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      justify-content: space-between;
+    }
+
+    .pillar-card {
+      border: 1.5px solid var(--ink);
+      background: #ffffff;
+      padding: 18px 20px;
+      display: flex;
+      gap: 16px;
+      align-items: flex-start;
+      flex: 1;
+    }
+
+    .pillar-card.highlight {
+      border-left: 5px solid var(--red);
+    }
+
+    .num-box {
+      width: 32px;
+      height: 32px;
+      flex-shrink: 0;
+      background: var(--ink);
+      color: #ffffff;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .pillar-card.highlight .num-box {
+      background: var(--red);
+    }
+
+    .pillar-card h3 {
+      font-size: 16px;
+      font-weight: 800;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+      margin-bottom: 5px;
+    }
+
+    .pillar-card p {
+      font-size: 13.5px;
+      line-height: 1.5;
+      color: var(--ink-muted);
+    }
+
+    .inline-code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      background: #f4f4f5;
+      border: 1px solid #e4e4e7;
+      padding: 1px 5px;
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    /* Code Window */
+    .code-panel {
+      display: flex;
+      flex-direction: column;
+      border: 1.5px solid var(--ink);
+      background: var(--code-bg);
+      color: #f4f4f5;
+      box-shadow: 6px 6px 0 var(--ink);
+      overflow: hidden;
+    }
+
+    .code-panel-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      background: var(--code-header);
+      border-bottom: 1px solid #27272a;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .code-panel-bar .title {
+      color: #e4e4e7;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .dot-red {
+      width: 8px;
+      height: 8px;
+      background: var(--red);
+      display: inline-block;
+    }
+
+    .code-panel-bar .lang {
+      color: #a1a1aa;
+    }
+
+    .code-content {
+      padding: 14px 18px;
+      font-family: var(--font-mono);
+      font-size: 12.2px;
+      line-height: 1.5;
+      white-space: pre;
+      overflow: hidden;
+      flex: 1;
+    }
+
+    .code-footer-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      background: #141417;
+      border-top: 1px solid #27272a;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: #a1a1aa;
+    }
+
+    .code-footer-strip .cmd {
+      color: #86efac;
+      font-weight: 600;
+    }
+
+    /* Syntax highlight tokens */
+    .tk-kw { color: #f87171; font-weight: 600; }
+    .tk-type { color: #38bdf8; }
+    .tk-fn { color: #fde047; }
+    .tk-str { color: #86efac; }
+    .tk-num { color: #fb923c; }
+    .tk-cm { color: #71717a; font-style: italic; }
+    .tk-eff { color: #c084fc; font-weight: 600; }
+
+    /* ===========================
+       SLIDE 3 — FEATURES (2x2 GRID)
+       =========================== */
+    .features-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      grid-template-rows: repeat(2, 1fr);
+      gap: 20px;
+      flex: 1;
+      min-height: 0;
+    }
+
+    .feature-card {
+      border: 1.5px solid var(--ink);
+      background: #ffffff;
+      padding: 18px 22px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      position: relative;
+      box-shadow: 4px 4px 0 var(--ink);
+    }
+
+    .feature-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+
+    .feature-num {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--red);
+    }
+
+    .feature-pill {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      padding: 3px 8px;
+      border: 1px solid var(--ink);
+      background: var(--bg-subtle);
+      color: var(--ink);
+    }
+
+    .feature-card h3 {
+      font-size: 18px;
+      font-weight: 900;
+      letter-spacing: -0.02em;
+      line-height: 1.18;
+      color: var(--ink);
+      margin-bottom: 8px;
+    }
+
+    .feature-card p {
+      font-size: 13px;
+      line-height: 1.48;
+      color: var(--ink-muted);
+    }
+
+    .feature-proof {
+      margin-top: 10px;
+      padding: 8px 12px;
+      background: var(--code-bg);
+      color: #e4e4e7;
+      font-family: var(--font-mono);
+      font-size: 11.2px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .feature-proof .tag {
+      color: #f87171;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .feature-proof .ok {
+      color: #86efac;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    /* ===========================
+       SLIDE 4 — HOW IT WORKS DIAGRAM
+       =========================== */
+    .diagram-frame {
+      border: 1.5px solid var(--ink);
+      background: #ffffff;
+      padding: 12px 18px 10px;
+      box-shadow: 5px 5px 0 var(--ink);
+    }
+
+    .diagram-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-light);
+      padding-bottom: 7px;
+      margin-bottom: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+
+    .diagram-bar .right {
+      color: var(--red);
+    }
+
+    .pipeline-svg {
+      width: 100%;
+      max-height: 274px;
+      height: auto;
+      display: block;
+    }
+
+    .steps-strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+      margin-top: 14px;
+    }
+
+    .step-mini {
+      border: 1.5px solid var(--ink);
+      background: #ffffff;
+      padding: 11px 14px;
+    }
+
+    .step-mini-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .step-mini-num {
+      width: 22px;
+      height: 22px;
+      background: var(--ink);
+      color: #ffffff;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .step-mini.accent .step-mini-num {
+      background: var(--red);
+    }
+
+    .step-mini h4 {
+      font-size: 13.5px;
+      font-weight: 800;
+      color: var(--ink);
+    }
+
+    .step-mini p {
+      font-size: 12px;
+      line-height: 1.46;
+      color: var(--ink-muted);
+    }
+
+    /* ===========================
+       SLIDE 5 — ABOUT AUTHOR
+       =========================== */
+    .author-grid {
+      display: grid;
+      grid-template-columns: 1.25fr 0.85fr;
+      gap: 44px;
+      flex: 1;
+      align-items: center;
+    }
+
+    .author-name {
+      font-size: 56px;
+      font-weight: 900;
+      letter-spacing: -0.035em;
+      line-height: 1.02;
+      color: var(--ink);
+      margin-top: 12px;
+    }
+
+    .author-role {
+      margin-top: 10px;
+      font-size: 18px;
+      color: var(--ink-muted);
+      font-weight: 500;
+    }
+
+    .author-links {
+      margin-top: 30px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .link-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border: 1.5px solid var(--ink);
+      background: #ffffff;
+      padding: 14px 18px;
+      text-decoration: none;
+      color: var(--ink);
+      box-shadow: 4px 4px 0 var(--ink);
+      transition: transform 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+    }
+
+    .link-row:hover {
+      transform: translate(2px, 2px);
+      box-shadow: 2px 2px 0 var(--red);
+      background: var(--red-soft);
+    }
+
+    .link-label {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--red);
+      min-width: 90px;
+    }
+
+    .link-val {
+      font-family: var(--font-mono);
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--ink);
+      flex: 1;
+    }
+
+    .link-arrow {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .author-cta {
+      margin-top: 22px;
+      padding: 14px 18px;
+      background: var(--ink);
+      color: #ffffff;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .author-cta code {
+      color: #86efac;
+      font-weight: 700;
+    }
+
+    .qr-card {
+      border: 2px solid var(--ink);
+      background: #ffffff;
+      padding: 26px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 10px 10px 0 var(--red);
+    }
+
+    .qr-card-bar {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1.5px solid var(--ink);
+      padding-bottom: 10px;
+      margin-bottom: 18px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+    }
+
+    .qr-card-bar .red {
+      color: var(--red);
+    }
+
+    .qr-img-wrap {
+      width: 280px;
+      height: 280px;
+      padding: 10px;
+      border: 1px solid var(--border-light);
+      background: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .qr-img-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      image-rendering: pixelated;
+    }
+
+    .qr-caption {
+      margin-top: 16px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--ink);
+    }
+
+    /* ===========================
+       HUD CONTROLS & OVERVIEW MODE
+       =========================== */
+    .hud {
+      position: fixed;
+      bottom: 18px;
+      right: 22px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: rgba(10, 10, 10, 0.88);
+      border: 1px solid #3f3f46;
+      padding: 6px 8px;
+      z-index: 50;
+      backdrop-filter: blur(8px);
+      transition: opacity 0.25s ease;
+    }
+
+    .hud button {
+      background: transparent;
+      border: 1px solid transparent;
+      color: #f4f4f5;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 5px 10px;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .hud button:hover {
+      background: var(--red);
+      border-color: var(--red);
+    }
+
+    .hud .counter {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: #a1a1aa;
+      padding: 0 8px;
+      letter-spacing: 0.1em;
+    }
+
+    .progress-bar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      height: 3px;
+      background: var(--red);
+      z-index: 60;
+      transition: width 0.25s ease;
+    }
+
+    /* Overview Grid Mode (Press G) */
+    body.overview-mode {
+      overflow: auto;
+      background: #141414;
+    }
+
+    body.overview-mode .viewport {
+      height: auto;
+      min-height: 100vh;
+      padding: 40px;
+      align-items: flex-start;
+    }
+
+    body.overview-mode .deck-scaler {
+      width: 100%;
+      max-width: 1360px;
+      height: auto;
+      transform: none !important;
+      box-shadow: none;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
+      gap: 28px;
+    }
+
+    body.overview-mode .slide {
+      position: relative;
+      inset: auto;
+      opacity: 1 !important;
+      pointer-events: auto !important;
+      transform: none !important;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      height: auto;
+      cursor: pointer;
+      border: 2px solid #3f3f46;
+      zoom: 0.34;
+    }
+
+    body.overview-mode .slide.active {
+      border-color: var(--red);
+      box-shadow: 0 0 0 6px var(--red);
+    }
+
+    /* Print to 16:9 PDF */
+    @page {
+      size: 1280px 720px;
+      margin: 0;
+    }
+
+    @media print {
+      html,
+      body {
+        background: #ffffff;
+        overflow: visible;
+        height: auto;
+      }
+
+      .hud,
+      .progress-bar {
+        display: none !important;
+      }
+
+      .viewport {
+        display: block;
+        width: auto;
+        height: auto;
+        overflow: visible;
+      }
+
+      .deck-scaler {
+        transform: none !important;
+        width: auto;
+        height: auto;
+        box-shadow: none;
+      }
+
+      .slide {
+        position: relative !important;
+        opacity: 1 !important;
+        transform: none !important;
+        pointer-events: auto !important;
+        page-break-after: always;
+        break-after: page;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="progress-bar" id="progressBar"></div>
+
+  <div class="viewport">
+    <div class="deck-scaler" id="deckScaler">
+
+      <!-- =====================================================
+           SLIDE 1 — COVER
+           ===================================================== -->
+      <section class="slide bg-swiss-grid active" data-title="Cover">
+        <div class="cover-body">
+          <div class="cover-top">
+            <div class="cover-tags">
+              <span class="badge-red">SPL v5</span>
+              <span>Deterministic</span>
+              <span class="sep">/</span>
+              <span>Natural Language</span>
+              <span class="sep">/</span>
+              <span>Capability-Sandboxed Workflows</span>
+            </div>
+          </div>
+
+          <div class="cover-corner-mark" aria-hidden="true">
+            <div class="big">SPL</div>
+            <div class="sub">v5.0 SPEC</div>
+          </div>
+
+          <div class="cover-hero">
+            <h1 class="cover-h1">
+              Semantic Prompt Language.
+              <span class="red">The runtime owns control flow.</span>
+            </h1>
+            <p class="cover-lead">
+              Compile plain-English workflows into readable, statically verified
+              <strong>.spl</strong> programs — then run them in a capability sandbox
+              or transpile directly to <strong>TypeScript</strong> and <strong>Python</strong>.
+            </p>
+          </div>
+
+          <div class="cover-pillars">
+            <div class="cover-pillar">
+              <div class="cover-pillar-num">01 / Synthesize</div>
+              <div class="cover-pillar-title">Natural Language → Verified Code</div>
+              <div class="cover-pillar-desc">
+                Lark CFG constrained decoding + static type checking guarantee valid programs at decode time.
+              </div>
+            </div>
+            <div class="cover-pillar">
+              <div class="cover-pillar-num">02 / Ship Anywhere</div>
+              <div class="cover-pillar-title">SPL → Python &amp; TypeScript</div>
+              <div class="cover-pillar-desc">
+                Emit standalone, zero-dependency TypeScript and Python 3.10+ packages from one verified source.
+              </div>
+            </div>
+            <div class="cover-pillar">
+              <div class="cover-pillar-num">03 / Trust Nothing</div>
+              <div class="cover-pillar-title">Capability Packaging Sandbox</div>
+              <div class="cover-pillar-desc">
+                Deny-by-default permissions, attenuated package grants, and strict offline trace replay.
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <footer class="slide-footer">
+          <span><strong>Dominik Gawlik</strong> · spl-lang.io</span>
+          <span>Press <strong>→</strong> / <strong>Space</strong> · <strong>G</strong> Grid · <strong>F</strong> Fullscreen</span>
+          <span><strong>01</strong> / 05</span>
+        </footer>
+      </section>
+
+      <!-- =====================================================
+           SLIDE 2 — WHAT IS SPL?
+           ===================================================== -->
+      <section class="slide bg-swiss-grid" data-title="What is SPL?">
+        <header class="slide-header">
+          <div class="eyebrow">
+            <span class="badge-red">01</span>
+            <span>Overview</span>
+          </div>
+          <div class="header-meta">Semantic Prompt Language · Core Primitives</div>
+        </header>
+
+        <div class="slide-body">
+          <div class="slide-title-row">
+            <h2 class="slide-h2">What is <span class="accent">SPL</span>?</h2>
+            <div class="slide-sub">
+              One typed workflow language.<br />
+              Three deterministic layers.
+            </div>
+          </div>
+
+          <div class="split-2">
+            <div class="pillar-stack">
+              <div class="pillar-card highlight">
+                <div class="num-box">01</div>
+                <div>
+                  <h3>Natural Language → Code Generator</h3>
+                  <p>
+                    Write workflows in plain English inside <span class="inline-code">catalog.toml</span>.
+                    <span class="inline-code">spl translate</span> compiles prose into readable,
+                    SHA-256-addressed <span class="inline-code">.spl</span> modules — pushing LLMs down to
+                    explicit leaf effects (<span class="inline-code">model.ask</span>, <span class="inline-code">model.decide</span>).
+                  </p>
+                </div>
+              </div>
+
+              <div class="pillar-card">
+                <div class="num-box">02</div>
+                <div>
+                  <h3>SPL → Python &amp; TypeScript Transpiler</h3>
+                  <p>
+                    Compile verified modules and linked dependencies into clean, zero-dependency
+                    TypeScript (<span class="inline-code">package.json</span>) or Python 3.10+
+                    (<span class="inline-code">TypedDict</span> + <span class="inline-code">asyncio</span>)
+                    with <span class="inline-code">spl build --target ts|py</span>.
+                  </p>
+                </div>
+              </div>
+
+              <div class="pillar-card">
+                <div class="num-box">03</div>
+                <div>
+                  <h3>Capabilities Packaging Sandbox</h3>
+                  <p>
+                    Every filesystem root, domain, HTTP method, shell template, JS tool, and MCP server
+                    is <strong>deny-by-default</strong>. Dependencies default to pure (0 capabilities)
+                    unless explicitly granted &amp; attenuated.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div class="code-panel">
+              <div class="code-panel-bar">
+                <span class="title"><span class="dot-red"></span> workflow.spl — Short SPL Example</span>
+                <span class="lang">SPL v5</span>
+              </div>
+              <pre class="code-content"><span class="tk-kw">module</span> cheapest_quote;
+<span class="tk-kw">use</span> fakestore::{ list_products };
+<span class="tk-kw">use</span> frankfurter::{ get_latest, Currency };
+
+<span class="tk-kw">pub type</span> <span class="tk-type">Quote</span> = { item: <span class="tk-type">Str</span>, price: <span class="tk-type">Float</span>, currency: <span class="tk-type">Currency</span> };
+
+<span class="tk-kw">pub async fn</span> <span class="tk-fn">best_deal</span>(request: <span class="tk-type">Str</span>) -> <span class="tk-type">Quote</span>? {
+  <span class="tk-cm">// Leaf LLM classification with calibrated confidence</span>
+  <span class="tk-kw">let</span> target = <span class="tk-kw">await</span> <span class="tk-eff">model.decide</span>(<span class="tk-str">"classifier_default"</span>,
+    <span class="tk-str">"Pick target currency"</span>, [<span class="tk-str">"USD"</span>, <span class="tk-str">"EUR"</span>, <span class="tk-str">"PLN"</span>],
+    #{ context: request, min_confidence: <span class="tk-num">0.8</span> });
+  <span class="tk-kw">if</span> target == <span class="tk-kw">null</span> { <span class="tk-kw">return null</span>; }
+
+  <span class="tk-cm">// Typed OpenAPI calls over sandboxed web.fetch</span>
+  <span class="tk-kw">let</span> res = <span class="tk-kw">await</span> <span class="tk-fn">list_products</span>(#{});
+  <span class="tk-kw">let</span> items = res.data ?? [];
+  <span class="tk-kw">let</span> top = items |&gt; <span class="tk-fn">seq.sort_by</span>((p) =&gt; p.price);
+  <span class="tk-kw">if</span> <span class="tk-fn">seq.len</span>(top) == <span class="tk-num">0</span> { <span class="tk-kw">return null</span>; }
+
+  <span class="tk-kw">return</span> #{ item: top[<span class="tk-num">0</span>].title, price: top[<span class="tk-num">0</span>].price, currency: target };
+}</pre>
+              <div class="code-footer-strip">
+                <span class="cmd">$ spl translate &amp;&amp; spl run workflow.spl &amp;&amp; spl build --target py</span>
+                <span>Strict types · Pipes · Null-safe</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <footer class="slide-footer">
+          <span><strong>SPL v5</strong> · What is SPL?</span>
+          <span>spl-lang.io</span>
+          <span><strong>02</strong> / 05</span>
+        </footer>
+      </section>
+
+      <!-- =====================================================
+           SLIDE 3 — FEATURES
+           ===================================================== -->
+      <section class="slide bg-swiss-grid" data-title="Features">
+        <header class="slide-header">
+          <div class="eyebrow">
+            <span class="badge-red">02</span>
+            <span>Core Features</span>
+          </div>
+          <div class="header-meta">Guarantees at Decode, Check &amp; Runtime</div>
+        </header>
+
+        <div class="slide-body">
+          <div class="slide-title-row">
+            <h2 class="slide-h2">Built for <span class="accent">Provable Reliability</span></h2>
+            <div class="slide-sub">
+              Grammar-enforced synthesis.<br />
+              Zero ambient authority.
+            </div>
+          </div>
+
+          <div class="features-grid">
+            <!-- Feature 1 -->
+            <div class="feature-card">
+              <div>
+                <div class="feature-top">
+                  <span class="feature-num">Feature 01</span>
+                  <span class="feature-pill">100% Valid Output</span>
+                </div>
+                <h3>Constrained Decoding, Lark CFG &amp; Type Safety</h3>
+                <p>
+                  <span class="inline-code">llguidance</span> masks token logits with SPL's catalog-specialized
+                  Context-Free Grammar—locking profile names, FS roots, and imported <span class="inline-code">pub</span>
+                  symbols during decoding—paired with a static type, nullability &amp; exhaustiveness checker.
+                </p>
+              </div>
+              <div class="feature-proof">
+                <span>spl_v5.lark + static checker + bounded repair</span>
+                <span class="ok">✓ 0 syntax / type errors</span>
+              </div>
+            </div>
+
+            <!-- Feature 2 -->
+            <div class="feature-card">
+              <div>
+                <div class="feature-top">
+                  <span class="feature-num">Feature 02</span>
+                  <span class="feature-pill">Pre-Run + Runtime</span>
+                </div>
+                <h3>Effects &amp; MCP Calls Checked Before &amp; During Run</h3>
+                <p>
+                  Every <span class="inline-code">model.*</span>, <span class="inline-code">fs.*</span>,
+                  <span class="inline-code">web.*</span>, <span class="inline-code">shell.run</span>, and
+                  <strong>MCP tool call</strong> is verified statically against <span class="inline-code">catalog.toml</span>
+                  before <span class="inline-code">main</span> starts and schema-validated at runtime boundaries.
+                </p>
+              </div>
+              <div class="feature-proof">
+                <span>mcp.crm.get_customer(args) → closed schema</span>
+                <span class="ok">✓ SSRF · path · trap guards</span>
+              </div>
+            </div>
+
+            <!-- Feature 3 -->
+            <div class="feature-card">
+              <div>
+                <div class="feature-top">
+                  <span class="feature-num">Feature 03</span>
+                  <span class="feature-pill">No Supply Chain Attacks</span>
+                </div>
+                <h3>Strict Capability Attenuation for Packages</h3>
+                <p>
+                  Dependencies default to <strong>pure (0 capabilities)</strong>. Any package whose manifest
+                  declares ungranted capabilities—or attempts to exceed host grants—<strong>fails immediately</strong>
+                  during <span class="inline-code">spl audit</span> / <span class="inline-code">spl install</span>
+                  and never links.
+                </p>
+              </div>
+              <div class="feature-proof">
+                <span>[dependencies.pkg.grant.*] ⊆ host catalog</span>
+                <span class="tag">✕ Escalation → Reject</span>
+              </div>
+            </div>
+
+            <!-- Feature 4 -->
+            <div class="feature-card">
+              <div>
+                <div class="feature-top">
+                  <span class="feature-num">Feature 04</span>
+                  <span class="feature-pill">OpenAPI 3.0 → SPL</span>
+                </div>
+                <h3>OpenAPI 3.0 SPL Code Generation</h3>
+                <p>
+                  Run <span class="inline-code">spl import &lt;spec.yml|url&gt;</span> to generate a complete
+                  SPL package with <span class="inline-code">pub type</span> models (<span class="inline-code">field?: T</span>),
+                  <span class="inline-code">pub async fn</span> clients over <span class="inline-code">web.fetch</span>,
+                  custom headers with trace redaction, and auto-wired grants.
+                </p>
+              </div>
+              <div class="feature-proof">
+                <span>$ spl import ./spec.yml --name api_client</span>
+                <span class="ok">✓ Typed SPL + spl.lock</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <footer class="slide-footer">
+          <span><strong>SPL v5</strong> · Core Features</span>
+          <span>spl-lang.io</span>
+          <span><strong>03</strong> / 05</span>
+        </footer>
+      </section>
+
+      <!-- =====================================================
+           SLIDE 4 — HOW IT WORKS (DIAGRAM)
+           ===================================================== -->
+      <section class="slide bg-swiss-grid" data-title="How It Works">
+        <header class="slide-header">
+          <div class="eyebrow">
+            <span class="badge-red">03</span>
+            <span>Architecture</span>
+          </div>
+          <div class="header-meta">Natural Language → Lark CFG → Verified .spl → Runtime &amp; Build</div>
+        </header>
+
+        <div class="slide-body">
+          <div class="slide-title-row" style="margin-bottom: 18px;">
+            <h2 class="slide-h2">How <span class="accent">SPL Generation</span> Works</h2>
+            <div class="slide-sub">
+              Probabilistic synthesis stays strictly on the left.<br />
+              Everything past the red boundary is deterministic.
+            </div>
+          </div>
+
+          <div class="diagram-frame">
+            <div class="diagram-bar">
+              <span>FIG 01 — TRANSLATION, AUDIT &amp; DETERMINISM BOUNDARY</span>
+              <span class="right">PROBABILISTIC SYNTHESIS → DETERMINISTIC EXECUTION</span>
+            </div>
+
+            <svg
+              viewBox="0 0 1120 290"
+              class="pipeline-svg"
+              role="img"
+              aria-label="SPL generation, static verification, determinism boundary, AST execution, and TS/Python build pipeline"
+            >
+              <defs>
+                <marker id="arr-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#0a0a0a" />
+                </marker>
+                <marker id="arr-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#dc2626" />
+                </marker>
+              </defs>
+
+              <!-- Left Zone: Synthesis -->
+              <rect x="6" y="10" width="514" height="270" fill="#fafafa" stroke="#d4d4d4" stroke-width="1.2" />
+              <text x="22" y="32" fill="#737373" font-size="11" font-family="JetBrains Mono, monospace" font-weight="700" letter-spacing="1.2">
+                NON-DETERMINISTIC SYNTHESIS ZONE
+              </text>
+
+              <!-- Right Zone: Deterministic Execution -->
+              <rect x="550" y="10" width="564" height="270" fill="#ffffff" stroke="#0a0a0a" stroke-width="1.8" />
+              <text x="568" y="32" fill="#0a0a0a" font-size="11" font-family="JetBrains Mono, monospace" font-weight="700" letter-spacing="1.2">
+                DETERMINISTIC EXECUTION, REPLAY &amp; TRANSPILATION ZONE
+              </text>
+
+              <!-- Vertical Red Determinism Boundary -->
+              <line x1="535" y1="2" x2="535" y2="288" stroke="#dc2626" stroke-width="2.5" stroke-dasharray="7 5" />
+              <rect x="453" y="250" width="164" height="22" fill="#dc2626" />
+              <text x="535" y="265" text-anchor="middle" fill="#ffffff" font-size="10.5" font-family="JetBrains Mono, monospace" font-weight="700" letter-spacing="0.8">
+                DETERMINISM BOUNDARY
+              </text>
+
+              <!-- Box 01: Input -->
+              <rect x="22" y="58" width="206" height="122" fill="#ffffff" stroke="#0a0a0a" stroke-width="1.8" />
+              <rect x="22" y="58" width="206" height="26" fill="#0a0a0a" />
+              <text x="34" y="75" fill="#ffffff" font-size="11" font-family="JetBrains Mono, monospace" font-weight="700">
+                01 / INPUT SPEC
+              </text>
+              <text x="34" y="107" fill="#0a0a0a" font-size="14.5" font-family="Inter, sans-serif" font-weight="800">
+                Prose + Catalog
+              </text>
+              <text x="34" y="129" fill="#525252" font-size="11" font-family="JetBrains Mono, monospace">
+                • [workflow] prompt
+              </text>
+              <text x="34" y="147" fill="#525252" font-size="11" font-family="JetBrains Mono, monospace">
+                • catalog.toml (caps)
+              </text>
+              <text x="34" y="165" fill="#525252" font-size="11" font-family="JetBrains Mono, monospace">
+                • Audited deps / OpenAPI
+              </text>
+
+              <!-- Arrow 1 -> 2 -->
+              <line x1="228" y1="119" x2="266" y2="119" stroke="#0a0a0a" stroke-width="2" marker-end="url(#arr-k)" />
+
+              <!-- Box 02: Lark CFG + Static Check -->
+              <rect x="270" y="58" width="232" height="122" fill="#ffffff" stroke="#0a0a0a" stroke-width="1.8" />
+              <rect x="270" y="58" width="232" height="26" fill="#0a0a0a" />
+              <text x="282" y="75" fill="#ffffff" font-size="11" font-family="JetBrains Mono, monospace" font-weight="700">
+                02 / TRANSLATE + CHECK
+              </text>
+              <text x="282" y="107" fill="#0a0a0a" font-size="14.5" font-family="Inter, sans-serif" font-weight="800">
+                Lark CFG + Checker
+              </text>
+              <text x="282" y="129" fill="#525252" font-size="11" font-family="JetBrains Mono, monospace">
+                • Catalog-locked spl_v5.lark
+              </text>
+              <text x="282" y="147" fill="#525252" font-size="11" font-family="JetBrains Mono, monospace">
+                • Strict types &amp; nullability
+              </text>
+              <text x="282" y="165" fill="#525252" font-size="11" font-family="JetBrains Mono, monospace">
+                • Capability &amp; MCP audit
+              </text>
+
+              <!-- Check-Repair Loop -->
+              <path
+                d="M 452 180 L 452 216 L 320 216 L 320 186"
+                fill="none"
+                stroke="#dc2626"
+                stroke-width="1.8"
+                marker-end="url(#arr-r)"
+              />
+              <text x="386" y="233" text-anchor="middle" fill="#dc2626" font-size="10.5" font-family="JetBrains Mono, monospace" font-weight="700">
+                BOUNDED CHECK-REPAIR LOOP (DIAGNOSTICS)
+              </text>
+
+              <!-- Arrow 2 -> 3 across Red Boundary -->
+              <line x1="502" y1="119" x2="568" y2="119" stroke="#dc2626" stroke-width="2.5" marker-end="url(#arr-r)" />
+
+              <!-- Box 03: Verified Artifact -->
+              <rect x="572" y="58" width="214" height="122" fill="#ffffff" stroke="#0a0a0a" stroke-width="1.8" />
+              <rect x="572" y="58" width="214" height="26" fill="#dc2626" />
+              <text x="584" y="75" fill="#ffffff" font-size="11" font-family="JetBrains Mono, monospace" font-weight="700">
+                03 / VERIFIED ARTIFACT
+              </text>
+              <text x="584" y="107" fill="#0a0a0a" font-size="14.5" font-family="Inter, sans-serif" font-weight="800">
+                Verified SPL (.spl)
+              </text>
+              <text x="584" y="129" fill="#525252" font-size="11" font-family="JetBrains Mono, monospace">
+                • Human-readable AST
+              </text>
+              <text x="584" y="147" fill="#525252" font-size="11" font-family="JetBrains Mono, monospace">
+                • Source SHA-256 hash
+              </text>
+              <text x="584" y="165" fill="#525252" font-size="11" font-family="JetBrains Mono, monospace">
+                • Pinned spl.lock digest
+              </text>
+
+              <!-- Branching Arrows 3 -> 4a and 3 -> 4b -->
+              <path d="M 786 102 L 824 102 L 824 94 L 854 94" fill="none" stroke="#0a0a0a" stroke-width="2" marker-end="url(#arr-k)" />
+              <path d="M 786 146 L 824 146 L 824 214 L 854 214" fill="none" stroke="#0a0a0a" stroke-width="2" marker-end="url(#arr-k)" />
+
+              <!-- Box 04a: AST Interpreter -->
+              <rect x="858" y="46" width="240" height="114" fill="#0a0a0a" stroke="#0a0a0a" stroke-width="1.8" />
+              <rect x="858" y="46" width="240" height="24" fill="#18181b" />
+              <text x="870" y="62" fill="#f87171" font-size="10.5" font-family="JetBrains Mono, monospace" font-weight="700">
+                04A / AST INTERPRETER
+              </text>
+              <text x="870" y="90" fill="#ffffff" font-size="14" font-family="Inter, sans-serif" font-weight="800">
+                Sandboxed Node.js VM
+              </text>
+              <text x="870" y="111" fill="#d4d4d8" font-size="10.8" font-family="JetBrains Mono, monospace">
+                • Logical limits &amp; atomic state
+              </text>
+              <text x="870" y="129" fill="#d4d4d8" font-size="10.8" font-family="JetBrains Mono, monospace">
+                • Leaf effects &amp; MCP checks
+              </text>
+              <text x="870" y="147" fill="#86efac" font-size="10.8" font-family="JetBrains Mono, monospace">
+                • Strict offline trace replay
+              </text>
+
+              <!-- Box 04b: Transpiler -->
+              <rect x="858" y="174" width="240" height="84" fill="#ffffff" stroke="#0a0a0a" stroke-width="1.8" />
+              <rect x="858" y="174" width="240" height="24" fill="#0a0a0a" />
+              <text x="870" y="190" fill="#ffffff" font-size="10.5" font-family="JetBrains Mono, monospace" font-weight="700">
+                04B / DUAL-TARGET BUILD
+              </text>
+              <text x="870" y="218" fill="#0a0a0a" font-size="13.5" font-family="Inter, sans-serif" font-weight="800">
+                TypeScript &amp; Python
+              </text>
+              <text x="870" y="238" fill="#525252" font-size="10.8" font-family="JetBrains Mono, monospace">
+                spl build --target ts | py
+              </text>
+
+              <!-- Strict Offline Replay Arc -->
+              <path
+                d="M 858 144 L 838 144 L 838 228 L 679 228 L 679 186"
+                fill="none"
+                stroke="#0a0a0a"
+                stroke-width="1.4"
+                stroke-dasharray="4 3"
+                marker-end="url(#arr-k)"
+              />
+              <text x="756" y="244" text-anchor="middle" fill="#0a0a0a" font-size="10" font-family="JetBrains Mono, monospace" font-weight="700">
+                STRICT OFFLINE REPLAY (0 LIVE CALLS)
+              </text>
+            </svg>
+          </div>
+
+          <div class="steps-strip">
+            <div class="step-mini">
+              <div class="step-mini-head">
+                <span class="step-mini-num">1</span>
+                <h4>Declare &amp; Audit</h4>
+              </div>
+              <p>Combine plain-English intent with <span class="inline-code">catalog.toml</span> capabilities and audited package imports.</p>
+            </div>
+            <div class="step-mini">
+              <div class="step-mini-head">
+                <span class="step-mini-num">2</span>
+                <h4>Constrained Decode</h4>
+              </div>
+              <p>Lark CFG locks grammar &amp; allowed symbols per token; static checker repairs any type mismatch.</p>
+            </div>
+            <div class="step-mini accent">
+              <div class="step-mini-head">
+                <span class="step-mini-num">3</span>
+                <h4>Cross the Boundary</h4>
+              </div>
+              <p>Emit a readable, SHA-256-verified <span class="inline-code">.spl</span> artifact — zero LLM control flow past this point.</p>
+            </div>
+            <div class="step-mini">
+              <div class="step-mini-head">
+                <span class="step-mini-num">4</span>
+                <h4>Run, Replay or Build</h4>
+              </div>
+              <p>Execute in the sandboxed AST VM with offline replay, or transpile directly to TypeScript / Python.</p>
+            </div>
+          </div>
+        </div>
+
+        <footer class="slide-footer">
+          <span><strong>SPL v5</strong> · How It Works</span>
+          <span>Inspired by spl-lang.io</span>
+          <span><strong>04</strong> / 05</span>
+        </footer>
+      </section>
+
+      <!-- =====================================================
+           SLIDE 5 — ABOUT AUTHOR
+           ===================================================== -->
+      <section class="slide bg-swiss-grid" data-title="About Author">
+        <header class="slide-header">
+          <div class="eyebrow">
+            <span class="badge-red">04</span>
+            <span>About the Author</span>
+          </div>
+          <div class="header-meta">Connect · Explore · Contribute</div>
+        </header>
+
+        <div class="slide-body">
+          <div class="author-grid">
+            <div>
+              <span class="badge-black">Creator of Semantic Prompt Language</span>
+              <h2 class="author-name">Dominik Gawlik</h2>
+              <p class="author-role">
+                Building deterministic, auditable, capability-sandboxed AI workflows.
+              </p>
+
+              <div class="author-links">
+                <a class="link-row" href="mailto:dominik.gawlik1@gmail.com">
+                  <span class="link-label">Email</span>
+                  <span class="link-val">dominik.gawlik1@gmail.com</span>
+                  <span class="link-arrow">↗</span>
+                </a>
+                <a class="link-row" href="https://spl-lang.io" target="_blank" rel="noopener noreferrer">
+                  <span class="link-label">Website</span>
+                  <span class="link-val">https://spl-lang.io</span>
+                  <span class="link-arrow">↗</span>
+                </a>
+                <a
+                  class="link-row"
+                  href="https://github.com/dgawlik/semantic-prompt-language"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <span class="link-label">GitHub</span>
+                  <span class="link-val">github.com/dgawlik/semantic-prompt-language</span>
+                  <span class="link-arrow">↗</span>
+                </a>
+              </div>
+
+              <div class="author-cta">
+                <span>GET STARTED IN 30 SECONDS</span>
+                <code>spl init &amp;&amp; spl translate &amp;&amp; spl run</code>
+              </div>
+            </div>
+
+            <div class="qr-card">
+              <div class="qr-card-bar">
+                <span>SCAN QR CODE</span>
+                <span class="red">LIVE DEMO</span>
+              </div>
+              <div class="qr-img-wrap">
+                <img src="./image.png" alt="QR Code for SPL — spl-lang.io" />
+              </div>
+              <div class="qr-caption">spl-lang.io · Playground &amp; Docs</div>
+            </div>
+          </div>
+        </div>
+
+        <footer class="slide-footer">
+          <span><strong>Dominik Gawlik</strong> · Semantic Prompt Language (SPL v5)</span>
+          <span>Thank you — Questions?</span>
+          <span><strong>05</strong> / 05</span>
+        </footer>
+      </section>
+
+    </div>
+  </div>
+
+  <!-- Minimal Presentation HUD -->
+  <nav class="hud" aria-label="Slide navigation">
+    <button type="button" id="btnPrev" title="Previous slide (←)">←</button>
+    <span class="counter" id="slideCounter">01 / 05</span>
+    <button type="button" id="btnNext" title="Next slide (→ / Space)">→</button>
+    <button type="button" id="btnGrid" title="Toggle slide overview (G)">GRID</button>
+    <button type="button" id="btnFs" title="Toggle fullscreen (F)">FULL</button>
+    <button type="button" id="btnPrint" title="Export to 16:9 PDF">PDF</button>
+  </nav>
+
+  <script>
+    (function () {
+      const slides = Array.from(document.querySelectorAll(".slide"));
+      const scaler = document.getElementById("deckScaler");
+      const counter = document.getElementById("slideCounter");
+      const progressBar = document.getElementById("progressBar");
+      const total = slides.length;
+      let current = 0;
+
+      function fitDeck() {
+        if (document.body.classList.contains("overview-mode")) {
+          scaler.style.transform = "";
+          return;
+        }
+        const pad = 24;
+        const scaleX = (window.innerWidth - pad) / 1280;
+        const scaleY = (window.innerHeight - pad) / 720;
+        const scale = Math.min(scaleX, scaleY);
+        scaler.style.transform = "scale(" + scale.toFixed(4) + ")";
+      }
+
+      function render() {
+        slides.forEach((s, idx) => {
+          s.classList.toggle("active", idx === current);
+          s.classList.toggle("prev", idx < current);
+        });
+        const curStr = String(current + 1).padStart(2, "0");
+        const totStr = String(total).padStart(2, "0");
+        counter.textContent = curStr + " / " + totStr;
+        progressBar.style.width = (((current + 1) / total) * 100).toFixed(2) + "%";
+        history.replaceState(null, "", "#slide-" + (current + 1));
+      }
+
+      function goTo(index) {
+        current = Math.max(0, Math.min(total - 1, index));
+        render();
+      }
+
+      function toggleOverview(force) {
+        const next = typeof force === "boolean" ? force : !document.body.classList.contains("overview-mode");
+        document.body.classList.toggle("overview-mode", next);
+        fitDeck();
+      }
+
+      // Restore slide from URL hash
+      const match = /^#slide-(\d+)$/.exec(window.location.hash);
+      if (match) {
+        const idx = parseInt(match[1], 10) - 1;
+        if (!Number.isNaN(idx) && idx >= 0 && idx < total) current = idx;
+      }
+
+      slides.forEach((slide, idx) => {
+        slide.addEventListener("click", (e) => {
+          if (e.target.closest("a")) return;
+          if (document.body.classList.contains("overview-mode")) {
+            goTo(idx);
+            toggleOverview(false);
+          }
+        });
+      });
+
+      document.getElementById("btnPrev").addEventListener("click", () => goTo(current - 1));
+      document.getElementById("btnNext").addEventListener("click", () => goTo(current + 1));
+      document.getElementById("btnGrid").addEventListener("click", () => toggleOverview());
+      document.getElementById("btnPrint").addEventListener("click", () => {
+        toggleOverview(false);
+        window.print();
+      });
+      document.getElementById("btnFs").addEventListener("click", () => {
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen?.();
+        } else {
+          document.exitFullscreen?.();
+        }
+      });
+
+      window.addEventListener("keydown", (e) => {
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        if (e.key === "ArrowRight" || e.key === " " || e.key === "PageDown") {
+          e.preventDefault();
+          if (document.body.classList.contains("overview-mode")) toggleOverview(false);
+          goTo(current + 1);
+        } else if (e.key === "ArrowLeft" || e.key === "Backspace" || e.key === "PageUp") {
+          e.preventDefault();
+          if (document.body.classList.contains("overview-mode")) toggleOverview(false);
+          goTo(current - 1);
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          goTo(0);
+        } else if (e.key === "End") {
+          e.preventDefault();
+          goTo(total - 1);
+        } else if (e.key === "g" || e.key === "G") {
+          toggleOverview();
+        } else if (e.key === "Escape") {
+          toggleOverview(false);
+        } else if (e.key === "f" || e.key === "F") {
+          if (!document.fullscreenElement) {
+            document.documentElement.requestFullscreen?.();
+          } else {
+            document.exitFullscreen?.();
+          }
+        } else if (/^[1-9]$/.test(e.key)) {
+          const n = parseInt(e.key, 10) - 1;
+          if (n < total) {
+            goTo(n);
+            toggleOverview(false);
+          }
+        }
+      });
+
+      window.addEventListener("resize", fitDeck);
+      fitDeck();
+      render();
+    })();
+  </script>
+</body>
+</html>

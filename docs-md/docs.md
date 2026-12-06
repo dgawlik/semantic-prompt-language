@@ -1,0 +1,897 @@
+# Semantic Prompt Language (SPL v5) — Comprehensive Technical Documentation
+
+> **SPL v5** is a deterministic, statically typed workflow language, constrained-decoding compiler, capability-sandboxed AST interpreter, package manager, OpenAPI 3.x client generator, and dual-target TypeScript/Python transpiler.
+>
+> **Core Principle:** *The runtime owns control flow; LLMs and external systems are strictly typed, capability-governed leaf effects.*
+
+---
+
+## Table of Contents
+
+- [0. Inner Workings of the Library](#0-inner-workings-of-the-library)
+- [1. SPL Language Syntax](#1-spl-language-syntax)
+- [1b. Builtins and Tools Documentation](#1b-builtins-and-tools-documentation)
+- [2. CFG and Typechecking While Translating](#2-cfg-and-typechecking-while-translating)
+- [2b. Runtime Checks, SHA-256 Checksums, and Auditing](#2b-runtime-checks-sha-256-checksums-and-auditing)
+- [3. Multi-Module Projects](#3-multi-module-projects)
+- [4. `catalog.toml` and Restrictions](#4-catalogtoml-and-restrictions)
+- [5. Transpilation to Python / TypeScript](#5-transpilation-to-python--typescript)
+- [6. Command Line](#6-command-line)
+- [7. OpenAPI Imports](#7-openapi-imports)
+- [8. MCP Integration with Example](#8-mcp-integration-with-example)
+- [9. Tracing and Replay](#9-tracing-and-replay)
+
+---
+
+## 0. Inner Workings of the Library
+
+SPL v5 separates **probabilistic synthesis** (turning plain-English workflow intent into `.spl` source code) from **deterministic verification, execution, replay, and code generation**. Once `.spl` source crosses the static checker, no LLM participates in control flow.
+
+### Architectural Pipeline
+
+```text
+  [workflow].prompt + catalog.toml (+ audited [dependencies])
+               │
+               ▼
+  ┌──────────────────────────────────────────────────────────┐
+  │ 1. Grammar Specialization (src/lark_grammar.ts)          │
+  │    Specializes grammar/spl_v5.lark with catalog profiles,│
+  │    FS roots, shell/tool/MCP names, & imported pub symbols│
+  └──────────────────────────┬───────────────────────────────┘
+                             ▼
+  ┌──────────────────────────────────────────────────────────┐
+  │ 2. Constrained Decoding + Repair Loop                    │
+  │    (src/host/openai_adapter.ts)                          │
+  │    OpenAI Responses API custom tool (Lark CFG)           │
+  │    → Lex (lexer.ts) → Parse (parser.ts)                  │
+  │    → Link (linker.ts) → Check (checker.ts)               │
+  │    ↺ On SplCompileError: feed diagnostics back to model  │
+  └──────────────────────────┬───────────────────────────────┘
+       ═════════════ DETERMINISM BOUNDARY ═════════════
+                             ▼
+            Verified .spl module (SHA-256 addressed)
+               ┌─────────────┴─────────────┐
+               ▼                           ▼
+  ┌─────────────────────────┐  ┌───────────────────────────┐
+  │ 3A. AST Interpreter     │  │ 3B. Dual-Target Transpiler│
+  │ (src/interpreter.ts)    │  │ (src/transpile.ts +       │
+  │ • Logical limits        │  │  src/transpile_runtime.ts)│
+  │ • Value isolation       │  │ • TypeScript npm package  │
+  │ • Host adapters (host/) │  │ • Python 3.10+ package    │
+  │ • NormativeTrace + WAL  │  │ • Baked SPL_CATALOG       │
+  │ • Strict offline replay │  │ • Zero external runtime   │
+  └─────────────────────────┘  └───────────────────────────┘
+```
+
+### Source Module Map (`src/`)
+
+| Module | Responsibility |
+|---|---|
+| `src/lexer.ts` | UTF-8 BOM rejection, CRLF normalization, tokenizing SPL keywords, operators, template strings (with nested `{}` brace tracking), hex/int64/float literals, and comments. |
+| `src/parser.ts` | Recursive-descent parser constructing `ProgramAst` (named modules, `use` declarations, `type`/`input`/`state`/`fn` declarations, statements, and operator-precedence expressions). Also lowers shorthand scripts without explicit `fn main`. |
+| `src/types.ts` | Core SPL type representation (`SplType`), canonical type string formatting, JSON Schema conversion (`strict: true` for `model.ask` vs `strict: false` permissive decoding for `Json as T`), and runtime value validators. |
+| `src/checker.ts` | Static semantic analyzer: type inference & assignability, nullability & flow-sensitive narrowing (`if x != null`, `and`/`or`, tagged union `switch`), exhaustiveness, immutability, return-path verification, unused-result rejection (`E_UNUSED_RESULT`), and static capability verification against `SignatureCatalog`. |
+| `src/canonical.ts` | Deterministic foundation: `BigInt` checked 64-bit signed integers (`INT64_MIN`..`INT64_MAX`), IEEE-754 finite float normalization (`-0.0 → 0.0`), Unicode code-point string comparison & key sorting, `makeSplObject`, deep cloning (pure value semantics), canonical JSON stringify/parse, logical byte accounting, `sha256Hex`, and `SplTrapError` / `SplRecoverableError`. |
+| `src/builtins.ts` | Pure standard library runtime implementations (`str.*`, `seq.*`, `list.*`, `rec.*`, `map.*`, `math.*`, `json.*`, `sys.*`, `len`, `log`) returning `{ value, workUnits }` for step accounting. |
+| `src/toml.ts` | Zero-dependency TOML 1.0 parser (tables, inline tables with strict immutability checks, dotted keys, multi-line strings, arrays, numbers, booleans). |
+| `src/catalog.ts` | Parses and normalizes shorthand or canonical `catalog.toml` / `catalog.json` into `SignatureCatalog`, extracts `[workflow]`, and computes `catalog_sha256`. |
+| `src/lark_grammar.ts` | Maintains the lookaround-free, `llguidance`-compatible Lark CFG (`grammar/spl_v5.lark`), builds trie-based keyword-excluding identifier regexes, and generates catalog- & dependency-specialized grammars via `buildCatalogLarkGrammar`. |
+| `src/package.ts` | Manifest parser (`spl.toml` / `catalog.toml` / `catalog.json`), capability attenuation (`buildAttenuatedCatalog`), ungranted manifest capability rejection (`validateDependencyDeclaredCapabilities`), local/git/sparse-registry resolution, `~/.spl/cache`, `.splpkg` packing/publishing, and `spl.lock` serialization. |
+| `src/linker.ts` | Post-order dependency auditing (`auditProjectDependencies`), `use` import resolution, `pub` visibility enforcement, AST symbol mangling (`__pkg_<pkg>__<mod>__<sym>`), profile remapping, and linked program checking (`auditAndLinkProject`). |
+| `src/interpreter.ts` | Direct Node.js AST interpreter (`AstInterpreter`, `runProgram`): step/memory/depth/effect counters, transactional state staging/commit/rollback, live vs recovery vs strict-replay effect dispatch, sensitive header redaction, and `NormativeTrace` emission. |
+| `src/openapi.ts` | Zero-dependency YAML 1.2 subset + JSON parser, OpenAPI 3.x document loader, schema-to-SPL type compiler, client package code generator (`generateSplPackageFromOpenApi`), and manifest auto-wiring (`wireImportedPackageIntoCatalogToml`). |
+| `src/transpile.ts` & `src/transpile_runtime.ts` | Dual-target code generator emitting standalone TypeScript and Python 3.10+ packages along with zero-dependency `_spl_runtime.ts` / `_spl_runtime.py` sidecars and baked `DefaultSplHost`. |
+| `src/host/*` | Sandboxed host effect adapters: `openai_adapter.ts` (`model.ask`, `model.decide`, `web.search`, `translateProseToSpl`), `fs_adapter.ts` (virtual roots), `web_adapter.ts` (SSRF + domain/method/header enforcement), `shell_adapter.ts` (quoted template execution), `tools_adapter.ts` (JS & MCP dispatch + schema validation), `mcp_client.ts` (stdio & Streamable HTTP JSON-RPC 2.0), and `index.ts` (`HostRuntime`). |
+| `src/cli.ts` & `src/cli_highlight.ts` | Full `spl` CLI entry point, interactive function runner, ANSI syntax highlighter, and streaming code printer (`StreamingSplPrinter`). |
+
+---
+
+## 1. SPL Language Syntax
+
+SPL v5 uses a clean, Rust/TypeScript-inspired syntax designed to sit inside the **semantic intersection of TypeScript and Python** while remaining **LL(1)-friendly** for grammar-constrained LLM decoding.
+
+### 1.1 Program Structure & Modules
+
+Every modern `.spl` file is a named module starting with `module <name>;` followed by optional `use` imports, `type` aliases, `input`/`state` declarations, and `fn`/`async fn` definitions (no bare top-level statements in named modules):
+
+```spl
+module order_triage;
+
+use pricing_pkg::{ apply_discount, DiscountResult };
+use math_pkg::round_cents;
+
+pub type Order = {
+  id: Str,
+  amount_cents: Int,
+  note?: Str,                      // optional record field (reads as Str?)
+};
+
+pub type Route = "auto" | "manual" | "reject";
+
+pub async fn evaluate(order: Order) -> { route: Route, total_cents: Int } {
+  let disc = apply_discount(order.amount_cents);
+  let verdict = await model.decide(
+    "classifier_default",
+    "Classify order risk",
+    ["auto", "manual", "reject"],
+    #{ context: order, min_confidence: 0.75 }
+  );
+  let route: Route = verdict ?? "manual";
+  return #{ route, total_cents: disc.final_cents };
+}
+```
+
+- **Visibility:** Prefix top-level `type`, `fn`, or `async fn` with `pub` to export it for `use` imports from other packages. Non-`pub` symbols are module-private (`E_PRIVATE_SYMBOL` if imported).
+- **Comments:** Line comments `// ...` and block comments `/* ... */`.
+- **Legacy script shorthand:** Files without `module` can declare `input`/`state` and top-level statements, which `parser.ts` automatically lowers into an implicit `fn main()`.
+
+### 1.2 Type System
+
+| SPL Type | Alias / Notes | Runtime Representation |
+|---|---|---|
+| `Int` | `int` — Signed 64-bit checked integer (`-2^63`..`2^63 - 1`) | `bigint` (traps `NUM_OVERFLOW` / `DIV_BY_ZERO`) |
+| `Float` | `float` — Finite IEEE-754 double (`NaN`/`±Infinity` trap; `-0.0 → 0.0`) | `number` |
+| `Bool` | `bool` — `true` / `false` | `boolean` |
+| `Str` | `string` — Unicode code-point indexed string | `string` |
+| `Null` | `null` | `null` |
+| `Void` | `void` — Return type of functions returning nothing | `null` |
+| `Json` | `json` — Arbitrary JSON value (`null`, bool, number, string, array, object) | `SplValue` |
+| `Error` | Built-in `{ code: Str, message: Str, retryable: Bool, details: Json }` | `SplErrorValue` |
+| `List[T]` | `list<T>` — Homogeneous list with pure value semantics | `SplValue[]` |
+| `Map[Str, T]` | `map<string, T>` — String-keyed map (canonical code-point key order) | `SplObject` |
+| `T?` | Nullable type (`T \| Null`) | `T \| null` |
+| `{ a: Int, b?: Str }` | Closed record type. Optional fields (`b?: T`) may be omitted in literals and read as `T?`. | `SplObject` |
+| `"a" \| "b" \| "c"` | Closed string literal union (enum) | `string` |
+| `RecA \| RecB` | **Discriminated tagged record union** (requires a shared string-literal discriminator field whose values are disjoint across variants) | `SplObject` |
+
+> **No implicit numeric coercion:** `Int` and `Float` never coerce implicitly (`1 + 1.5` is a compile error). Convert explicitly with `x as Float` or `y as Int`.
+>
+> **Non-recursive type aliases:** Recursive `type` cycles are rejected statically (`E_RECURSIVE_TYPE`) so every type lowers cleanly to finite JSON Schema.
+
+#### Optional Record Fields & Tagged Unions
+
+```spl
+pub type SingleLoc = { locationType: "Airport" | "City", locationCode: Str };
+pub type ListLoc   = { locationType: "AirportList" | "CityList", locationCodes: List[Str] };
+pub type Location  = SingleLoc | ListLoc;
+
+pub fn format_loc(loc: Location) -> Str {
+  // Exhaustive switch narrows `loc` to the matching variant inside each case:
+  switch loc.locationType {
+    case "Airport", "City": {
+      return loc.locationCode;
+    }
+    case "AirportList", "CityList": {
+      return str.join(loc.locationCodes, ",");
+    }
+  }
+}
+```
+
+### 1.3 Variables, Literals & Collections
+
+- **Immutable by default:** `let x = 10;` cannot be reassigned. Use `let mut x: Int = 10;` for mutable bindings.
+- **Record literals:** Always prefixed with `#{ ... }` to stay unambiguous with `{ ... }` blocks in LL(1) Lark grammars:
+  ```spl
+  let name = "Alice";
+  let user = #{ name, role: "admin", "X-Custom": "1" };  // shorthand + quoted keys
+  ```
+- **Typed empty collection constructors:** Empty collections require a type constructor (or explicit annotation):
+  ```spl
+  let items = List[Str]();
+  let headers = Map[Str, Str]();
+  ```
+- **Template strings:** Backtick strings interpolate expressions of type `Str`, `Int`, `Float`, `Bool`, or string-literal unions:
+  ```spl
+  let greeting = `Hello ${user.name}, total = $${total}`;  // bare `$` is allowed
+  ```
+- **Keywords (`src/lexer.ts`):** `and`, `as`, `async`, `await`, `break`, `case`, `catch`, `continue`, `default`, `else`, `false`, `fn`, `for`, `if`, `in`, `input`, `let`, `loop`, `module`, `mut`, `null`, `or`, `pub`, `return`, `state`, `switch`, `true`, `try`, `type`, `use`, `while`.
+
+### 1.4 Operators & Precedence
+
+From lowest to highest precedence:
+1. Pipe: `|>` (`xs |> seq.filter((x) => x > 0) |> seq.len()` passes LHS as the **first** argument of the RHS call)
+2. Null-coalescing: `??` (`maybe_val ?? "fallback"`)
+3. Logical OR: `or` / `||` (short-circuiting, with RHS nullability narrowing)
+4. Logical AND: `and` / `&&` (short-circuiting, with RHS nullability narrowing)
+5. Bitwise OR / XOR / AND: `|`, `^`, `&` (on `Int`)
+6. Equality: `==`, `!=` (deep structural equality on lists/records)
+7. Relational: `<`, `<=`, `>`, `>=` (code-point order on `Str`)
+8. Shifts: `<<`, `>>`, `>>>` (`Int`, shift amount must be `0..63` or traps `SHIFT_OUT_OF_RANGE`)
+9. Additive: `+`, `-` (`+` also concatenates `Str`)
+10. Multiplicative: `*`, `/`, `%`
+11. Cast: `expr as TargetType`
+12. Unary: `-`, `!`, `~`, `await`, `try?`
+13. Postfix: calls `f(...)`, field access `.field`, optional chaining `?.field`, indexing `[i]`, optional indexing `?.[i]`
+
+### 1.5 Control Flow, Nullability Narrowing & Error Handling
+
+- **Conditionals & Flow-Sensitive Narrowing:**
+  ```spl
+  if user != null and user.active {
+    // `user` is narrowed to non-null on the RHS of `and` and inside this block
+  }
+  if payload == null or !ok {
+    return "error";
+  }
+  // `payload` is automatically narrowed to non-null after the early-return guard!
+  ```
+- **Loops:**
+  - `for item in items { ... }` (over `List[T]`)
+  - `for i in 0..10 { ... }` (exclusive range) / `for i in 1..=10 { ... }` (inclusive range)
+  - `while cond { ... }` and `loop { ... }` with `break;` / `continue;`
+- **Switch:** Exhaustive over `Bool`, string literal unions, and tagged record discriminators; requires `default:` for open types (`Int`, `Str`).
+- **Lambdas:** Single-expression inline closures `(x) => x.price * 2` or `(acc, x) => acc + x` for higher-order `seq.*` builtins.
+- **Recoverable Errors (`try/catch` & `try?`):**
+  ```spl
+  let body = try? await web.fetch(url);   // evaluates to null on catchable Error
+  try {
+    let parsed = json.parse(raw) as ApiResponse;
+    return parsed.id;
+  } catch err {
+    sys.log("Parse failed:", err.code, err.message);
+    return "fallback";
+  }
+  ```
+- **Permissive External JSON Decoding (`Json as T`):**
+  Casting `Json` to a record/union/list type validates the runtime value against a non-strict schema (`additionalProperties: true`): omitted optional fields stay absent, missing required-but-nullable fields normalize to `null`, unknown extra properties from evolving APIs are ignored, and missing required fields raise a catchable `CAST_ERROR`.
+- **Unused-Result Guard (`E_UNUSED_RESULT`):** Pure expression statements whose return value is discarded are rejected at compile time; side-effecting calls (`log`, `sys.log`, `await ...`) are allowed as statements.
+
+---
+
+## 1b. Builtins and Tools Documentation
+
+All pure builtins are implemented in `src/builtins.ts` (and higher-order `seq.*` callbacks in `src/interpreter.ts`) with exact 1:1 parity in `_spl_runtime.ts` and `_spl_runtime.py`.
+
+### Global Builtins
+
+| Function | Signature | Notes |
+|---|---|---|
+| `len(x)` | `(Str \| List[T] \| Map[Str, T] \| Record) -> Int` | Code-point count for `Str`, element count for `List`, key count for `Map`/Record. |
+| `log(a, ...)` | `(Any, ...) -> Void` | Side-effecting diagnostic output via `onLog` hook / `stderr`; **not** recorded as a trace effect. |
+
+### `str.*` — Strings (Unicode Code-Point Semantics)
+
+| Function | Signature | Behavior |
+|---|---|---|
+| `str.len(s)` | `(Str) -> Int` | Number of Unicode code points. |
+| `str.slice(s, start, end)` | `(Str, Int, Int) -> Str` | Code-point slice `[start, end)`. |
+| `str.split(s, sep)` | `(Str, Str) -> List[Str]` | Splits by `sep` (empty `sep` splits into code points). |
+| `str.join(xs, sep)` | `(List[Str], Str) -> Str` | Joins strings with `sep`. |
+| `str.trim(s)` / `str.lower(s)` / `str.upper(s)` | `(Str) -> Str` | Trim whitespace / lowercase / uppercase. |
+| `str.contains(s, sub)` / `str.starts_with(s, p)` / `str.ends_with(s, p)` | `(Str, Str) -> Bool` | Substring/prefix/suffix tests. |
+| `str.replace(s, from, to)` | `(Str, Str, Str) -> Str` | Replaces all occurrences of `from` with `to`. |
+| `str.match(s, pattern)` | `(Str, Str) -> List[Str]` | Global Unicode regex match (`gu`); raises catchable `REGEX_ERROR` on invalid regex. |
+| `str.fmt(tpl, ...vals)` | `(Str, ...Any) -> Str` | Positional (`{}` or `{0}`) formatting. |
+| `str.base64_encode(s)` | `(Str) -> Str` | Standard RFC 4648 Base64 encoding of UTF-8 bytes. |
+| `str.base64_decode(s)` | `(Str) -> Str` | Strict Base64 → UTF-8 decode; raises catchable `ENCODING_ERROR` on invalid input. |
+| `str.url_encode(s)` | `(Str) -> Str` | RFC 3986 percent-encoding (also escapes `! ' ( ) *`). |
+| `str.parse_int(s)` | `(Str) -> Int?` | Parses signed 64-bit decimal integer; returns `null` if invalid or out of `int64` range. |
+| `str.parse_float(s)` | `(Str) -> Float?` | Parses finite decimal/scientific float (normalizes `-0.0 → 0.0`); returns `null` if invalid. |
+
+### `seq.*` & `list.*` — Sequences and Lists (Pipe-Friendly, Value-Semantic)
+
+| Function | Signature | Behavior |
+|---|---|---|
+| `seq.len(xs)` | `(List[T]) -> Int` | Element count. |
+| `seq.slice(xs, start, end)` | `(List[T], Int, Int) -> List[T]` | Cloned sub-list; traps `INDEX_OUT_OF_BOUNDS` if out of range. |
+| `seq.concat(a, b)` | `(List[T], List[T]) -> List[T]` | Concatenates two lists (deep-cloned). |
+| `seq.unique(xs)` | `(List[T]) -> List[T]` | Deduplicates preserving first-seen order via deep structural equality. |
+| `seq.map(xs, (x) => r)` | `(List[T], (T) -> U) -> List[U]` | Maps each element via lambda. |
+| `seq.flat_map(xs, (x) => rs)` | `(List[T], (T) -> List[U]) -> List[U]` | Maps and flattens one level. |
+| `seq.filter(xs, (x) => b)` | `(List[T], (T) -> Bool) -> List[T]` | Keeps elements matching predicate. |
+| `seq.find(xs, (x) => b)` | `(List[T], (T) -> Bool) -> T?` | Returns first matching element or `null`. |
+| `seq.reduce(xs, init, (acc, x) => next)` | `(List[T], U, (U, T) -> U) -> U` | Left fold. |
+| `seq.sort_by(xs, (x) => key)` | `(List[T], (T) -> Int\|Float\|Str\|Bool) -> List[T]` | Stable ascending sort by lambda key. |
+| `seq.group_by(xs, (x) => key)` | `(List[T], (T) -> Str) -> Map[Str, List[T]]` | Groups items into a canonical code-point-sorted map. |
+| `list.push(xs, val)` | `(List[T], T) -> List[T]` | Returns a new list with `val` appended. |
+| `list.slice(xs, s, e)` / `list.concat(a, b)` / `list.contains(xs, val)` | Legacy aliases / membership | Value-semantic slice, concat, deep-equality membership. |
+| `list.sort_by(xs, "a.b", "asc"\|"desc")` | `(List[Rec], Str, "asc"\|"desc") -> List[Rec]` | Stable sort by dot-delimited record field path. |
+
+### `rec.*` & `map.*` — Immutable Maps & Records
+
+| Function | Signature | Behavior |
+|---|---|---|
+| `rec.has(m, k)` / `map.has(m, k)` | `(Map[Str, V] \| Rec, Str) -> Bool` | Own-property check. |
+| `rec.get(m, k)` / `map.get(m, k)` | `(Map[Str, V], Str) -> V?` | Cloned value or `null`. |
+| `rec.set(m, k, v)` / `map.set(m, k, v)` | `(Map[Str, V], Str, V) -> Map[Str, V]` | Returns new map with `k = v` (keys sorted by code point). |
+| `rec.del(m, k)` / `map.delete(m, k)` | `(Map[Str, V], Str) -> Map[Str, V]` | Returns new map without `k`. |
+| `rec.keys(m)` / `map.keys(m)` | `(Map[Str, V] \| Rec) -> List[Str]` | Code-point sorted keys. |
+| `rec.values(m)` / `map.values(m)` | `(Map[Str, V]) -> List[V]` | Values in canonical key order. |
+| `rec.entries(m)` | `(Map[Str, V]) -> List[{ key: Str, value: V }]` | Key-value pairs in canonical key order. |
+| `rec.merge(a, b)` | `(Map[Str, V], Map[Str, V]) -> Map[Str, V]` | Shallow merge (`b` overrides `a`). |
+
+### `math.*` — Checked Numeric Builtins
+
+| Function | Signature | Notes |
+|---|---|---|
+| `math.abs(x)` | `(Int) -> Int` or `(Float) -> Float` | Overloaded; `abs(INT64_MIN)` traps `NUM_OVERFLOW`. Also `math.abs_i`, `math.abs_f`. |
+| `math.min(a, b)` / `math.max(a, b)` | `(Int, Int) -> Int` or `(Float, Float) -> Float` | Overloaded. Also `math.min_i`, `math.max_i`, `math.min_f`, `math.max_f`. |
+| `math.floor(x)` / `math.ceil(x)` / `math.round(x)` | `(Float) -> Float` | Finite float normalized (`-0.0 → 0.0`). |
+| `math.pow(base, exp)` | `(Int, Int) -> Int` or `(Float, Float) -> Float` | Negative `Int` exponent raises `INVALID_ARGUMENT`; overflow traps `NUM_OVERFLOW`. |
+| `math.clamp(v, lo, hi)` | `(Int, Int, Int) -> Int` or `(Float, Float, Float) -> Float` | Clamps `v` into `[lo, hi]`. |
+
+### `json.*` & `sys.*` — JSON, Time, Logging & Environment
+
+| Function | Signature | Behavior |
+|---|---|---|
+| `json.parse(s)` | `(Str) -> Json` | Parses JSON; raises catchable `JSON_PARSE_ERROR` on invalid input. |
+| `json.stringify(v)` | `(Any) -> Str` | Canonical RFC 8259 JSON with code-point sorted object keys. |
+| `json.strip_nulls(v)` | `(Any) -> Json` | Recursively removes object properties whose value is `null` (preserves array items). |
+| `sys.log(a, ...)` | `(Any, ...) -> Void` | Same as `log(...)`. |
+| `sys.now_ms()` | `() -> Int` | Current Unix epoch milliseconds. |
+| `sys.iso_date()` | `() -> Str` | Current UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:mm:ss.sssZ`). |
+| `sys.date_add_days(ymd, days)` | `(Str, Int) -> Str` | Calendar-validated `YYYY-MM-DD` date addition; raises `INVALID_ARGUMENT` on invalid date. |
+| `sys.env(key)` | `(Str) -> Str?` | Reads environment variable. If `[env].allow` is configured, undeclared keys fail statically (`E_CAPABILITY_DENIED`) and at runtime (`POLICY_DENIED`). |
+| `await sys.sleep_ms(ms)` | `(Int) -> Void` | Async non-negative sleep. |
+| `await sys.http_req(url, opts?)` | `(Str, FetchOpts?) -> WebFetchResponse` | Alias to `web.fetch`, governed by the exact same `[web.fetch]` policy. |
+
+### Effect Namespaces (Catalog-Gated, Always `await`-ed)
+
+Every effect call below is checked **statically** against `catalog.toml` and **recorded** in `NormativeTrace`:
+
+| Effect | Signature | Catalog Gate |
+|---|---|---|
+| `await model.ask[T](profile, prompt, opts?)` | `opts?: { system?: Str, context?: Json, temperature?: Float, max_output_tokens?: Int }` → `T` | `[models.<profile>]` (`T` must be strict JSON Schema if `strict_schema = true`) |
+| `await model.decide(profile, prompt, ["a", "b", ...], opts?)` | `opts?: { min_confidence?: Float, system?: Str, context?: Json }` → `("a" \| "b" \| ...)?` | `[decisions.<profile>]` (returns `null` if confidence < `min_confidence`) |
+| `await fs.read(root, path)` | `(Str, Str) -> Str` | `[fs.<root>]` (`read`) |
+| `await fs.write(root, path, content)` | `(Str, Str, Str) -> Void` | `[fs.<root>]` (`write`) |
+| `await fs.append(root, path, content)` | `(Str, Str, Str) -> Void` | `[fs.<root>]` (`append`) |
+| `await fs.exists(root, path)` | `(Str, Str) -> Bool` | `[fs.<root>]` (`exists`) |
+| `await fs.list(root, dir)` | `(Str, Str) -> List[Str]` | `[fs.<root>]` (`list`, sorted by code point) |
+| `await fs.walk(root, dir)` | `(Str, Str) -> List[Str]` | `[fs.<root>]` (`walk`, or `list` + `stat`) |
+| `await fs.stat(root, path)` | `(Str, Str) -> { exists: Bool, is_file: Bool, is_dir: Bool, size_bytes: Int }` | `[fs.<root>]` (`stat`) |
+| `await web.search(query, opts?)` | `opts?: { max_results?: Int, domain?: Str }` → `List[{ title: Str, url: Str, snippet: Str }]` | `[web.search]` |
+| `await web.fetch(url, opts?)` | `opts?: { method?: "GET"\|"HEAD"\|"POST"\|"PUT"\|"PATCH"\|"DELETE", headers?: Map[Str, Str]\|Rec\|Null, body?: Str\|Null }` → `{ status: Int, final_url: Str, headers: Map[Str, Str], body: Str, truncated: Bool }` | `[web.fetch]` |
+| `await shell.run(profile, args)` | `(Str, Rec) -> { exit_code: Int, stdout: Str, stderr: Str, truncated: Bool }` | `[shell.<profile>]` |
+| `await tool.<name>(args)` | `(ArgsRec) -> ReturnType` | `[tools.<name>]` |
+| `await mcp.<server>.<tool>(args)` | `(ArgsRec) -> ReturnType` | `[mcp.<server>.<tool>]` |
+
+---
+
+## 2. CFG and Typechecking While Translating
+
+SPL does **not** rely on prompt engineering alone to hope an LLM outputs valid syntax. Translation (`spl translate` / `translateProseToSpl`) combines **token-level Context-Free Grammar masking** with a **bounded static compile-repair loop**.
+
+### 2.1 Lookaround-Free Lark CFG (`grammar/spl_v5.lark` & `src/lark_grammar.ts`)
+
+OpenAI's `llguidance` constrained-decoding engine requires a **lookaround-free, greedy-only** Lark CFG (no negative lookaheads like `(?!if\b)`). To prevent keywords and effect namespaces (`if`, `let`, `model`, `fs`, `web`, `Str`, `List`, etc.) from being tokenized as user identifiers without lookarounds, `buildIdentExcludingRegex(...)` in `src/lark_grammar.ts` compiles a **character trie** over the excluded words into an exact pure-DFA regex (`LOWER_IDENT`, `TYPE_IDENT`, `FIELD_IDENT`).
+
+### 2.2 Catalog & Dependency Specialization (`buildCatalogLarkGrammar`)
+
+Before each translation call, `buildCatalogLarkGrammar(catalog, { importedModules })` specializes the base grammar dynamically:
+
+| Catalog / Project Section | Locked Grammar Terminal / Rule |
+|---|---|
+| `[models]` | `model.ask` profile string literal is restricted strictly to declared model profile names. |
+| `[decisions]` | `model.decide` profile string literal is restricted strictly to declared decision profile names. |
+| `[fs]` | `fs.<op>` only emits ops permitted on each root (`read`, `write`, `append`, `exists`, `list`, `walk`, `stat`), and locks the root name string literal. |
+| `[web.search]` / `[web.fetch]` | Omitted entirely from the grammar if disabled; `[web.fetch]` locks allowed HTTP method strings. |
+| `[shell.<name>]` | `shell.run` locks profile names and valid argument record keys. |
+| `[tools.<name>]` & `[mcp.<server>.<tool>]` | Only declared tool / `mcp.<server>.<tool>` paths and argument keys are syntactically reachable. |
+| `[dependencies]` (`importedModules`) | `use <pkg>::{ ... };` is locked to the exact installed package names and their exported `pub` symbols. |
+
+If a capability is not declared in `catalog.toml`, the model literally **cannot emit the tokens** to call it.
+
+### 2.3 Bounded Compile-Repair Loop (`translateProseToSpl`)
+
+1. **System prompt assembly (`src/host/openai_adapter.ts`):** Sends SPL v5 syntax examples, the catalog summary, and—when `[dependencies]` are present—every dependency's exported `pub type`, `pub fn`, and `pub async fn` signatures (`importedSignatures`).
+2. **Constrained decoding call:** Invokes OpenAI's Responses API with a `custom` tool (`emit_spl_v5`) whose `format` is `{ type: "grammar", syntax: "lark", definition: specializedGrammar }`. When streaming is enabled, `StreamingSplPrinter` renders syntax-highlighted SPL live to `stderr`.
+3. **Static verification (`checkSource` / `linkAndCheckSource`):** Parses the emitted code, links any `use` imports from audited dependencies, and runs `checkProgram(...)` verifying:
+   - Exact type equality & assignability (including optional fields and tagged unions)
+   - Nullability safety & flow-sensitive narrowing
+   - Exhaustive `switch` branches & guaranteed `return` on all paths
+   - Immutability (`let` vs `let mut`) and `E_UNUSED_RESULT`
+   - Capability & schema conformance (`E_UNKNOWN_CAPABILITY`, `E_CAPABILITY_DENIED`, `E_SCHEMA_NOT_STRICT`, `E_PRIVATE_SYMBOL`)
+4. **Automatic repair:** If `SplCompileError` is thrown and `attempt < maxAttempts` (default `3`), the exact formatted diagnostics (error code, line/column, message) are appended to the conversation history and the model retries under the same Lark CFG. If all attempts fail, `translateProseToSpl` throws the final `SplCompileError` without writing broken code.
+
+---
+
+## 2b. Runtime Checks, SHA-256 Checksums, and Auditing
+
+Even after static verification succeeds, `AstInterpreter` (`src/interpreter.ts`) treats both `.spl` programs and external effect responses as **mutually untrusted**, enforcing five concentric defense layers.
+
+### 2b.1 Deterministic Runtime Limits
+
+Configured globally via `DEFAULT_RUNTIME_LIMITS` (`src/interpreter.ts`) or overridden in `catalog.toml` `[limits]`:
+
+| Limit | Default | Enforcement |
+|---|---|---|
+| `max_steps` | `100,000` | Charged on every statement, expression, loop iteration, and `+ceil(workUnits / 64)` on deep string/list/map operations. |
+| `max_call_depth` | `64` | Maximum active call stack frames. |
+| `max_memory_bytes` | `16,777,216` (16 MB) | GC-independent logical accounting (`8 B` primitives, `16 B + utf8` strings, `24 B + sum` containers). |
+| `max_state_bytes` | `1,048,576` (1 MB) | Cap on serialized durable `state`. |
+| `max_effects_total` | `64` | Total external effect invocations per run. |
+| `max_effects_by_kind` | `model.ask: 16`, `model.decide: 32`, `web.search: 8`, `web.fetch: 16`, `fs: 32`, `shell: 8`, `js_tool: 32`, `mcp_tool: 32` | Per-effect-kind quotas. |
+
+### 2b.2 Numeric Safety, Value Isolation & Traps vs. Errors
+
+- **Checked Arithmetic:** All `Int` arithmetic uses 64-bit signed `BigInt` (`checkInt64`); overflow traps `NUM_OVERFLOW`, division/modulo by zero traps `DIV_BY_ZERO`, shifts outside `0..63` trap `SHIFT_OUT_OF_RANGE`. All `Float` results reject `NaN`/`±Infinity` (`FLOAT_NON_FINITE`) and normalize `-0.0` to `0.0`.
+- **Pure Value Semantics:** Every container assignment, argument pass, and builtin mutation deep-clones values (`deepCloneSpl`). There is zero reference aliasing across variables or frames.
+- **Catchable `Error` vs. Uncatchable VM Traps:**
+  - **Catchable (`try/catch`, `try?`):** `MODEL_SCHEMA_ERROR`, `MODEL_OUTPUT_TRUNCATED`, `DECISION_ERROR`, `POLICY_DENIED`, `FS_NOT_FOUND`, `FS_ERROR`, `WEB_ERROR`, `SHELL_ERROR`, `TOOL_ERROR`, `JSON_PARSE_ERROR`, `CAST_ERROR`, `ENCODING_ERROR`, `REGEX_ERROR`, `INVALID_ARGUMENT`.
+  - **Uncatchable Traps (always halt immediately & roll back durable `state`):** `LIMIT_EXCEEDED`, `NUM_OVERFLOW`, `DIV_BY_ZERO`, `FLOAT_NON_FINITE`, `SHIFT_OUT_OF_RANGE`, `INDEX_OUT_OF_BOUNDS`, `REPLAY_DIVERGENCE`, `UNHANDLED_ERROR`, `VM_INVARIANT_VIOLATION`.
+
+### 2b.3 The Four SHA-256 Checksums
+
+All digests use standard UTF-8 SHA-256 hex (`createHash("sha256").update(data).digest("hex")` in `src/canonical.ts`):
+
+| Digest | Input Hashed | Canonicalization Rules |
+|---|---|---|
+| **`source_sha256`** | LF-normalized `.spl` source text (`\r\n`/`\r` → `\n`) | Identical across Windows and Unix; changes on any source edit. |
+| **`catalog_sha256`** | `canonicalJsonStringify(normalizedCatalog)` | Keys sorted by Unicode code point. Comments, whitespace, TOML vs. JSON syntax, and non-capability tables (`[workflow]`, `[package]`, `[exports]`, `[dependencies]`) **never** alter `catalog_sha256`—only policy/capability changes do. |
+| **Package `sha256`** | `canonicalJsonStringify(files)` | Maps `{ [relPath]: lfNormalizedContent }` for the package manifest (`spl.toml` / `catalog.toml`) plus every exported `.spl` module file, sorted by key. |
+| **`lock_sha256`** | `serializeLockfile(lock)` (canonical `spl.lock` TOML) | Packages sorted by `name`; `capabilities` and `dependencies` arrays sorted by code point. Covers every pinned dependency's version, source, and content `sha256`. |
+
+### 2b.4 Static Capability Auditing (`spl audit`)
+
+`auditProjectDependencies` (`src/linker.ts`) + `resolveDependencies` (`src/package.ts`) enforce **two independent security checks** on every dependency (and transitively on sub-dependencies):
+
+1. **Manifest-level check (`validateDependencyDeclaredCapabilities`):** Every capability declared in a dependency's own manifest (`[models]`, `[decisions]`, `[fs]`, `[web.search]`, `[web.fetch]`, `[env]`, `[shell]`, `[tools]`, `[mcp]`) **must** be explicitly granted by the host in `[dependencies.<name>.grant.*]`. Even if the dependency's `.spl` code does not call that capability yet, ungranted manifest capabilities immediately fail `spl audit`, `spl install`, `spl check`, `spl run`, and `spl build` with a `Capability audit error`.
+2. **AST-level check (`checkProgram(linkedAst, pkg.attenuatedCatalog)`):** Every `.spl` module in the dependency is statically type- and capability-checked against its **attenuated** catalog (which defaults to empty / pure if no `.grant` table exists). Attempting any ungranted effect fails compilation before execution.
+
+---
+
+## 3. Multi-Module Projects
+
+SPL supports Cargo-style modular packages with explicit `pub` exports, capability attenuation, lockfile pinning (`spl.lock`), local/Git/sparse-registry sources, and AST-level linking.
+
+### 3.1 Package Layout & Manifest (`spl.toml` or `catalog.toml`)
+
+Both `spl.toml` and `catalog.toml` use the exact same manifest parser (`parsePackageManifestText`). Auto-discovery checks `spl.toml` → `catalog.toml` → `catalog.json`. (Only `spl publish` requires a `[package]` table.)
+
+```text
+examples/multi_module/
+├── spl.toml                  # Host workflow manifest + [dependencies]
+├── spl.lock                  # Canonical lockfile with SHA-256 digests
+├── workflow.spl              # Main module importing from math_pkg
+└── packages/
+    └── math_pkg/
+        ├── spl.toml          # [package] + [exports]
+        └── src/
+            └── math_pkg.spl  # pub fn / pub type definitions
+```
+
+**Library package (`packages/math_pkg/spl.toml`):**
+```toml
+[package]
+name = "math_pkg"
+version = "0.1.0"
+spl_version = "5"
+description = "Pure math helpers"
+
+[exports]
+modules = ["src/math_pkg.spl"]
+```
+
+**Consumer manifest (`spl.toml` or `catalog.toml`):**
+```toml
+[package]
+name = "multi_module_demo"
+version = "0.1.0"
+spl_version = "5"
+
+[dependencies]
+# Pure dependency — 0 capabilities granted
+math_pkg = { path = "./packages/math_pkg" }
+```
+
+### 3.2 Importing Symbols (`use`)
+
+```spl
+module main_workflow;
+
+use math_pkg::{ clamp_score, ScoreBox };   // explicit symbol list
+// Also supported:
+// use math_pkg::clamp_score;              // single symbol
+// use math_pkg;                           // all pub symbols in package
+// use math_pkg::submodule::symbol;        // specific submodule symbol
+```
+
+### 3.3 How Linking & Profile Remapping Work (`src/linker.ts`)
+
+1. **Topological post-order audit:** Transitive dependencies are audited first against their parent's attenuated catalog (a child can never hold a capability its parent lacks).
+2. **Deterministic symbol mangling:** Each dependency module's types, states, and functions are renamed with `__pkg_<pkgName>__<modIndex>__<symbol>` so symbol names can never collide across packages.
+3. **Profile & root remapping:** When a host grants `[dependencies.summarizer.grant.models] extractor = "fast"`, the linker rewrites `model.ask("extractor", ...)` inside `summarizer` to target the host's `"fast"` profile (likewise for `decisions`, `fs` roots, and `shell` profiles).
+4. **Dependency sources:**
+   - **Local path:** `{ path = "./packages/math_pkg" }`
+   - **Git repository:** `{ git = "https://github.com/org/pkg.git", tag = "v1.0.0" }` (also `rev` or `branch`; cached in `~/.spl/cache`, override via `SPL_CACHE_DIR`)
+   - **Sparse registry:** `{ version = "1.2.3", registry = "./my-registry" }` or HTTP registry (`PUT /packages/<name>-<version>.splpkg`, `POST /index/<name>.json`)
+
+---
+
+## 4. `catalog.toml` and Restrictions
+
+Everything omitted from `catalog.toml` (or `spl.toml`) is **disabled by default**. Shorthand syntax normalizes deterministically into the canonical `SignatureCatalog` schema before hashing `catalog_sha256`.
+
+### 4.1 Full Annotated Example
+
+```toml
+# Optional embedded workflow for `spl translate` and `spl run`
+[workflow]
+output = "workflow.spl"
+model = "gpt-6-luna"                # optional translator model override
+max_attempts = 3
+prompt = """
+Fetch the latest rates and summarize the best deal.
+"""
+
+[workflow.inputs]
+currency = "PLN"
+
+# 1. LLM Generation Profiles (`model.ask`)
+[models]
+default = "gpt-6-luna"
+# Full table form:
+# [models.fast]
+# model = "gpt-4.1-mini"
+# max_output_tokens = 4096
+# strict_schema = true
+# temperature = 0
+# timeout_ms = 60000
+
+# 2. Classification Profiles (`model.decide`)
+[decisions]
+classifier_default = "gpt-6-luna"
+# [decisions.router]
+# model = "gpt-4.1-mini"
+# top_logprobs = 20
+
+# 3. Virtual-Root Filesystem Sandboxing (`fs.*`)
+[fs]
+workspace = "read"                  # read, exists, list, stat, walk (1 MB cap)
+output = "readwrite"                # adds write, append
+
+# 4. Web Search & SSRF-Protected HTTP Fetch (`web.*`)
+[web.search]
+enabled = true
+max_results_cap = 5
+
+[web.fetch]
+domains = ["fakestoreapi.com", "api.frankfurter.dev"]  # alias: allowed_domains
+methods = ["GET", "POST", "PUT", "DELETE"]             # alias: allowed_methods (default: GET, HEAD)
+denied_domains = ["internal.example.com"]
+block_private_ips = true                               # always-on SSRF protection by default
+max_redirects = 3
+max_response_bytes = 524288                            # 512 KB default
+timeout_ms = 30000
+
+# 5. Environment Variable Allowlist (`sys.env`)
+[env]
+allow = ["API_KEY"]
+
+# 6. Pre-Approved Shell Templates (`shell.run`)
+[shell.git_status]
+command = "git status --porcelain -- ${path}"          # ${param} safely shell-quoted
+cwd = "workspace"
+args = { "path?" = "string" }
+env_allowlist = ["PATH"]
+timeout_ms = 10000
+max_stdout_bytes = 65536
+max_stderr_bytes = 65536
+
+# 7. Typed Host JS Tools (`tool.<name>`)
+[tools.score_risk]
+args = { amount_cents = "int", tier = '"free" | "pro"' }
+returns = { score = "float", flagged = "bool" }
+
+# 8. Typed MCP Server Tools (`mcp.<server>.<tool>`)
+[mcp.crm.get_customer]
+args = { customer_id = "string" }
+returns = { tier = '"free" | "pro" | "enterprise"', active = "bool" }
+
+# 9. Logical Execution Limits
+[limits]
+max_steps = 100000
+max_call_depth = 64
+max_memory_bytes = 16777216
+max_effects_total = 64
+
+# 10. Attenuated Dependency Grants
+# IMPORTANT: Use table headers `[dependencies.<name>]` — NOT inline `{ path = ... }` —
+# whenever adding `[dependencies.<name>.grant.*]` (TOML 1.0 forbids extending inline tables).
+[dependencies.fakestore]
+path = "./packages/fakestore"
+
+[dependencies.fakestore.grant.web.fetch]
+domains = ["fakestoreapi.com"]
+methods = ["GET", "POST", "PUT", "DELETE"]
+
+[dependencies.summarizer]
+path = "./packages/summarizer"
+
+[dependencies.summarizer.grant.models]
+extractor = "default"               # maps dep profile "extractor" -> host [models].default
+
+[dependencies.summarizer.grant.fs]
+workspace = "read"
+
+[dependencies.summarizer.grant.env]
+allow = ["API_KEY"]
+```
+
+### 4.2 Security Enforcement Details
+
+- **Virtual FS (`src/host/fs_adapter.ts`):** Rejects null bytes, backslashes (`\`), absolute/drive paths, `..` traversal, and empty path segments. Resolves real paths with `fs.realpath` (and walks up ancestors for not-yet-created write targets) to block symlink escapes outside the mounted root.
+- **Web SSRF & Header Safety (`src/host/web_adapter.ts`):** Performs DNS resolution on the initial URL and **every redirect hop**, blocking loopback (`127.0.0.0/8`, `::1`), RFC1918 private networks (`10/8`, `172.16/12`, `192.168/16`), link-local / cloud metadata (`169.254/16`, `fe80::/10`), CGNAT (`100.64/10`), ULA (`fc00::/7`), and multicast/reserved IPs when `block_private_ips = true`. Strips `Authorization`, `Proxy-Authorization`, and `Cookie` automatically on cross-origin 3xx redirects.
+- **Shell Injection Prevention (`src/host/shell_adapter.ts`):** Programs cannot supply arbitrary shell strings—only typed arguments to catalog-declared templates. Every `${param}` is escaped according to the target shell (`powershell`, `posix`, `cmd`), null optional params collapse cleanly, and child environments are stripped to `PATH` + `env_allowlist`.
+- **Sensitive Header Redaction:** `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, and `X-Auth-Token` are sent live on the wire but replaced with `"[REDACTED]"` before writing traces or WAL files.
+
+---
+
+## 5. Transpilation to Python / TypeScript
+
+`spl build` (`src/transpile.ts` + `src/transpile_runtime.ts`) compiles verified `.spl` modules—along with all linked dependencies—into idiomatic, standalone **TypeScript** or **Python 3.10+** packages with **zero external runtime dependencies**.
+
+### 5.1 1:1 Construct Mapping
+
+| SPL v5 | TypeScript (`--target ts`) | Python (`--target py`) |
+|---|---|---|
+| `pub type A = { id: Str, note?: Str };` | `export interface A { id: string; note?: string \| null; }` | `class A(TypedDict, total=False): id: Required[str]; note: NotRequired[str \| None]` |
+| `type Loc = Single \| List;` | `export type Loc = Single \| List;` | `Loc = Single \| List` |
+| `List[T]`, `Map[Str, T]`, `T?` | `T[]`, `Record<string, T>`, `T \| null` | `list[T]`, `dict[str, T]`, `T \| None` |
+| `pub fn f(...) -> R` / `pub async fn` | `export function f(...): R` / `export async function` | `def f(...) -> R:` / `async def f(...) -> R:` |
+| `json.parse(s) as Resp` | `_splDecodeJson<Resp>(json.parse(s), schema)` | `_spl_decode_json(_spl_json.parse(s), schema)` |
+| `xs \|> seq.filter((x) => x > 0)` | `seq.filter(xs, (x) => x > 0)` | `_spl_seq.filter(xs, lambda x: x > 0)` |
+| `for i in 1..=n` / `loop { ... }` | `for (const i of _splRange(1, n, true))` / `while (true)` | `for i in range(1, n + 1):` / `while True:` |
+| `try? await expr` | `(await (async () => { try { return ... } catch { return null } })())` | `(await _spl_try_opt_async(...))` |
+
+### 5.2 Emitted Package Structure & Running Transpiled Code
+
+```bash
+# TypeScript target
+spl build . --target ts -o dist/ts
+# Emits: dist/ts/{package.json, tsconfig.json, src/_spl_runtime.ts, src/index.ts, src/<mod>.ts}
+
+# Python 3.10+ target
+spl build . --target py -o dist/py
+# Emits: dist/py/{pyproject.toml, <pkg>/_spl_runtime.py, <pkg>/__init__.py, <pkg>/<mod>.py}
+```
+
+**Built-in `DefaultSplHost`:** The emitted `_spl_runtime` sidecar includes a zero-dependency host pre-baked with your `SPL_CATALOG` policy (`OPENAI_API_KEY` for `model.ask`/`model.decide`/`web.search`, `web.fetch` domain/method/header enforcement, virtual `fs` roots, and `shell` profiles). Customize mounts or JS/Python tool handlers via `configureSplHost` / `configure_spl_host`, or replace the host entirely via `setSplHost` / `set_spl_host`.
+
+**Running TypeScript output:**
+```ts
+import { configureSplHost, evaluate } from "./dist/ts/dist/index.js";
+configureSplHost({ mounts: { workspace: "." } });
+const result = await evaluate({ id: "1", amount_cents: 5000 });
+```
+
+**Running Python output** *(always import as a package from `dist/py` or install via `pip install -e dist/py` — do **not** run `python <pkg>/workflow.py` directly because modules use relative imports `from ._spl_runtime import ...`)*:
+```bash
+# From dist/py:
+python -c "import asyncio, my_pkg; print(asyncio.run(my_pkg.evaluate({'id': '1', 'amount_cents': 5000})))"
+```
+
+---
+
+## 6. Command Line
+
+All CLI commands live in `src/cli.ts`. When `-c` is omitted, manifests are auto-discovered in order: `spl.toml` → `catalog.toml` → `catalog.json`.
+
+| Command | Purpose & Key Flags |
+|---|---|
+| `spl init [dir] [--force]` | Scaffolds a starter self-contained `catalog.toml` (`gpt-6-luna` default model/decision profile + embedded `[workflow]`). |
+| `spl translate [file\|-] [-c cat.toml] [-m model] [--temperature n] [--max-attempts 3] [-o out.spl] [--no-stream] [--json]` | Translates `[workflow].prompt` (or prose file) via catalog- & dependency-locked Lark CFG with compile-repair loop. |
+| `spl inspect <file.spl> [-c cat.toml] [--json]` | Prints `source_sha256`, `catalog_sha256`, `lock_sha256`, required capabilities, inputs, state, and exported functions. |
+| `spl check <file.spl\|-> [-c cat.toml] [-q]` | Parses, links dependencies, audits capabilities, and type-checks without executing. |
+| `spl run <file.spl\|cat.toml\|prose.txt> [cat.toml] [options]` | Executes `.spl` in the AST interpreter. If a named module is run without `--fn`, opens an **interactive function picker** with default values and JSON/plain/`@file` argument prompts. Key flags: `--fn <name>`, `-i <inputs.json>`, `--arg k=v\|@file`, `-s <state.json>`, `--commit-state`, `--mount root=dir`, `--js-tools mod.mjs`, `--mcp-config mcp.json`, `--mcp-module mod.mjs`, `--wal wal.jsonl`, `--trace-out trace.json`, `--json`, `--result-only`. |
+| `spl replay <file.spl> [-c cat.toml] -t <trace.json> [--strict] [--wal wal.jsonl]` | Strictly verifies a recorded trace offline (0 live calls) or resumes a crashed run from a WAL. |
+| `spl import <spec.yml\|json\|url> [-n pkg] [-o dir] [--base-url url] [-c cat.toml] [--no-add] [--json]` | Generates a typed SPL package from an OpenAPI 3.x spec and wires `[web.fetch]`, `[dependencies.<pkg>]`, `[dependencies.<pkg>.grant.web.fetch]`, and `spl.lock`. |
+| `spl add <name[@ver]> [--path dir \| --git url [--tag\|--rev\|--branch] \| --registry dir\|url] [-c cat.toml]` | Adds a dependency (default pure), runs capability audit, and updates `spl.lock`. |
+| `spl remove <name> [-c cat.toml]` | Removes a dependency and its `.grant` tables and updates `spl.lock`. |
+| `spl install [--frozen] [--registry dir\|url] [-c cat.toml]` | Fetches, caches, audits capabilities, and verifies/writes `spl.lock` (`--frozen` fails on any missing/mismatched SHA-256 in CI). |
+| `spl update [name] [--registry dir\|url] [-c cat.toml]` | Re-resolves dependencies, re-audits capabilities, and refreshes `spl.lock`. |
+| `spl audit [dir\|cat.toml] [--registry dir\|url] [--json]` | Verifies manifest & AST capability attenuation and prints the capability tree + `lock_sha256`. |
+| `spl pack [dir] [-o out.splpkg]` | Creates a deterministic, gzipped, SHA-256-verified `.splpkg` archive. |
+| `spl publish [dir] --registry <dir\|url>` | Packs and publishes `.splpkg` to a local or HTTP sparse registry (or `$SPL_REGISTRY`). |
+| `spl build <file.spl\|dir\|cat.toml> --target <ts\|py> [-o out_dir] [--registry dir\|url]` | Transpiles an `.spl` file or package + linked dependencies to TypeScript or Python. |
+
+**Exit Codes:** `0` = success, `1` = compile/CLI/audit error, `2` = runtime VM trap (`trace.result.status === "trap"`).
+
+---
+
+## 7. OpenAPI Imports
+
+`src/openapi.ts` turns any OpenAPI 3.x YAML or JSON specification (local file or HTTP URL) into a pure-SPL package built over `web.fetch`. Because it introduces **no bespoke effect namespace**, generated API clients inherit SPL's capability auditing, lockfile pinning, header redaction, strict offline replay, and TS/Python transpilation automatically.
+
+### 7.1 What `spl import` Handles
+
+- **Zero-dependency YAML 1.2 subset + JSON parser:** Supports mappings, sequences, block scalars (`|`, `>`), multi-line quoted/plain/flow scalars, and detects HTML responses from WAF/login portals with a helpful error message.
+- **Server URL variable expansion:** Expands templates like `https://{environment}.sabre.com{basePath}` using `default` and `enum` values so every environment host is collected into `[web.fetch].allowed_domains`.
+- **Schema → SPL Type Compiler:**
+  - `components.schemas` topologically sorted; cyclic `$ref` schemas safely fall back to `Json` to satisfy SPL's non-recursive type checker.
+  - Non-required properties emit optional `field?: T` fields; `allOf` merges object schemas and passes through single-element `allOf: [{ $ref }]` aliases; `oneOf`/`anyOf` merges polymorphic object variants.
+  - String `enum` arrays compile to closed string literal unions (`"USD" | "EUR" | "PLN"`).
+- **Parameters, Headers & Bodies:**
+  - Every generated function takes `config: ClientConfig` (`{ base_url?: Str, headers?: Map[Str, Str] }`), merges default `Content-Type`/`Accept` and OpenAPI `in: header` parameters with `config.headers`, strips `null` fields via `json.strip_nulls()`, and decodes JSON responses permissively (`json.parse(resp.body) as RespType`).
+  - **Array query parameters:** `explode: true` (OpenAPI default) serializes as repeated keys (`?tags=a&tags=b%20c`); `explode: false` serializes as comma-joined values (`?symbols=USD%2CPLN`), omitting empty lists.
+  - **Form bodies (`application/x-www-form-urlencoded`):** Encoded via `str.url_encode` over `Map[Str, Str]`.
+- **Self-verification & auto-wiring:** Generated SPL is immediately type-checked via `checkSource` before writing to disk. Unless `--no-add` is passed, `wireImportedPackageIntoCatalogToml` updates your `spl.toml` or `catalog.toml` (`[web.fetch]` + `[dependencies.<pkg>]` + `[dependencies.<pkg>.grant.web.fetch]`) and writes `spl.lock`.
+
+### 7.2 End-to-End Example
+
+```bash
+mkdir my_store_app && cd my_store_app
+spl init
+
+# Import two live public OpenAPI 3.x specs directly from URLs:
+spl import https://fakestoreapi.com/docs-data --name fakestore --base-url https://fakestoreapi.com
+spl import https://api.frankfurter.dev/v1/openapi.json --name frankfurter
+
+# Verify dependency capabilities & lockfile:
+spl audit
+```
+
+Calling an imported endpoint with custom auth headers:
+```spl
+use sabre_flight_search::{ flight_search_post, FlightSearchRequest };
+
+let res = await flight_search_post(req, #{
+  headers: #{ "Authorization": `Bearer ${token}` }
+});
+```
+
+---
+
+## 8. MCP Integration with Example
+
+SPL natively integrates **Model Context Protocol (MCP)** servers via `src/host/mcp_client.ts` (`McpClientManager`) and `src/host/tools_adapter.ts` (`ToolsAdapter`).
+
+### 8.1 How MCP Calls Are Secured & Executed
+
+1. **Static Gate:** Every `await mcp.<server>.<tool>(args)` call must be explicitly declared in `catalog.toml` under `[mcp.<server>.<tool>]` with typed `args` and `returns`. Undeclared MCP servers or tools are unreachable in the Lark CFG and rejected by the static checker (`E_UNKNOWN_CAPABILITY`).
+2. **Transports (`McpClientManager`):**
+   - **Stdio (`command` / `args` / `env` / `cwd`):** Spawns the external MCP server with `shell: false`, runs the JSON-RPC 2.0 `initialize` + `notifications/initialized` handshake (`protocolVersion: "2024-11-05"`), and invokes `tools/call` over newline-delimited JSON-RPC.
+   - **Streamable HTTP / SSE (`url` / `headers`):** Sends JSON-RPC 2.0 POSTs with `Accept: application/json, text/event-stream`, tracks `Mcp-Session-Id` headers across calls, and parses both JSON and SSE `data:` responses.
+   - Environment placeholders `${VAR_NAME}` in `env` and `headers` are expanded automatically from `process.env`.
+3. **Runtime Boundary Validation:** Results (`structuredContent` or parsed text `content`) are strictly validated against the declared `returns` JSON Schema before entering the SPL interpreter. Timeout or protocol failures raise a catchable `TOOL_ERROR` (`isError: true` also maps to `TOOL_ERROR`).
+4. **Custom Bridges:** Pass `--mcp-module ./bridge.mjs` exporting `export default async function(server, tool, args) { ... }` for in-process adapters or mocks.
+
+### 8.2 Complete Runnable MCP Example
+
+**1. `catalog.toml` — Declare allowed MCP tool & closed schemas:**
+```toml
+[models]
+default = "gpt-6-luna"
+
+[mcp.crm.get_customer]
+args = { customer_id = "string" }
+returns = { tier = '"free" | "pro" | "enterprise"', account_age_days = "int" }
+timeout_ms = 10000
+```
+
+**2. `mcp.json` — Configure stdio and/or HTTP MCP servers:**
+```json
+{
+  "mcpServers": {
+    "crm": {
+      "command": "node",
+      "args": ["./crm_mcp_server.mjs"],
+      "env": {
+        "CRM_API_TOKEN": "${CRM_API_TOKEN}"
+      }
+    },
+    "remote_kb": {
+      "url": "https://mcp.example.com/v1/mcp",
+      "headers": {
+        "Authorization": "Bearer ${KB_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+**3. `crm_mcp_server.mjs` — Minimal zero-dependency stdio MCP server:**
+```js
+import * as readline from "node:readline";
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "crm", version: "1.0.0" } }
+    }) + "\n");
+  } else if (req.method === "tools/call" && req.params?.name === "get_customer") {
+    const id = req.params.arguments?.customer_id;
+    const payload = id === "cust_42"
+      ? { tier: "enterprise", account_age_days: 730 }
+      : { tier: "free", account_age_days: 14 };
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { content: [{ type: "text", text: JSON.stringify(payload) }] }
+    }) + "\n");
+  }
+});
+```
+
+**4. `triage.spl` — Call the MCP tool inside SPL with static & runtime checks:**
+```spl
+module crm_triage;
+
+pub async fn check_priority(customer_id: Str) -> { priority: Str, tier: Str } {
+  let cust = await mcp.crm.get_customer(#{ customer_id });
+  if cust.tier == "enterprise" and cust.account_age_days >= 365 {
+    return #{ priority: "p0_vip", tier: cust.tier };
+  }
+  return #{ priority: "standard", tier: cust.tier };
+}
+```
+
+**5. Run & record a replayable trace:**
+```bash
+spl run triage.spl -c catalog.toml --fn check_priority \
+  --arg customer_id=cust_42 \
+  --mcp-config mcp.json \
+  --trace-out trace.json
+```
+
+---
+
+## 9. Tracing and Replay
+
+Every `spl run` produces a canonical **`NormativeTrace`** (`src/interpreter.ts`) that turns non-deterministic external calls (LLMs, HTTP APIs, MCP servers, shell commands) into an auditable, byte-reproducible execution record.
+
+### 9.1 `NormativeTrace` Structure
+
+```json
+{
+  "spec_version": "5",
+  "module": "crm_triage",
+  "entry_fn": "check_priority",
+  "entry_args": { "customer_id": "cust_42" },
+  "source_sha256": "e3b0c442...",
+  "catalog_sha256": "9f86d081...",
+  "lock_sha256": "355379ae...",
+  "inputs": {},
+  "initial_state": {},
+  "limits": { "max_steps": 100000, "max_call_depth": 64, "...": "..." },
+  "effects": [
+    {
+      "seq": 0,
+      "kind": "mcp_tool",
+      "target": "crm.get_customer",
+      "args": { "customer_id": "cust_42" },
+      "outcome": {
+        "status": "ok",
+        "value": { "account_age_days": 730, "tier": "enterprise" }
+      }
+    }
+  ],
+  "result": {
+    "status": "ok",
+    "value": { "priority": "p0_vip", "tier": "enterprise" },
+    "final_state": {},
+    "metrics": { "steps": 14, "peak_call_depth": 1, "peak_memory_bytes": 412, "effects_count": 1 }
+  }
+}
+```
+
+- **Canonical comparison (`stripNonNormativeMeta` / `canonicalTraceJson`):** Volatile telemetry like `latency_ms` or `provider_request_id` lives exclusively inside `non_normative_meta` and is stripped before normative equality checks.
+- **Secret-free persistence:** Sensitive `web.fetch` headers (`Authorization`, `Cookie`, `X-Api-Key`, etc.) are redacted to `"[REDACTED]"` in both `NormativeTrace` and WAL entries—and both live runs and strict replays compare against the redacted canonical args so replay succeeds offline without ever storing secrets on disk.
+
+### 9.2 Three Execution Modes (`replayMode`)
+
+| Mode | Trigger | Behavior |
+|---|---|---|
+| **`live`** | Default `spl run` | Dispatches every effect to `HostRuntime`, records `EffectRecord` sequentially, commits durable `state` atomically only on clean return. |
+| **`strict_replay`** | `spl replay <file.spl> -t trace.json --strict` | Performs **zero live calls**. Verifies `source_sha256`, `catalog_sha256`, and `lock_sha256`. On every effect `seq`, asserts byte-identical `(seq, kind, target, canonical_args)`. Any mismatch or exhausted log raises an **uncatchable `REPLAY_DIVERGENCE` trap** (cannot be caught by `try/catch`). |
+| **`recovery`** | `spl run ... --wal run.jsonl` or `spl replay ... --wal run.jsonl` | Reads previously completed effects from an append-only JSONL Write-Ahead Log (`run.jsonl`), replays them deterministically without re-executing side effects, and seamlessly switches to live dispatch once the WAL prefix is exhausted—continuing to append each new effect as it completes. |
+
+### 9.3 CLI Examples for Replay & Crash Recovery
+
+```bash
+# 1. Record a live run with crash-safe WAL + final trace
+spl run workflow.spl -c catalog.toml --wal run.wal.jsonl --trace-out trace.json -s state.json --commit-state
+
+# 2. If the process crashed mid-run after effect #3, resume without re-running effects #0..#3:
+spl run workflow.spl -c catalog.toml --wal run.wal.jsonl --trace-out trace.json -s state.json --commit-state
+
+# 3. Verify byte-identical execution completely offline (0 API keys or network required):
+spl replay workflow.spl -c catalog.toml --trace trace.json --strict
+```

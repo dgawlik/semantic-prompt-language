@@ -20,10 +20,6 @@ classifier_default = "gpt-6-luna"
 [fs]
 output = "readwrite"
 
-[web.fetch]
-domains = ["fakestoreapi.com", "api.frankfurter.dev"]
-methods = ["GET", "POST", "PUT", "DELETE"]
-
 [dependencies.fakestore]
 path = "packages/fakestore"
 
@@ -31,10 +27,18 @@ path = "packages/fakestore"
 domains = ["fakestoreapi.com"]
 methods = ["GET", "POST", "PUT", "DELETE"]
 
+[web.fetch]
+enabled = true
+allowed_methods = ["DELETE", "GET", "POST", "PUT"]
+allowed_domains = ["api.frankfurter.dev", "fakestoreapi.com"]
+block_private_ips = true
+max_redirects = 3
+max_response_bytes = 5242880
+timeout_ms = 30000
+
 [dependencies.frankfurter]
-path = "packages/frankfurter"
+path = "./packages/frankfurter"
 
 [dependencies.frankfurter.grant.web.fetch]
 domains = ["api.frankfurter.dev"]
 methods = ["GET"]
-

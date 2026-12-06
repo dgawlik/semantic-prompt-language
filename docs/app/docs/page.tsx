@@ -1,661 +1,748 @@
 import Link from "next/link";
 import { ArrowRight, Play } from "lucide-react";
 import { CodeBlock } from "@/components/CodeBlock";
+import { PipelineDiagram, RuntimeSecurityDiagram } from "@/components/Diagrams";
+import {
+  BUILD_CLI,
+  BUILD_CONSUME_PY,
+  BUILD_CONSUME_TS,
+  BUILTIN_GROUPS,
+  CFG_LOCK_ROWS,
+  CLI_COMMANDS,
+  DOCS_TOC,
+  EFFECT_ROWS,
+  FULL_CATALOG_TOML,
+  MCP_CATALOG_TOML,
+  MCP_CONFIG_JSON,
+  MCP_RUN_CLI,
+  MCP_SERVER_MJS,
+  MCP_WORKFLOW_SPL,
+  MULTIMODULE_APP_SPL,
+  MULTIMODULE_AUDIT_OUT,
+  MULTIMODULE_LIB_SPL,
+  OPENAPI_CLI,
+  OPENAPI_USAGE_SPL,
+  REPLAY_CLI,
+  RUNTIME_LIMIT_ROWS,
+  SHA256_ROWS,
+  SRC_MODULE_MAP,
+  SYNTAX_CONTROL_FLOW_EXAMPLE,
+  SYNTAX_MODULE_EXAMPLE,
+  TRACE_JSON_EXAMPLE,
+  TRANSPILATION_MAP,
+  TYPE_SYSTEM_ROWS,
+} from "./docs-data";
 
 export const metadata = {
-  title: "SPL v5 Documentation — Language, Packaging & Transpilation",
+  title: "SPL v5 Technical Documentation — Language, Architecture, Sandbox & Transpilation",
   description:
-    "Complete guide to SPL v5 NEW-LARK-SPEC syntax, named modules, capability-audited spl.toml packaging, sparse registry commands, and dual-target TypeScript & Python transpilation.",
+    "Comprehensive reference for Semantic Prompt Language (SPL v5): inner workings, syntax, builtins, Lark CFG translation, SHA-256 auditing, multi-module packages, catalog.toml, TS/Python transpilation, CLI, OpenAPI import, MCP integration, and strict trace replay.",
 };
 
-const MODULE_SYNTAX_EXAMPLE = `module analytics;
-
-pub type Order = { id: Str, total: Int };
-
-pub fn top_order_ids(orders: List[Order], min_total: Int) -> List[Str] {
-  return orders
-    |> seq.filter((o) => o.total >= min_total)
-    |> seq.sort_by((o) => -o.total)
-    |> seq.map((o) => o.id);
-}
-
-pub fn sum_inclusive(n: Int) -> Int {
-  let mut acc = 0;
-  for i in 1..=n {
-    acc = acc + i;
-  }
-  return acc;
-}
-
-pub async fn fetch_summary(url: Str) -> Str? {
-  let page = try? await web.fetch(url, #{ method: "GET" });
-  if page == null { return null; }
-  return await model.ask[Str]("default", "Summarize in 2 sentences", #{ input: page.body });
-}`;
-
-const EMBEDDED_WORKFLOW_TOML = `[workflow]
-output = "workflow.spl"
-prompt = """
-Given a list of orders ({ id: Str, total: Int }) and a minimum threshold,
-return the IDs of qualifying orders sorted descending by total.
-"""
-
-[workflow.inputs]
-min_total = 20
-
-[models]
-default = "gpt-5"`;
-
-const INTERACTIVE_RUN_CLI = `# Translate directly from a single TOML file (prompt, inputs & output embedded)
-spl translate spl.toml
-
-# Open the interactive function picker for a named module (accepts JSON, plain text, or @file)
-spl run workflow.spl spl.toml
-
-# Call a specific function directly with typed args and @file payloads
-spl run workflow.spl spl.toml --fn summarize --arg document=@./notes.txt --arg top_n=5`;
-
-const LIBRARY_MODULE_SPL = `// packages/math_utils/src/stats.spl
-module stats;
-
-pub type ScoreBox = { raw: Int, clamped: Int };
-
-fn secret_offset() -> Int {
-  return 10;          // private: importing raises E_PRIVATE_SYMBOL
-}
-
-pub fn clamp_score(x: Int) -> ScoreBox {
-  let c = math.clamp(x + secret_offset(), 0, 100);
-  return #{ raw: x, clamped: c };
-}`;
-
-const CONSUMER_SPL = `// app.spl
-module app;
-use math_utils::{ clamp_score, ScoreBox };
-use summarizer::summarize;
-
-pub async fn process(scores: List[Int], note: Str) -> { boxes: List[ScoreBox], summary: Str } {
-  let boxes = scores |> seq.map((x) => clamp_score(x));
-  let summary = await summarize(note);
-  return #{ boxes, summary };
-}`;
-
-const PACKAGE_MANIFEST_TOML = `[package]
-name = "invoice_pipeline"
-version = "0.1.0"
-spl_version = "5"
-
-[models]
-fast = "gpt-4.1-mini"
-
-[fs]
-workspace = "read"
-
-[dependencies]
-# Pure by default — 0 capabilities granted (cannot touch fs, web, shell, or models)
-math_utils = { path = "../math_utils" }
-text_clean = { version = "1.2.3", registry = "./registry" }
-git_helper = { git = "https://github.com/org/spl-helper.git", tag = "v1.0.0" }
-
-# Effectful dependency — explicitly granted & remapped to host profiles
-[dependencies.summarizer]
-path = "../summarizer"
-
-[dependencies.summarizer.grant.models]
-extractor = "fast"        # dependency's "extractor" executes on host's "fast" profile
-
-[dependencies.summarizer.grant.fs]
-workspace = "read"        # strict subset of host's [fs].workspace permissions`;
-
-const AUDIT_OUTPUT = `invoice_pipeline v0.1.0
-├── math_utils v1.0.0  [pure — 0 capabilities]
-└── summarizer v0.2.0  [model:extractor] (remapped: model:extractor->fast)
-lock_sha256: 9f4c81e2...`;
-
-const PKG_MANAGER_CLI = `# Add local path, git, or sparse-registry dependencies (auto-audits & updates spl.lock)
-spl add math_utils --path ../math_utils
-spl add helper --git https://github.com/org/spl-helper.git --tag v1.0.0
-spl add text_clean@1.2.3 --registry ./my-registry
-
-# Install into ~/.spl/cache and verify spl.lock (use --frozen in CI)
-spl install
-spl install --frozen
-
-# Audit statically verified capabilities across the entire dependency graph
-spl audit
-spl audit --json
-
-# Refresh lockfile or remove a dependency (including its .grant tables)
-spl update
-spl remove text_clean
-
-# Pack a deterministic .splpkg archive and publish to a local or HTTP sparse registry
-spl pack ./packages/text_clean -o dist/text_clean-1.2.3.splpkg
-spl publish ./packages/text_clean --registry ./my-registry
-spl publish ./packages/text_clean --registry https://registry.example.com`;
-
-const OPENAPI_IMPORT_CLI = `# Generate a typed SPL package from an OpenAPI 3.x YAML or JSON spec (local file or URL)
-# and wire [web.fetch] + [dependencies.<pkg>.grant.web.fetch] into ./spl.toml or ./catalog.toml & spl.lock
-spl import ./sabre-flightsearch-v1.yml --name sabre_flight_search
-spl import https://fakestoreapi.com/docs-data --name fakestore --base-url https://fakestoreapi.com
-spl import https://api.frankfurter.dev/v1/openapi.json --name frankfurter
-
-# Optional overrides
-spl import ./api.json --name payments --out ./packages/payments --base-url https://api.sandbox.example.com`;
-
-const WEB_FETCH_GRANT_TOML = `# Host allowlist (must be a superset of all dependency grants)
-# Valid methods: "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE" (default: ["GET", "HEAD"])
-[web.fetch]
-domains = ["fakestoreapi.com", "api.frankfurter.dev"]    # alias: allowed_domains
-methods = ["GET", "POST", "PUT", "DELETE"]               # alias: allowed_methods
-
-[dependencies.fakestore]
-path = "packages/fakestore"
-
-[dependencies.fakestore.grant.web.fetch]
-domains = ["fakestoreapi.com"]
-methods = ["GET", "POST", "PUT", "DELETE"]
-
-[dependencies.frankfurter]
-path = "packages/frankfurter"
-
-[dependencies.frankfurter.grant.web.fetch]
-domains = ["api.frankfurter.dev"]
-methods = ["GET"]`;
-
-const OPENAPI_USAGE_SPL = `module flight_deals;
-
-use sabre_flight_search::{ flight_search_post, FlightSearchRequest };
-
-// Optional record fields (field?: T) & tagged unions with switch narrowing
-pub type SingleLoc = { locationType: "Airport" | "City", locationCode: Str };
-pub type ListLoc = { locationType: "AirportList" | "CityList", locationCodes: List[Str] };
-pub type Loc = SingleLoc | ListLoc;
-
-pub async fn find_beach_deals(origin: Str, token: Str) -> List[Str] {
-  let today = str.slice(sys.iso_date(), 0, 10);
-  let req: FlightSearchRequest = #{
-    departureLocation: #{ locationType: "Airport", locationCode: origin },
-    departureDateRange: #{ fromDate: today, toDate: sys.date_add_days(today, 60) },
-    lengthsOfStay: [3, 5]
-  };
-
-  // Generated client merges Content-Type/Accept + custom Authorization headers in web.fetch
-  // Sensitive headers are redacted to "[REDACTED]" in traces while keeping strict replay deterministic
-  let res = await flight_search_post(req, #{
-    headers: #{ "Authorization": \`Bearer \${token}\` }
-  });
-  let data = res.data;
-  if !res.ok or data == null { return List[Str](); }
-  return data.offers
-    |> seq.filter((o) => (str.parse_float(o.totalPrice.amount) ?? 999999.0) <= 500.0)
-    |> seq.map((o) => o.id);
-}`;
-
-const BUILD_CLI = `# Transpile a package (with linked dependencies) into a standalone TypeScript npm package
-spl build . --target ts -o dist/ts
-# Emits: dist/ts/package.json, dist/ts/tsconfig.json, dist/ts/src/_spl_runtime.ts, dist/ts/src/index.ts, dist/ts/src/<mod>.ts
-
-# Transpile into a standalone Python 3.10+ package (TypedDict + asyncio)
-spl build . --target py -o dist/py
-# Emits: dist/py/pyproject.toml, dist/py/<pkg>/_spl_runtime.py, dist/py/<pkg>/__init__.py, dist/py/<pkg>/<mod>.py
-
-# Or transpile a single .spl file directly (emits _spl_runtime sidecar alongside)
-spl build src/analytics.spl --target ts -o out_ts
-spl build src/analytics.spl --target py -o out_py`;
-
-const GENERATED_TS = `// dist/ts/src/analytics.ts
-import { _splRange, seq, list, rec, map, str, json, math, sys, len, log } from "./_spl_runtime.js";
-
-export interface Order {
-  id: string;
-  total: number;
-}
-
-export function top_order_ids(orders: Order[], min_total: number): string[] {
-  return seq.map(
-    seq.sort_by(
-      seq.filter(orders, ((o) => (o.total >= min_total))),
-      ((o) => (-o.total))
-    ),
-    ((o) => o.id)
+function SectionHeader({
+  num,
+  eyebrow,
+  title,
+  summary,
+}: {
+  num: string;
+  eyebrow: string;
+  title: React.ReactNode;
+  summary: React.ReactNode;
+}) {
+  return (
+    <div className="mb-6 border-b border-neutral-200 pb-4">
+      <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
+        {num} / {eyebrow}
+      </div>
+      <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950 sm:text-3xl">{title}</h2>
+      <p className="mt-2 max-w-3xl text-sm leading-relaxed text-neutral-600">{summary}</p>
+    </div>
   );
-}`;
-
-const GENERATED_PY = `# dist/py/analytics/analytics.py
-from __future__ import annotations
-from typing import Any, Literal, TypedDict
-from ._spl_runtime import _spl_get, _spl_seq
-
-class Order(TypedDict):
-    id: str
-    total: int
-
-
-def top_order_ids(orders: list[Order], min_total: int) -> list[str]:
-    return _spl_seq.map(
-        _spl_seq.sort_by(
-            _spl_seq.filter(orders, (lambda o: (_spl_get(o, "total") >= min_total))),
-            (lambda o: (-_spl_get(o, "total"))),
-        ),
-        (lambda o: _spl_get(o, "id")),
-    )`;
-
-const TRANSPILE_MAPPING_ROWS = [
-  {
-    spl: "pub type Order = { id: Str, note?: Str };",
-    ts: "export interface Order { id: string; note?: string | null; }",
-    py: "class Order(TypedDict, total=False): id: str; note: str | None",
-  },
-  {
-    spl: "type Loc = SingleLoc | ListLoc;",
-    ts: "export type Loc = SingleLoc | ListLoc;",
-    py: "Loc = SingleLoc | ListLoc",
-  },
-  {
-    spl: "json.parse(body) as Resp",
-    ts: "_splDecodeJson<Resp>(json.parse(body), schema)",
-    py: "_spl_decode_json(_spl_json.parse(body), schema)",
-  },
-  {
-    spl: "List[T], Map[Str, T], T?",
-    ts: "T[], Record<string, T>, T | null",
-    py: "list[T], dict[str, T], T | None",
-  },
-  {
-    spl: "pub fn / pub async fn",
-    ts: "export function / export async function",
-    py: "def / async def",
-  },
-  {
-    spl: "xs |> seq.filter((o) => o.total >= 20)",
-    ts: "seq.filter(xs, ((o) => (o.total >= 20)))",
-    py: '_spl_seq.filter(xs, (lambda o: (_spl_get(o, "total") >= 20)))',
-  },
-  {
-    spl: "for i in 1..=n { ... } / loop { ... }",
-    ts: "for (const i of _splRange(1, n, true)) / while (true)",
-    py: "for i in range(1, (n) + 1): / while True:",
-  },
-  {
-    spl: "try? await web.fetch(url)",
-    ts: "(await (async () => { try { return ... } catch { return null } })())",
-    py: "(await _spl_try_opt_async(__spl_host.web.fetch(url)))",
-  },
-];
-
-const CLI_REFERENCE_ROWS = [
-  { cmd: "spl init [dir] [--force]", desc: "Scaffold starter catalog.toml with embedded [workflow]." },
-  {
-    cmd: "spl translate [spl.toml|prose.txt|-] [-o out.spl]",
-    desc: "Translate prose or [workflow].prompt via catalog- & dependency-locked Lark CFG.",
-  },
-  {
-    cmd: "spl run <file.spl|spl.toml|.txt> [--fn name] [--arg k=v|@file]",
-    desc: "Interpret .spl in Node.js (interactive function menu for named modules when --fn is omitted).",
-  },
-  {
-    cmd: "spl inspect <file.spl> [-c spl.toml] [--json]",
-    desc: "Audit source_sha256, catalog_sha256, lock_sha256, capabilities, inputs, state, and functions.",
-  },
-  {
-    cmd: "spl check <file.spl|-> [-c spl.toml]",
-    desc: "Parse, link dependencies, and statically type/capability-check without executing.",
-  },
-  {
-    cmd: "spl replay <file.spl> --trace trace.json --strict",
-    desc: "Verify byte-identical normative trace offline (0 API calls) or recover from a WAL.",
-  },
-  {
-    cmd: "spl import <openapi.yml|json|url> [-n pkg] [-o dir]",
-    desc: "Generate a typed SPL package (models + web.fetch functions) from OpenAPI 3.0 and wire it into spl.toml.",
-  },
-  {
-    cmd: "spl add <name[@ver]> [--path|--git|--registry]",
-    desc: "Add dependency to spl.toml (pure by default), audit capabilities, and write spl.lock.",
-  },
-  {
-    cmd: "spl remove <name>",
-    desc: "Remove a dependency (and any [dependencies.<name>.grant] tables) and update spl.lock.",
-  },
-  {
-    cmd: "spl install [--frozen] [--registry dir|url]",
-    desc: "Fetch into ~/.spl/cache, audit capabilities, and verify/write spl.lock.",
-  },
-  {
-    cmd: "spl update [name] [--registry dir|url]",
-    desc: "Re-resolve dependencies, re-audit capabilities, and refresh spl.lock.",
-  },
-  {
-    cmd: "spl audit [dir|spl.toml] [--json]",
-    desc: "Statically verify capability attenuation and print the full dependency capability tree.",
-  },
-  {
-    cmd: "spl pack [dir] [-o out.splpkg]",
-    desc: "Create a deterministic, SHA-256-verified gzipped .splpkg archive.",
-  },
-  {
-    cmd: "spl publish [dir] --registry <dir|url>",
-    desc: "Pack and publish a .splpkg bundle to a local directory or HTTP sparse registry.",
-  },
-  {
-    cmd: "spl build <file.spl|dir|spl.toml> --target <ts|py> [-o dir]",
-    desc: "Transpile an SPL module or package (with linked dependencies) to standalone TypeScript or Python.",
-  },
-];
+}
 
 export default function DocsPage() {
   return (
     <div>
-      {/* Header */}
+      {/* Hero Header */}
       <section className="bg-swiss-grid border-b border-neutral-950">
-        <div className="mx-auto max-w-6xl px-6 py-14 sm:py-16">
+        <div className="mx-auto max-w-7xl px-6 py-12 sm:py-16">
           <div className="mb-4 flex flex-wrap items-center gap-3 font-mono text-xs font-semibold uppercase tracking-widest">
-            <span className="bg-red-600 px-2.5 py-1 text-white">SPL v5 Docs</span>
-            <span className="text-neutral-950">NEW-LARK-SPEC</span>
+            <span className="bg-red-600 px-2.5 py-1 text-white">SPL v5 Reference</span>
+            <span className="text-neutral-950">Compiler &amp; VM</span>
             <span className="text-red-600">/</span>
-            <span className="text-neutral-950">Packaging</span>
+            <span className="text-neutral-950">Capabilities</span>
             <span className="text-red-600">/</span>
-            <span className="text-neutral-950">TS &amp; Python Transpilation</span>
+            <span className="text-neutral-950">OpenAPI &amp; MCP</span>
+            <span className="text-red-600">/</span>
+            <span className="text-neutral-950">TS &amp; Python</span>
           </div>
 
           <h1 className="max-w-4xl text-3xl font-black tracking-tight text-neutral-950 sm:text-5xl">
-            Language, Packaging &amp; <span className="text-red-600">Transpilation Guide</span>
+            SPL v5 <span className="text-red-600">Technical Documentation</span>
           </h1>
-          <p className="mt-4 max-w-2xl text-sm leading-relaxed text-neutral-700 sm:text-base">
-            Everything you need to author named SPL modules, audit &amp; publish capability-restricted packages with{" "}
-            <code className="font-semibold text-neutral-950">spl.toml</code>, and compile verified workflows to
-            standalone TypeScript or Python.
+          <p className="mt-4 max-w-3xl text-sm leading-relaxed text-neutral-700 sm:text-base">
+            Complete reference covering the inner workings of the SPL v5 library, language syntax, builtins and effects,
+            Lark CFG constrained translation, runtime sandboxing and SHA-256 auditing, multi-module packaging,{" "}
+            <code className="font-semibold text-neutral-950">catalog.toml</code> policies, TypeScript/Python
+            transpilation, CLI, OpenAPI 3.x imports, MCP integration, and deterministic replay.
           </p>
 
-          <div className="mt-7 flex flex-wrap gap-2 font-mono text-[11px] font-semibold uppercase tracking-wider">
-            {[
-              { href: "#language", label: "01 Language" },
-              { href: "#workflows", label: "02 Runner & TOML" },
-              { href: "#packaging", label: "03 Packaging & Audit" },
-              { href: "#registry", label: "04 Package Manager" },
-              { href: "#openapi", label: "05 OpenAPI & HTTP" },
-              { href: "#transpilation", label: "06 TS & Python Build" },
-              { href: "#cli", label: "07 CLI Reference" },
-            ].map((item) => (
+          {/* Mobile / Tablet Quick-Jump Pills */}
+          <div className="mt-6 flex flex-wrap gap-2 font-mono text-[11px] font-semibold uppercase tracking-wider lg:hidden">
+            {DOCS_TOC.map((item) => (
               <a
-                key={item.href}
-                href={item.href}
-                className="border border-neutral-950 bg-white px-3 py-1.5 text-neutral-950 transition hover:bg-neutral-950 hover:text-white"
+                key={item.id}
+                href={`#${item.id}`}
+                className="border border-neutral-950 bg-white px-2.5 py-1 text-neutral-950 transition hover:bg-neutral-950 hover:text-white"
               >
-                {item.label}
+                {item.num} {item.label}
               </a>
             ))}
           </div>
         </div>
       </section>
 
-      {/* 01 Language & Modules */}
-      <section id="language" className="mx-auto max-w-6xl px-6 py-14">
-        <div className="mb-6 border-b border-neutral-200 pb-4">
-          <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
-            01 / NEW-LARK-SPEC Syntax
-          </div>
-          <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">
-            Named Modules, Pipes, Ranges &amp; Explicit Async
-          </h2>
-          <p className="mt-2 max-w-3xl text-sm text-neutral-600">
-            Modern SPL translates natural language into named modules (<code className="font-semibold text-neutral-950">module name;</code>)
-            with inferred function signatures, bracket generics (<code className="font-semibold text-neutral-950">List[T]</code>,{" "}
-            <code className="font-semibold text-neutral-950">Map[Str, T]</code>), record literals (<code className="font-semibold text-neutral-950">{"#{ ... }"}</code>),
-            left-to-right data pipes (<code className="font-semibold text-neutral-950">|&gt;</code>), expression lambdas,
-            ranges (<code className="font-semibold text-neutral-950">0..n</code> / <code className="font-semibold text-neutral-950">1..=n</code>),
-            infinite <code className="font-semibold text-neutral-950">loop {"{}"}</code>, and strict{" "}
-            <code className="font-semibold text-neutral-950">async fn</code> / <code className="font-semibold text-neutral-950">await</code> coloring.
-          </p>
-        </div>
-
-        <CodeBlock code={MODULE_SYNTAX_EXAMPLE} language="spl" title="analytics.spl (NEW-LARK-SPEC)" showLineNumbers />
-      </section>
-
-      {/* 02 Embedded Workflow & Interactive Runner */}
-      <section id="workflows" className="border-y border-neutral-950 bg-neutral-50 py-14">
-        <div className="mx-auto max-w-6xl px-6">
-          <div className="mb-6">
-            <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
-              02 / Single-File TOML &amp; Interactive Runner
+      {/* Main 2-Column Layout with Sticky Sidebar TOC */}
+      <div className="mx-auto flex max-w-7xl gap-10 px-6 py-12">
+        <aside className="hidden w-60 shrink-0 lg:block">
+          <div className="sticky top-24 border border-neutral-950 bg-white p-4">
+            <div className="mb-3 border-b border-neutral-200 pb-2 font-mono text-[11px] font-bold uppercase tracking-widest text-neutral-950">
+              Contents
             </div>
-            <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">
-              Embedded <code className="text-red-600">[workflow]</code> &amp; <code className="text-red-600">@file</code> Arguments
-            </h2>
-            <p className="mt-2 max-w-3xl text-sm text-neutral-600">
-              Embed your prompt, output path, and default inputs directly in <code className="font-semibold text-neutral-950">spl.toml</code> or{" "}
-              <code className="font-semibold text-neutral-950">catalog.toml</code> (never altering{" "}
-              <code className="font-semibold text-neutral-950">catalog_sha256</code>). Running a named module without{" "}
-              <code className="font-semibold text-neutral-950">--fn</code> opens an interactive function menu supporting
-              JSON literals, plain text, or <code className="font-semibold text-neutral-950">@&lt;path&gt;</code> to load
-              arguments from disk.
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-            <div className="lg:col-span-5">
-              <CodeBlock code={EMBEDDED_WORKFLOW_TOML} language="toml" title="spl.toml / catalog.toml" />
-            </div>
-            <div className="lg:col-span-7">
-              <CodeBlock code={INTERACTIVE_RUN_CLI} language="bash" title="Translate & Invoke Named Modules" />
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* 03 Packaging & Capability Attenuation */}
-      <section id="packaging" className="mx-auto max-w-6xl px-6 py-14">
-        <div className="mb-6 border-b border-neutral-200 pb-4">
-          <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
-            03 / Packaging &amp; Capability Attenuation
-          </div>
-          <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">
-            <code className="text-red-600">pub</code> Exports, <code className="text-red-600">use</code> Imports &amp; Zero-Capability Defaults
-          </h2>
-          <p className="mt-2 max-w-3xl text-sm text-neutral-600">
-            Every dependency in <code className="font-semibold text-neutral-950">spl.toml</code> defaults to{" "}
-            <strong className="font-semibold text-neutral-950">pure computation (0 capabilities)</strong>. To allow a
-            dependency to call a model, read files, or hit the web, you must explicitly grant a strict subset of your
-            host catalog under <code className="font-semibold text-neutral-950">[dependencies.&lt;name&gt;.grant]</code>{" "}
-            (with profile remapping). During <code className="font-semibold text-neutral-950">spl translate</code>, the
-            Lark CFG automatically locks <code className="font-semibold text-neutral-950">use</code> imports to installed{" "}
-            <code className="font-semibold text-neutral-950">pub</code> exports.
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-          <CodeBlock code={LIBRARY_MODULE_SPL} language="spl" title="1. Library Package (pub Exports)" />
-          <CodeBlock code={CONSUMER_SPL} language="spl" title="2. Consumer Module (use Imports)" />
-        </div>
-
-        <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-12">
-          <div className="lg:col-span-7">
-            <CodeBlock code={PACKAGE_MANIFEST_TOML} language="toml" title="3. spl.toml (Dependencies & Capability Grants)" />
-          </div>
-          <div className="flex flex-col justify-between gap-4 lg:col-span-5">
-            <CodeBlock code={AUDIT_OUTPUT} language="text" title="4. spl audit Output" />
-            <div className="border border-neutral-950 bg-white p-5">
-              <div className="font-mono text-xs font-bold uppercase tracking-wider text-red-600">
-                Security Guarantees
-              </div>
-              <ul className="mt-2 space-y-1.5 text-xs leading-relaxed text-neutral-700">
-                <li>
-                  • <strong className="text-neutral-950">No privilege escalation:</strong> Grants cannot exceed host
-                  models, FS permissions, web domains, or tool schemas.
-                </li>
-                <li>
-                  • <strong className="text-neutral-950">Transitive attenuation:</strong> Sub-dependencies are checked
-                  against their parent&apos;s attenuated catalog.
-                </li>
-                <li>
-                  • <strong className="text-neutral-950">Replay provenance:</strong> Every linked run records{" "}
-                  <code className="font-semibold text-neutral-950">lock_sha256</code> alongside{" "}
-                  <code className="font-semibold text-neutral-950">source_sha256</code> and{" "}
-                  <code className="font-semibold text-neutral-950">catalog_sha256</code>.
-                </li>
-              </ul>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* 04 Package Manager & Sparse Registry */}
-      <section id="registry" className="border-y border-neutral-950 bg-neutral-50 py-14">
-        <div className="mx-auto max-w-6xl px-6">
-          <div className="mb-6">
-            <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
-              04 / Package Manager &amp; Sparse Registry
-            </div>
-            <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">
-              Lockfiles (<code className="text-red-600">spl.lock</code>), Cache &amp; <code className="text-red-600">.splpkg</code> Publishing
-            </h2>
-            <p className="mt-2 max-w-3xl text-sm text-neutral-600">
-              Supports local <code className="font-semibold text-neutral-950">path</code> dependencies,{" "}
-              <code className="font-semibold text-neutral-950">git</code> repositories, and a Cargo-style sparse
-              registry backed by either a local folder or an HTTP server. Packages are cached in{" "}
-              <code className="font-semibold text-neutral-950">~/.spl/cache</code> (override via{" "}
-              <code className="font-semibold text-neutral-950">SPL_CACHE_DIR</code>) and verified by SHA-256.
-            </p>
-          </div>
-
-          <CodeBlock code={PKG_MANAGER_CLI} language="bash" title="Package Manager & Sparse Registry Workflow" />
-        </div>
-      </section>
-
-      {/* 05 OpenAPI 3.0 Import & Authenticated REST APIs */}
-      <section id="openapi" className="mx-auto max-w-6xl px-6 py-14">
-        <div className="mb-6 border-b border-neutral-200 pb-4">
-          <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
-            05 / OpenAPI 3.0 &amp; Authenticated REST APIs
-          </div>
-          <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">
-            Generate SPL Packages with <code className="text-red-600">spl import</code> &amp;{" "}
-            <code className="text-red-600">web.fetch</code> Headers
-          </h2>
-          <p className="mt-2 max-w-3xl text-sm text-neutral-600">
-            Import any OpenAPI 3.0 YAML or JSON specification into a statically checked SPL package (
-            <code className="font-semibold text-neutral-950">pub type</code> models with optional{" "}
-            <code className="font-semibold text-neutral-950">field?: T</code> keys and{" "}
-            <code className="font-semibold text-neutral-950">pub async fn</code> endpoints over{" "}
-            <code className="font-semibold text-neutral-950">web.fetch</code>). Packages are wired into{" "}
-            <code className="font-semibold text-neutral-950">spl.toml</code> with attenuated{" "}
-            <code className="font-semibold text-neutral-950">[dependencies.&lt;pkg&gt;.grant.web.fetch]</code> domain &amp;
-            method grants, automatic <code className="font-semibold text-neutral-950">Authorization</code> header
-            redaction in traces, permissive <code className="font-semibold text-neutral-950">Json as T</code> decoding,
-            and REST helpers (<code className="font-semibold text-neutral-950">str.base64_encode</code>,{" "}
-            <code className="font-semibold text-neutral-950">str.url_encode</code>,{" "}
-            <code className="font-semibold text-neutral-950">str.parse_float</code>,{" "}
-            <code className="font-semibold text-neutral-950">json.strip_nulls</code>,{" "}
-            <code className="font-semibold text-neutral-950">sys.date_add_days</code>).
-          </p>
-        </div>
-
-        <CodeBlock code={OPENAPI_IMPORT_CLI} language="bash" title="1. Import OpenAPI 3.x Spec into an SPL Package" />
-        <div className="mt-5">
-          <CodeBlock code={WEB_FETCH_GRANT_TOML} language="toml" title="2. Configure Allowed web.fetch Methods & Dependency Grants (catalog.toml / spl.toml)" />
-        </div>
-        <div className="mt-5">
-          <CodeBlock code={OPENAPI_USAGE_SPL} language="spl" title="3. Call Imported Client Functions with Auth Headers" showLineNumbers />
-        </div>
-      </section>
-
-      {/* 06 Dual-Target Transpilation */}
-      <section id="transpilation" className="border-t border-neutral-950 bg-white mx-auto max-w-6xl px-6 py-14">
-        <div className="mb-6 border-b border-neutral-200 pb-4">
-          <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
-            06 / Dual-Target Transpilation
-          </div>
-          <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">
-            Compile SPL to Standalone TypeScript &amp; Python (<code className="text-red-600">spl build</code>)
-          </h2>
-          <p className="mt-2 max-w-3xl text-sm text-neutral-600">
-            Transpile any verified <code className="font-semibold text-neutral-950">.spl</code> module or package
-            (automatically bundling linked dependencies) into clean, zero-dependency{" "}
-            <strong className="font-semibold text-neutral-950">TypeScript</strong> (<code className="font-semibold text-neutral-950">package.json</code>{" "}
-            + <code className="font-semibold text-neutral-950">tsconfig.json</code>) or{" "}
-            <strong className="font-semibold text-neutral-950">Python 3.10+</strong> (<code className="font-semibold text-neutral-950">pyproject.toml</code>{" "}
-            + <code className="font-semibold text-neutral-950">TypedDict</code>). The generated{" "}
-            <code className="font-semibold text-neutral-950">_spl_runtime</code> sidecar includes all stdlib helpers,
-            your baked <code className="font-semibold text-neutral-950">SPL_CATALOG</code>, and a built-in default
-            effect host (configurable via <code className="font-semibold text-neutral-950">configureSplHost</code> /{" "}
-            <code className="font-semibold text-neutral-950">configure_spl_host</code> or replaceable via{" "}
-            <code className="font-semibold text-neutral-950">setSplHost</code> /{" "}
-            <code className="font-semibold text-neutral-950">set_spl_host</code>).
-          </p>
-        </div>
-
-        <CodeBlock code={BUILD_CLI} language="bash" title="Building TypeScript & Python Targets" />
-
-        <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
-          <CodeBlock code={GENERATED_TS} language="ts" title="Generated TypeScript (--target ts)" />
-          <CodeBlock code={GENERATED_PY} language="py" title="Generated Python (--target py)" />
-        </div>
-
-        <div className="mt-6 overflow-x-auto border border-neutral-950 bg-white">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-neutral-950 bg-neutral-950 font-mono uppercase tracking-wider text-white">
-              <tr>
-                <th className="px-4 py-3">SPL Construct</th>
-                <th className="px-4 py-3">TypeScript (--target ts)</th>
-                <th className="px-4 py-3">Python (--target py)</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-neutral-200 font-mono">
-              {TRANSPILE_MAPPING_ROWS.map((row) => (
-                <tr key={row.spl} className="hover:bg-neutral-50">
-                  <td className="px-4 py-3 font-semibold text-neutral-950">{row.spl}</td>
-                  <td className="px-4 py-3 text-neutral-700">{row.ts}</td>
-                  <td className="px-4 py-3 text-neutral-700">{row.py}</td>
-                </tr>
+            <nav className="space-y-1 font-mono text-xs">
+              {DOCS_TOC.map((item) => (
+                <a
+                  key={item.id}
+                  href={`#${item.id}`}
+                  className="flex items-baseline gap-2.5 px-2 py-1.5 text-neutral-600 transition hover:bg-neutral-950 hover:text-white"
+                >
+                  <span className="w-7 shrink-0 font-bold text-red-600">{item.num}</span>
+                  <span className="truncate">{item.label}</span>
+                </a>
               ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      {/* 07 Full CLI Reference */}
-      <section id="cli" className="border-t border-neutral-950 bg-neutral-50 py-14">
-        <div className="mx-auto max-w-6xl px-6">
-          <div className="mb-6 flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
-            <div>
-              <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
-                07 / CLI Reference
-              </div>
-              <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">All 15 SPL Commands</h2>
+            </nav>
+            <div className="mt-4 border-t border-neutral-200 pt-3">
+              <Link
+                href="/playground"
+                className="flex w-full items-center justify-center gap-1.5 bg-red-600 px-3 py-2 font-mono text-[11px] font-bold uppercase tracking-wider text-white transition hover:bg-neutral-950"
+              >
+                <Play className="h-3 w-3 fill-current" />
+                Live Playground
+              </Link>
             </div>
-            <Link
-              href="/playground"
-              className="inline-flex items-center gap-2 bg-red-600 px-4 py-2.5 font-mono text-xs font-bold uppercase tracking-wider text-white transition hover:bg-neutral-950"
-            >
-              <Play className="h-3.5 w-3.5 fill-current" />
-              Try in Live Playground
-              <ArrowRight className="h-3.5 w-3.5" />
-            </Link>
           </div>
+        </aside>
 
-          <div className="overflow-x-auto border border-neutral-950 bg-white">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-neutral-950 bg-neutral-950 font-mono uppercase tracking-wider text-white">
-                <tr>
-                  <th className="px-4 py-3">Command</th>
-                  <th className="px-4 py-3">Description</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-neutral-200">
-                {CLI_REFERENCE_ROWS.map((row) => (
-                  <tr key={row.cmd} className="hover:bg-neutral-50">
-                    <td className="whitespace-nowrap px-4 py-3 font-mono font-semibold text-neutral-950">
-                      {row.cmd}
-                    </td>
-                    <td className="px-4 py-3 text-neutral-700">{row.desc}</td>
+        <main className="min-w-0 flex-1 space-y-20">
+          {/* =====================================================
+              00 / INNER WORKINGS OF THE LIBRARY
+              ===================================================== */}
+          <section id="inner-workings" className="scroll-mt-24">
+            <SectionHeader
+              num="00"
+              eyebrow="Inner Workings"
+              title="Architecture & Source Module Map"
+              summary={
+                <>
+                  SPL separates <strong>probabilistic synthesis</strong> (turning plain English into{" "}
+                  <code className="font-semibold text-neutral-950">.spl</code> under a catalog-specialized Lark CFG)
+                  from <strong>deterministic verification, AST interpretation, strict replay, and transpilation</strong>.
+                  Once verified, no LLM participates in control flow.
+                </>
+              }
+            />
+
+            <PipelineDiagram />
+
+            <div className="mt-6 overflow-x-auto border border-neutral-950 bg-white">
+              <table className="w-full text-left text-xs sm:text-sm">
+                <thead className="border-b border-neutral-950 bg-neutral-950 font-mono text-[11px] uppercase tracking-wider text-white">
+                  <tr>
+                    <th className="px-4 py-3">Module(s)</th>
+                    <th className="px-4 py-3">Responsibility</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </section>
+                </thead>
+                <tbody className="divide-y divide-neutral-200">
+                  {SRC_MODULE_MAP.map((row) => (
+                    <tr key={row.mod} className="hover:bg-neutral-50">
+                      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs font-bold text-red-600">
+                        {row.mod}
+                      </td>
+                      <td className="px-4 py-3 text-neutral-700">{row.role}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* =====================================================
+              01 / SPL LANGUAGE SYNTAX
+              ===================================================== */}
+          <section id="syntax" className="scroll-mt-24">
+            <SectionHeader
+              num="01"
+              eyebrow="SPL Language Syntax"
+              title="Named Modules, Types, Tagged Unions & Control Flow"
+              summary={
+                <>
+                  SPL sits inside the deterministic semantic intersection of TypeScript and Python while staying
+                  LL(1)-friendly for grammar-constrained decoding: <code className="font-semibold text-neutral-950">module name;</code>,{" "}
+                  <code className="font-semibold text-neutral-950">pub</code>/<code className="font-semibold text-neutral-950">use</code>,{" "}
+                  <code className="font-semibold text-neutral-950">{"#{ ... }"}</code> record literals, optional{" "}
+                  <code className="font-semibold text-neutral-950">field?: T</code> keys, discriminated record unions,
+                  pipes (<code className="font-semibold text-neutral-950">|&gt;</code>), ranges (<code className="font-semibold text-neutral-950">0..n</code> /{" "}
+                  <code className="font-semibold text-neutral-950">1..=n</code>), flow-sensitive nullability narrowing,
+                  and permissive external <code className="font-semibold text-neutral-950">Json as T</code> decoding.
+                </>
+              }
+            />
+
+            <CodeBlock code={SYNTAX_MODULE_EXAMPLE} language="spl" title="order_triage.spl — Modules, Optional Fields & Tagged Unions" showLineNumbers />
+
+            <div className="mt-5">
+              <CodeBlock code={SYNTAX_CONTROL_FLOW_EXAMPLE} language="spl" title="Pipes, Ranges, Narrowing, try? & External JSON Decoding" showLineNumbers />
+            </div>
+
+            <div className="mt-6 overflow-x-auto border border-neutral-950 bg-white">
+              <table className="w-full text-left text-xs sm:text-sm">
+                <thead className="border-b border-neutral-950 bg-neutral-950 font-mono text-[11px] uppercase tracking-wider text-white">
+                  <tr>
+                    <th className="px-4 py-3">SPL Type</th>
+                    <th className="px-4 py-3">Runtime Representation</th>
+                    <th className="px-4 py-3">Semantics</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-200">
+                  {TYPE_SYSTEM_ROWS.map((row) => (
+                    <tr key={row.spl} className="hover:bg-neutral-50">
+                      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs font-bold text-neutral-950">
+                        {row.spl}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-red-600">{row.runtime}</td>
+                      <td className="px-4 py-3 text-neutral-700">{row.notes}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="border border-neutral-950 bg-neutral-50 p-4 text-xs leading-relaxed text-neutral-700">
+                <div className="mb-1 font-mono text-[11px] font-bold uppercase tracking-wider text-neutral-950">
+                  Immutability &amp; Unused Results
+                </div>
+                Variables are immutable (<code className="font-semibold text-neutral-950">let</code>) unless marked{" "}
+                <code className="font-semibold text-neutral-950">let mut</code>. Discarding the return value of a pure
+                expression statement is rejected at compile time with{" "}
+                <code className="font-semibold text-red-600">E_UNUSED_RESULT</code>.
+              </div>
+              <div className="border border-neutral-950 bg-neutral-50 p-4 text-xs leading-relaxed text-neutral-700">
+                <div className="mb-1 font-mono text-[11px] font-bold uppercase tracking-wider text-neutral-950">
+                  Non-Recursive Aliases &amp; Strict Coercion
+                </div>
+                Recursive <code className="font-semibold text-neutral-950">type</code> cycles fail statically (
+                <code className="font-semibold text-red-600">E_RECURSIVE_TYPE</code>) so every type lowers cleanly to
+                finite JSON Schema. <code className="font-semibold text-neutral-950">Int</code> and{" "}
+                <code className="font-semibold text-neutral-950">Float</code> require explicit{" "}
+                <code className="font-semibold text-neutral-950">as</code> casts.
+              </div>
+            </div>
+          </section>
+
+          {/* =====================================================
+              01B / BUILTINS AND EFFECTS
+              ===================================================== */}
+          <section id="builtins" className="scroll-mt-24">
+            <SectionHeader
+              num="01B"
+              eyebrow="Builtins & Tools"
+              title="Standard Library Builtins & Catalog-Gated Effects"
+              summary={
+                <>
+                  Pure builtins (<code className="font-semibold text-neutral-950">src/builtins.ts</code>) share 1:1
+                  semantics across the AST interpreter and transpiled TypeScript/Python runtimes. Every side-effecting
+                  operation is <code className="font-semibold text-neutral-950">await</code>-ed, checked statically
+                  against <code className="font-semibold text-neutral-950">catalog.toml</code>, and recorded in traces.
+                </>
+              }
+            />
+
+            <div className="grid grid-cols-1 gap-4">
+              {BUILTIN_GROUPS.map((g) => (
+                <div key={g.ns} className="border border-neutral-950 bg-white p-4">
+                  <div className="font-mono text-xs font-bold uppercase tracking-wider text-red-600">{g.ns}</div>
+                  <p className="mt-1.5 font-mono text-xs leading-relaxed text-neutral-800">{g.items}</p>
+                </div>
+              ))}
+            </div>
+
+            <div className="mt-6 overflow-x-auto border border-neutral-950 bg-white">
+              <table className="w-full text-left text-xs sm:text-sm">
+                <thead className="border-b border-neutral-950 bg-neutral-950 font-mono text-[11px] uppercase tracking-wider text-white">
+                  <tr>
+                    <th className="px-4 py-3">Effect Expression</th>
+                    <th className="px-4 py-3">Catalog Gate</th>
+                    <th className="px-4 py-3">Behavior &amp; Boundary</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-200">
+                  {EFFECT_ROWS.map((row) => (
+                    <tr key={row.effect} className="hover:bg-neutral-50">
+                      <td className="px-4 py-3 font-mono text-xs font-bold text-neutral-950">{row.effect}</td>
+                      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-red-600">{row.gate}</td>
+                      <td className="px-4 py-3 text-neutral-700">{row.desc}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* =====================================================
+              02 / CFG AND TYPECHECKING WHILE TRANSLATING
+              ===================================================== */}
+          <section id="cfg-translation" className="scroll-mt-24">
+            <SectionHeader
+              num="02"
+              eyebrow="Constrained Translation"
+              title="Lark CFG Token Masking & Bounded Compile-Repair Loop"
+              summary={
+                <>
+                  During <code className="font-semibold text-neutral-950">spl translate</code>,{" "}
+                  <code className="font-semibold text-neutral-950">buildCatalogLarkGrammar</code> compiles a
+                  lookaround-free, trie-based <code className="font-semibold text-neutral-950">llguidance</code> Lark
+                  CFG specialized to your exact catalog and installed dependencies. OpenAI token-masks the output
+                  grammar, and SPL runs static linking + type checking with an automatic bounded repair loop (default 3
+                  attempts).
+                </>
+              }
+            />
+
+            <div className="overflow-x-auto border border-neutral-950 bg-white">
+              <table className="w-full text-left text-xs sm:text-sm">
+                <thead className="border-b border-neutral-950 bg-neutral-950 font-mono text-[11px] uppercase tracking-wider text-white">
+                  <tr>
+                    <th className="px-4 py-3">Catalog / Manifest Source</th>
+                    <th className="px-4 py-3">What the Specialized Lark CFG Locks at Decode Time</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-200">
+                  {CFG_LOCK_ROWS.map((row) => (
+                    <tr key={row.source} className="hover:bg-neutral-50">
+                      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs font-bold text-red-600">
+                        {row.source}
+                      </td>
+                      <td className="px-4 py-3 text-neutral-700">{row.locked}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-3">
+              {[
+                {
+                  step: "STEP 1",
+                  title: "Prompt + Full Signatures",
+                  body: "Injects catalog summary plus every direct dependency's exported pub type, pub fn, and pub async fn signatures.",
+                },
+                {
+                  step: "STEP 2",
+                  title: "Lark CFG Constrained Decode",
+                  body: "Emits code through OpenAI Responses custom tool (emit_spl_v5) masked by spl_v5.lark; streams syntax-highlighted SPL live.",
+                },
+                {
+                  step: "STEP 3",
+                  title: "Static Check & Auto-Repair",
+                  body: "Runs linkAndCheckSource; any type, nullability, or capability SplCompileError is fed back for targeted repair.",
+                },
+              ].map((c) => (
+                <div key={c.step} className="border border-neutral-950 bg-white p-4">
+                  <div className="font-mono text-[11px] font-bold uppercase tracking-widest text-red-600">{c.step}</div>
+                  <div className="mt-1 text-sm font-bold text-neutral-950">{c.title}</div>
+                  <p className="mt-1.5 text-xs leading-relaxed text-neutral-600">{c.body}</p>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          {/* =====================================================
+              02B / RUNTIME CHECKS, SHA-256 CHECKSUMS & AUDITING
+              ===================================================== */}
+          <section id="runtime-audit" className="scroll-mt-24">
+            <SectionHeader
+              num="02B"
+              eyebrow="Runtime Security & Integrity"
+              title="Interpreter Sandbox, SHA-256 Checksums & Capability Auditing"
+              summary={
+                <>
+                  <code className="font-semibold text-neutral-950">AstInterpreter</code> enforces deterministic logical
+                  limits, checked 64-bit arithmetic, pure value isolation, and uncatchable VM traps. Four canonical
+                  SHA-256 checksums pin source, catalog policy, package contents, and dependency lockfiles.
+                </>
+              }
+            />
+
+            <RuntimeSecurityDiagram />
+
+            <div className="mt-6 grid grid-cols-1 gap-5 lg:grid-cols-2">
+              <div className="overflow-x-auto border border-neutral-950 bg-white">
+                <div className="border-b border-neutral-950 bg-neutral-950 px-4 py-2.5 font-mono text-[11px] font-bold uppercase tracking-wider text-white">
+                  Default Deterministic Limits
+                </div>
+                <table className="w-full text-left text-xs">
+                  <tbody className="divide-y divide-neutral-200">
+                    {RUNTIME_LIMIT_ROWS.map((r) => (
+                      <tr key={r.limit} className="hover:bg-neutral-50">
+                        <td className="whitespace-nowrap px-4 py-2.5 font-mono font-bold text-neutral-950">
+                          {r.limit}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2.5 font-mono font-bold text-red-600">{r.def}</td>
+                        <td className="px-4 py-2.5 text-neutral-600">{r.desc}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="overflow-x-auto border border-neutral-950 bg-white">
+                <div className="border-b border-neutral-950 bg-neutral-950 px-4 py-2.5 font-mono text-[11px] font-bold uppercase tracking-wider text-white">
+                  The Four SHA-256 Checksums
+                </div>
+                <table className="w-full text-left text-xs">
+                  <tbody className="divide-y divide-neutral-200">
+                    {SHA256_ROWS.map((r) => (
+                      <tr key={r.hash} className="hover:bg-neutral-50">
+                        <td className="whitespace-nowrap px-4 py-2.5 font-mono font-bold text-red-600">{r.hash}</td>
+                        <td className="px-4 py-2.5 text-neutral-700">
+                          <div className="font-mono text-[11px] font-semibold text-neutral-950">{r.input}</div>
+                          <div className="mt-0.5 text-neutral-600">{r.norm}</div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="mt-5 border-l-4 border-red-600 bg-red-50/60 p-4 text-xs leading-relaxed text-neutral-800">
+              <strong className="font-mono uppercase tracking-wider text-red-700">Two-Layer Dependency Audit: </strong>
+              <code className="font-semibold text-neutral-950">spl audit</code> validates both (1){" "}
+              <code className="font-semibold text-neutral-950">validateDependencyDeclaredCapabilities</code> — any
+              capability declared in a dependency&apos;s manifest that is not explicitly granted by the host immediately
+              fails audit even if unused in code — and (2) static AST checking of every module against its attenuated
+              catalog.
+            </div>
+          </section>
+
+          {/* =====================================================
+              03 / MULTI-MODULE PROJECTS
+              ===================================================== */}
+          <section id="multimodule" className="scroll-mt-24">
+            <SectionHeader
+              num="03"
+              eyebrow="Multi-Module Projects"
+              title="Packages, pub/use Visibility, Mangling & Sparse Registries"
+              summary={
+                <>
+                  Share reusable SPL modules via local paths, Git repos, or Cargo-style sparse registries (
+                  <code className="font-semibold text-neutral-950">.splpkg</code>). Dependencies default to{" "}
+                  <strong>pure (0 capabilities)</strong>, are linked in topological post-order with deterministic{" "}
+                  <code className="font-semibold text-neutral-950">__pkg_&lt;name&gt;__&lt;idx&gt;__&lt;sym&gt;</code>{" "}
+                  AST mangling and profile remapping, and are pinned in{" "}
+                  <code className="font-semibold text-neutral-950">spl.lock</code>.
+                </>
+              }
+            />
+
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+              <CodeBlock code={MULTIMODULE_LIB_SPL} language="spl" title="Library: packages/math_pkg/src/math_pkg.spl" showLineNumbers />
+              <CodeBlock code={MULTIMODULE_APP_SPL} language="spl" title="Consumer: workflow.spl" showLineNumbers />
+            </div>
+
+            <div className="mt-5">
+              <CodeBlock code={MULTIMODULE_AUDIT_OUT} language="text" title="Static Capability Audit & Ungranted Manifest Rejection" />
+            </div>
+          </section>
+
+          {/* =====================================================
+              04 / CATALOG.TOML AND RESTRICTIONS
+              ===================================================== */}
+          <section id="catalog" className="scroll-mt-24">
+            <SectionHeader
+              num="04"
+              eyebrow="Policy & Sandboxing"
+              title="catalog.toml / spl.toml Reference & Security Guards"
+              summary={
+                <>
+                  Everything omitted from <code className="font-semibold text-neutral-950">catalog.toml</code> (or{" "}
+                  <code className="font-semibold text-neutral-950">spl.toml</code>) is <strong>disabled by default</strong>.
+                  Both files use the exact same parser and support <code className="font-semibold text-neutral-950">[dependencies]</code>{" "}
+                  and <code className="font-semibold text-neutral-950">[dependencies.&lt;name&gt;.grant.*]</code> tables.
+                </>
+              }
+            />
+
+            <CodeBlock code={FULL_CATALOG_TOML} language="toml" title="catalog.toml — Full Capability Policy & Dependency Grants" showLineNumbers />
+
+            <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2">
+              {[
+                {
+                  title: "Virtual FS Symlink & Traversal Defense",
+                  body: "Rejects null bytes, backslashes, absolute/drive paths, and '..'. Verifies realpath (walking ancestors for new write targets) so symlinks can never escape the mounted root.",
+                },
+                {
+                  title: "SSRF Private-IP Blocking & Header Safety",
+                  body: "DNS-checks initial URL and every redirect hop against loopback, RFC1918, cloud metadata (169.254/16), CGNAT, and ULA ranges. Strips Authorization/Cookie on cross-origin 3xx redirects and redacts secrets in traces.",
+                },
+                {
+                  title: "Quoted Shell Command Templates",
+                  body: "SPL programs cannot supply arbitrary shell strings. Every ${param} is escaped per target shell (PowerShell/POSIX/cmd) and runs with a stripped env_allowlist.",
+                },
+                {
+                  title: "TOML 1.0 Inline Table Rule",
+                  body: "When granting capabilities to a dependency, always declare [dependencies.<name>] as a table header (not inline = { path = ... }) before [dependencies.<name>.grant.*].",
+                },
+              ].map((card) => (
+                <div key={card.title} className="border border-neutral-950 bg-neutral-50 p-4">
+                  <div className="font-mono text-xs font-bold uppercase tracking-wider text-neutral-950">
+                    {card.title}
+                  </div>
+                  <p className="mt-1.5 text-xs leading-relaxed text-neutral-600">{card.body}</p>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          {/* =====================================================
+              05 / TRANSPILATION TO PYTHON & TYPESCRIPT
+              ===================================================== */}
+          <section id="transpilation" className="scroll-mt-24">
+            <SectionHeader
+              num="05"
+              eyebrow="Dual-Target Transpilation"
+              title="Compile SPL to Standalone TypeScript & Python"
+              summary={
+                <>
+                  <code className="font-semibold text-neutral-950">spl build --target ts|py</code> emits clean,
+                  zero-dependency TypeScript npm packages or Python 3.10+ packages (with{" "}
+                  <code className="font-semibold text-neutral-950">TypedDict</code> +{" "}
+                  <code className="font-semibold text-neutral-950">asyncio</code>), bundling linked dependencies and a
+                  shared <code className="font-semibold text-neutral-950">_spl_runtime</code> sidecar with a baked{" "}
+                  <code className="font-semibold text-neutral-950">DefaultSplHost</code>.
+                </>
+              }
+            />
+
+            <CodeBlock code={BUILD_CLI} language="bash" title="Build Commands & Emitted Package Layout" />
+
+            <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
+              <CodeBlock code={BUILD_CONSUME_TS} language="ts" title="Consuming Transpiled TypeScript" />
+              <CodeBlock code={BUILD_CONSUME_PY} language="py" title="Consuming Transpiled Python (Package Import)" />
+            </div>
+
+            <div className="mt-6 overflow-x-auto border border-neutral-950 bg-white">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-neutral-950 bg-neutral-950 font-mono text-[11px] uppercase tracking-wider text-white">
+                  <tr>
+                    <th className="px-4 py-3">SPL v5</th>
+                    <th className="px-4 py-3 text-neutral-300">TypeScript (--target ts)</th>
+                    <th className="px-4 py-3 text-red-400">Python (--target py)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-200 font-mono">
+                  {TRANSPILATION_MAP.map((row) => (
+                    <tr key={row.spl} className="hover:bg-neutral-50">
+                      <td className="px-4 py-3 font-semibold text-neutral-950">{row.spl}</td>
+                      <td className="px-4 py-3 text-neutral-700">{row.ts}</td>
+                      <td className="px-4 py-3 text-neutral-700">{row.py}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* =====================================================
+              06 / COMMAND LINE
+              ===================================================== */}
+          <section id="cli" className="scroll-mt-24">
+            <SectionHeader
+              num="06"
+              eyebrow="Command Line Interface"
+              title="Complete spl CLI Reference"
+              summary={
+                <>
+                  When <code className="font-semibold text-neutral-950">-c</code> is omitted, every command
+                  auto-discovers manifests in order:{" "}
+                  <code className="font-semibold text-neutral-950">spl.toml</code> →{" "}
+                  <code className="font-semibold text-neutral-950">catalog.toml</code> →{" "}
+                  <code className="font-semibold text-neutral-950">catalog.json</code>. Exit codes: <strong>0</strong>{" "}
+                  success, <strong>1</strong> compile/CLI/audit error, <strong>2</strong> runtime VM trap.
+                </>
+              }
+            />
+
+            <div className="overflow-x-auto border border-neutral-950 bg-white">
+              <table className="w-full text-left text-xs sm:text-sm">
+                <thead className="border-b border-neutral-950 bg-neutral-950 font-mono text-[11px] uppercase tracking-wider text-white">
+                  <tr>
+                    <th className="px-4 py-3">Command</th>
+                    <th className="px-4 py-3">Description</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-200">
+                  {CLI_COMMANDS.map((row) => (
+                    <tr key={row.cmd} className="hover:bg-neutral-50">
+                      <td className="px-4 py-3 font-mono text-xs font-bold text-red-600">{row.cmd}</td>
+                      <td className="px-4 py-3 text-neutral-700">{row.desc}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* =====================================================
+              07 / OPENAPI IMPORTS
+              ===================================================== */}
+          <section id="openapi" className="scroll-mt-24">
+            <SectionHeader
+              num="07"
+              eyebrow="OpenAPI 3.x Client Generation"
+              title="Import OpenAPI Specs into Pure-SPL Packages"
+              summary={
+                <>
+                  <code className="font-semibold text-neutral-950">spl import</code> parses OpenAPI 3.x YAML/JSON
+                  (zero external dependencies), expands server URL variables, compiles schemas into{" "}
+                  <code className="font-semibold text-neutral-950">pub type</code> models (handling optional{" "}
+                  <code className="font-semibold text-neutral-950">field?: T</code>, single-element{" "}
+                  <code className="font-semibold text-neutral-950">allOf</code> aliases, enums, and cyclic refs),
+                  serializes exploded &amp; comma-joined (<code className="font-semibold text-neutral-950">explode: false</code>)
+                  array query params, generates <code className="font-semibold text-neutral-950">web.fetch</code> client
+                  functions with <code className="font-semibold text-neutral-950">ClientConfig</code> headers, and
+                  auto-wires grants into <code className="font-semibold text-neutral-950">catalog.toml</code> &amp;{" "}
+                  <code className="font-semibold text-neutral-950">spl.lock</code>.
+                </>
+              }
+            />
+
+            <CodeBlock code={OPENAPI_CLI} language="bash" title="1. Import Local or Live OpenAPI 3.x Specifications" />
+            <div className="mt-5">
+              <CodeBlock code={OPENAPI_USAGE_SPL} language="spl" title="2. Call Imported Client Functions with Auth Headers" showLineNumbers />
+            </div>
+          </section>
+
+          {/* =====================================================
+              08 / MCP INTEGRATION WITH EXAMPLE
+              ===================================================== */}
+          <section id="mcp" className="scroll-mt-24">
+            <SectionHeader
+              num="08"
+              eyebrow="Model Context Protocol"
+              title="MCP Server Integration (Stdio & Streamable HTTP)"
+              summary={
+                <>
+                  <code className="font-semibold text-neutral-950">McpClientManager</code> connects SPL workflows to
+                  external stdio JSON-RPC 2.0 MCP servers and Streamable HTTP / SSE MCP servers (expanding{" "}
+                  <code className="font-semibold text-neutral-950">{"${ENV_VAR}"}</code> placeholders). Every{" "}
+                  <code className="font-semibold text-neutral-950">mcp.&lt;server&gt;.&lt;tool&gt;</code> call is locked
+                  in the Lark CFG, verified statically before launch, and strictly schema-validated at runtime.
+                </>
+              }
+            />
+
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+              <CodeBlock code={MCP_CATALOG_TOML} language="toml" title="1. catalog.toml — Declare MCP Tool Schema" />
+              <CodeBlock code={MCP_CONFIG_JSON} language="json" title="2. mcp.json — Stdio & HTTP Server Config" />
+            </div>
+
+            <div className="mt-5">
+              <CodeBlock code={MCP_SERVER_MJS} language="ts" title="3. crm_mcp_server.mjs — Minimal Stdio MCP Server" showLineNumbers />
+            </div>
+
+            <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
+              <CodeBlock code={MCP_WORKFLOW_SPL} language="spl" title="4. triage.spl — Call MCP Tool Safely" showLineNumbers />
+              <CodeBlock code={MCP_RUN_CLI} language="bash" title="5. Run & Record Replayable Trace" />
+            </div>
+          </section>
+
+          {/* =====================================================
+              09 / TRACING AND REPLAY
+              ===================================================== */}
+          <section id="tracing-replay" className="scroll-mt-24">
+            <SectionHeader
+              num="09"
+              eyebrow="Determinism & Crash Recovery"
+              title="NormativeTrace, Write-Ahead Logs & Strict Offline Replay"
+              summary={
+                <>
+                  Every execution emits a canonical <code className="font-semibold text-neutral-950">NormativeTrace</code>{" "}
+                  recording <code className="font-semibold text-neutral-950">source_sha256</code>,{" "}
+                  <code className="font-semibold text-neutral-950">catalog_sha256</code>,{" "}
+                  <code className="font-semibold text-neutral-950">lock_sha256</code>, and every effect in sequence
+                  (with volatile telemetry separated into <code className="font-semibold text-neutral-950">non_normative_meta</code>{" "}
+                  and sensitive headers redacted to <code className="font-semibold text-neutral-950">[REDACTED]</code>).
+                </>
+              }
+            />
+
+            <div className="mb-5 grid grid-cols-1 gap-4 md:grid-cols-3">
+              {[
+                {
+                  mode: "live",
+                  title: "Live Execution",
+                  desc: "Dispatches effects via HostRuntime, records EffectRecords in sequence, and commits durable state atomically only on clean return.",
+                },
+                {
+                  mode: "strict_replay",
+                  title: "Strict Offline Replay",
+                  desc: "0 live calls. Verifies SHA-256 digests and asserts byte-identical (seq, kind, target, args). Any drift traps uncatchable REPLAY_DIVERGENCE.",
+                },
+                {
+                  mode: "recovery",
+                  title: "WAL Crash Recovery",
+                  desc: "Replays completed effects from an append-only JSONL Write-Ahead Log (--wal), then seamlessly switches to live dispatch for remaining work.",
+                },
+              ].map((m) => (
+                <div key={m.mode} className="border border-neutral-950 bg-white p-4">
+                  <div className="inline-block bg-neutral-950 px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-widest text-white">
+                    {m.mode}
+                  </div>
+                  <div className="mt-2 text-sm font-bold text-neutral-950">{m.title}</div>
+                  <p className="mt-1 text-xs leading-relaxed text-neutral-600">{m.desc}</p>
+                </div>
+              ))}
+            </div>
+
+            <CodeBlock code={TRACE_JSON_EXAMPLE} language="json" title="NormativeTrace JSON Structure" showLineNumbers />
+            <div className="mt-5">
+              <CodeBlock code={REPLAY_CLI} language="bash" title="Recording, Crash-Recovery WAL & Strict Offline Replay" />
+            </div>
+
+            <div className="mt-10 flex flex-wrap items-center justify-between gap-4 border-2 border-neutral-950 bg-neutral-50 p-6">
+              <div>
+                <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
+                  Interactive Sandbox
+                </div>
+                <p className="mt-1 text-sm font-medium text-neutral-950">
+                  Try translating prose to SPL, inspecting Lark CFG tokens, and running verified ASTs live in the browser.
+                </p>
+              </div>
+              <Link
+                href="/playground"
+                className="inline-flex items-center gap-2 bg-red-600 px-5 py-3 font-mono text-xs font-bold uppercase tracking-wider text-white shadow-[4px_4px_0px_0px_#0a0a0a] transition hover:translate-x-[2px] hover:translate-y-[2px] hover:shadow-none"
+              >
+                <Play className="h-3.5 w-3.5 fill-current" />
+                Open Live Playground
+                <ArrowRight className="h-4 w-4" />
+              </Link>
+            </div>
+          </section>
+        </main>
+      </div>
     </div>
   );
 }

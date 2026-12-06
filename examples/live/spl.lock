@@ -2,9 +2,17 @@
 lock_version = 1
 
 [[package]]
+name = "frankfurter"
+version = "1.0.0"
+source = "path:./packages/frankfurter"
+sha256 = "a79833a99802de18862dda6352038e1c4638f14bdd85394af61ba121b8e13484"
+capabilities = ["web:fetch"]
+dependencies = []
+
+[[package]]
 name = "math_pkg"
 version = "0.2.0"
 source = "path:packages/calc"
-sha256 = "022842beb58d6fdddbed9d721de47fe1d86c808012135934f25400f8c453fe08"
+sha256 = "6e3e2f6714f768ad0c020d9947efd0491174cbf6e0c2be81d2fe05e3e38f4247"
 capabilities = []
 dependencies = []

@@ -19,8 +19,3 @@ Make a function that doubles the given number and call it double.
 [models]
 default = "gpt-6-luna"
 
-[web]
-search = true
-fetch = ["*"]
-
-

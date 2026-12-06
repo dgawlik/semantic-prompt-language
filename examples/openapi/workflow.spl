@@ -1,43 +1,41 @@
 module cheapest_product_currency;
 
 use fakestore::{
-  Product, get_all_products
+  get_all_products
 };
 use frankfurter::{
-  Base, GetLatestResult, get_latest
+  Base, get_latest
 };
 
-async fn cheapest_product_price(text: Str) -> {
-  price: Float, currency: Base
-}
-? {
-  let currency: Base = await model.decide("classifier_default", "Identify the desired currency code in the user's text.", ["AUD", "BGN", "BRL", "CAD", "CHF", "CNY", "CZK", "DKK", "EUR", "GBP", "HKD", "HUF", "IDR", "ILS", "INR", "ISK", "JPY", "KRW", "MXN", "MYR", "NOK", "NZD", "PHP", "PLN", "RON", "SEK", "SGD", "THB", "TRY", "USD", "ZAR"], #{ context: text });
+type ProductPrice = { price: Float? };
+type PriceQuote = { price: Float, currency: Base };
+
+async fn cheapest_product_price(text: Str) -> PriceQuote? {
+  let currency = await model.ask[Base]("default", "Extract the desired supported currency code from the text.", #{ input: text });
   let products_result = await get_all_products(#{});
-  let products_opt = products_result.data;
-  if products_opt == null {
+  if products_result.data == null {
     return null;
   }
-  let products: List[Product] = products_opt;
+  let products = await model.ask[List[ProductPrice]]("default", "Extract each product's price from this product list. Use null when a price is absent.", #{ input: products_result.data });
   let priced_products = products
   |> seq.filter((product) => product.price != null)
   |> seq.sort_by((product) => product.price ?? 0.0);
   if seq.len(priced_products) == 0 {
     return null;
   }
-  let cheapest: Product = priced_products[0];
-  let price_opt = cheapest.price;
-  if price_opt == null {
+  let cheapest = priced_products[0];
+  let price = cheapest.price;
+  if price == null {
     return null;
   }
-  let price: Float = price_opt;
-  if currency == "USD" {
-    return #{ price, currency };
-  }
-  let fx_result: GetLatestResult = await get_latest(#{ base: "USD", symbols: [currency] }, #{});
-  let fx_data = fx_result.data;
-  if fx_data == null {
+  let exchange_result = await get_latest(#{ base: "USD", symbols: [currency] }, #{});
+  let exchange_data = exchange_result.data;
+  if exchange_data == null {
     return null;
   }
-  let rate = fx_data.rates[currency];
+  if !rec.has(exchange_data.rates, currency) {
+    return null;
+  }
+  let rate = exchange_data.rates[currency];
   return #{ price: price * rate, currency };
 }

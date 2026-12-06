@@ -16,5 +16,8 @@ classifier_default = "gpt-6-luna"
 [fs]
 output = "readwrite"
 
-[dependencies]
-math_pkg = { path = "packages/calc" }
+[dependencies.math_pkg]
+path = "packages/calc"
+
+[dependencies.math_pkg.grant.models]
+default = "default"
