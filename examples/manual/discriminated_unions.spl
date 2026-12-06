@@ -10,6 +10,9 @@ pub fn format_loc(loc: Location) -> Str {
   }
 }
 
+let o1 = #{ locationCode: "JFK" };
+let o2 = #{ locationCodes: ["NYC", "LA"] };
+
 sys.log("Discriminated unions example");
-sys.log(format_loc({ locationType: "Airport", locationCode: "JFK" }));
-sys.log(format_loc({ locationType: "CityList", locationCodes: ["NYC", "LA"] }));
+sys.log(format_loc({ locationType: "Airport", ...o1 }));
+sys.log(format_loc({ locationType: "CityList", ...o2 }));

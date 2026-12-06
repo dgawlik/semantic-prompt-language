@@ -1,0 +1,14 @@
+
+
+let l = [1,2,3];
+
+let l2 = l |> list.push(4)
+  |> list.push(5);
+
+let l3 = l2 |> seq.filter((x) => x % 2 == 0);
+
+let o1 = l3 |> seq.group_by((x) => str.fmt("{}", x));
+
+let o2 = o1 |> rec.set("2",o1["2"] |> list.push(3));
+
+return o2;
