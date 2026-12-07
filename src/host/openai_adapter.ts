@@ -433,6 +433,7 @@ export interface TranslateOptions {
   inputs?: Record<string, unknown>;
   importedModules?: Record<string, string[]>;
   importedSignatures?: string[];
+  isLibrary?: boolean;
   checkSourceFn?: (source: string) => CheckResult;
   maxAttempts?: number;
   temperature?: number;
@@ -484,6 +485,11 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
         "",
         "Language & Effect Reference (STRICT — follow NEW-LARK-SPEC syntax; do not invent keys, methods, or fields):",
         "- Named module structure: ALWAYS start with `module <descriptive_snake_case_name>;`, followed by optional `type Name = ...;` and `state name: Type = pure_init;` declarations, and ONE OR MORE functions `fn <name>(...) -> Ret { ... }` or `async fn <name>(...) -> Ret { ... }`.",
+        ...(opts.isLibrary
+          ? [
+              "- Library package visibility: This module belongs to an exportable SPL package (`[package]` / `[exports]`). Mark EVERY intended exported function and data type with `pub` (`pub fn`, `pub async fn`, `pub type`); leave only internal helpers private.",
+            ]
+          : []),
         "- Infer signatures from the prompt: choose clear function names, typed parameters, and structured return types directly from what the prompt describes. Split distinct tasks into separate callable functions when natural. Do NOT emit `fn main()` or `input` declarations — pass inputs as function parameters.",
         "- Async coloring: Mark any function that uses `await` (for `model.*`, `web.*`, `fs.*`, `shell.run`, `tool.*`, `mcp.*`, `sys.http_req`, `sys.sleep_ms`, or calling another `async fn`) as `async fn` and call async operations with `await`. Keep purely computational functions as sync `fn`.",
         "- Types (bracket generics, capitalized primitives): `Null`, `Bool`, `Int`, `Float`, `Str`, `Json`, `Void`, `Error`, `T?`, `List[T]`, `Map[Str, T]`, `{ field: T, opt?: U }`, `\"a\" | \"b\"` (>=2 distinct string literals), and tagged record unions sharing a discriminator field. No recursive types, no `Int | Str` unions, no implicit Int/Float coercion (use `as Float` / `as Int`).",

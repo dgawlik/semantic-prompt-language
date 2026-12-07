@@ -365,13 +365,13 @@ export const TRANSPILATION_MAP = [
   },
 ];
 
-export const BUILD_CLI = `# Transpile package + linked dependencies to TypeScript npm package
+export const BUILD_CLI = `# Transpile package + linked dependencies to TypeScript npm package (with runnable dist/cli.js)
 spl build . --target ts -o dist/ts
-# Emits: dist/ts/{package.json, tsconfig.json, src/_spl_runtime.ts, src/index.ts, src/<mod>.ts}
+# Emits: dist/ts/{package.json, tsconfig.json, src/_spl_runtime.ts, src/index.ts, src/cli.ts, src/<mod>.ts}
 
-# Transpile package + linked dependencies to Python 3.10+ package (TypedDict + asyncio)
+# Transpile package + linked dependencies to Python 3.10+ package (with runnable python -m <pkg>)
 spl build . --target py -o dist/py
-# Emits: dist/py/{pyproject.toml, <pkg>/_spl_runtime.py, <pkg>/__init__.py, <pkg>/<mod>.py}`;
+# Emits: dist/py/{pyproject.toml, <pkg>/_spl_runtime.py, <pkg>/__init__.py, <pkg>/__main__.py, <pkg>/<mod>.py}`;
 
 export const BUILD_CONSUME_TS = `import { configureSplHost, evaluate } from "./dist/ts/dist/index.js";
 
@@ -388,14 +388,15 @@ configure_spl_host(mounts={"workspace": "."})
 res = asyncio.run(evaluate({"id": "ord_1", "amount_cents": 5000}))`;
 
 export const CLI_COMMANDS = [
-  { cmd: "spl init [dir] [--force]", desc: "Scaffold starter catalog.toml (gpt-6-luna default + embedded [workflow])." },
+  { cmd: "spl init [dir] [--lib [-n pkg]] [--force]", desc: "Scaffold starter catalog.toml (gpt-6-luna default), or reusable library package (spl.toml + src/<pkg>.spl) with --lib." },
   { cmd: "spl translate [file|-] [-c cat.toml] [-m model] [--max-attempts 3] [-o out.spl]", desc: "Translate prose/TOML into verified .spl via catalog- & dependency-locked Lark CFG." },
   { cmd: "spl inspect <file.spl> [-c cat.toml] [--json]", desc: "Print source_sha256, catalog_sha256, lock_sha256, capabilities, inputs, state, and functions." },
   { cmd: "spl check <file.spl|-> [-c cat.toml]", desc: "Parse, link dependencies, audit capabilities, and statically type-check without running." },
   { cmd: "spl run <file.spl|cat.toml|prose.txt> [cat.toml] [--fn name] [--arg k=v|@file] [--mcp-config f] [--wal f] [--trace-out f]", desc: "Interpret .spl in Node.js (opens interactive function picker when --fn is omitted)." },
   { cmd: "spl replay <file.spl> [-c cat.toml] -t <trace.json> [--strict] [--wal wal.jsonl]", desc: "Verify byte-identical execution offline (0 live calls) or resume from a WAL." },
   { cmd: "spl import <spec.yml|json|url> [-n pkg] [-o dir] [--base-url url] [--no-add]", desc: "Generate typed SPL package from OpenAPI 3.x and wire [web.fetch] + grants + spl.lock." },
-  { cmd: "spl add <name[@ver]> [--path dir | --git url [--tag|--rev|--branch] | --registry dir|url]", desc: "Add dependency (pure by default), audit capabilities, and update spl.lock." },
+  { cmd: "spl add <name[@ver]> [--path dir | --git url [--tag|--rev|--branch] | --registry dir|url]", desc: "Add [dependencies.<name>] table (pure by default), audit capabilities, and update spl.lock." },
+  { cmd: "spl grant <dep> [--from-manifest | --model dep=host | --web-fetch-domain d | --web-fetch-method M | --fs root=read | --env VAR]", desc: "Grant attenuated host capabilities to a dependency, verify with spl audit, and update spl.lock." },
   { cmd: "spl remove <name>", desc: "Remove dependency (and its .grant tables) and update spl.lock." },
   { cmd: "spl install [--frozen] [--registry dir|url]", desc: "Fetch into ~/.spl/cache, audit capabilities, and verify/write spl.lock." },
   { cmd: "spl update [name] [--registry dir|url]", desc: "Re-resolve dependencies, re-audit capabilities, and refresh spl.lock." },

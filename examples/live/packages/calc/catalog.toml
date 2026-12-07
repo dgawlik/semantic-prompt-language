@@ -12,7 +12,7 @@ modules = ["workflow.spl"]
 [workflow]
 output = "workflow.spl"
 prompt = """
-Make a function that returns closest prime to the given number and call it closest_prime.
+SPL aims to make agentic workflows reproducible by compiling natural language to LLM-friendly syntax.
 Make a function that doubles the given number and call it double.
 """
 

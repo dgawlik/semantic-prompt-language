@@ -638,4 +638,112 @@ describe("SPL Packaging, Capability-Audited Dependencies, Sparse Registry & Dual
       assert.ok(parsedPy.errs.some((ctx) => ctx.includes("fs.read")));
     }
   });
+
+  it("supports spl init --lib, table-form spl add, spl grant, target-relative discovery, and runnable TS/Python CLI entrypoints", async () => {
+    const CLI_BIN = path.resolve("dist", "src", "cli.js");
+    const root = makeTempDir("spl-quick-wins-");
+    const libDir = path.join(root, "math_lib");
+    const appDir = path.join(root, "consumer_app");
+    const unrelatedDir = path.join(root, "outside");
+    fs.mkdirSync(unrelatedDir, { recursive: true });
+
+    // 1. spl init --lib scaffolds spl.toml + src/<pkg>.spl
+    execFileSync(process.execPath, [CLI_BIN, "init", "--lib", libDir, "--name", "math_lib"], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    assert.ok(fs.existsSync(path.join(libDir, "spl.toml")));
+    assert.ok(fs.existsSync(path.join(libDir, "src", "math_lib.spl")));
+
+    // Add a declared capability to math_lib so we can test spl grant --from-manifest
+    fs.appendFileSync(path.join(libDir, "spl.toml"), '\n[models]\ndefault = "gpt-6-luna"\n', "utf8");
+
+    // 2. Scaffold consumer via plain spl init (catalog.toml with gpt-6-luna)
+    execFileSync(process.execPath, [CLI_BIN, "init", appDir], { cwd: root, encoding: "utf8" });
+    const appCat = path.join(appDir, "catalog.toml");
+    assert.ok(fs.readFileSync(appCat, "utf8").includes('default = "gpt-6-luna"'));
+
+    // 3. spl add writes table header [dependencies.pure_lib] (never non-extensible inline table)
+    const pureLibDir = path.join(root, "pure_lib");
+    execFileSync(process.execPath, [CLI_BIN, "init", "--lib", pureLibDir, "--name", "pure_lib"], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    execFileSync(process.execPath, [CLI_BIN, "add", "pure_lib", "--path", "../pure_lib"], {
+      cwd: appDir,
+      encoding: "utf8",
+    });
+    const afterAddToml = fs.readFileSync(appCat, "utf8");
+    assert.ok(afterAddToml.includes("[dependencies.pure_lib]"), "spl add must emit [dependencies.<name>] table header");
+    assert.ok(!afterAddToml.includes("pure_lib = {"), "spl add must not emit non-extensible inline table");
+
+    // Add math_lib inline entry and verify `spl grant math_lib --from-manifest` upgrades & grants cleanly
+    fs.appendFileSync(appCat, '\n[dependencies]\nmath_lib = { path = "../math_lib" }\n', "utf8");
+    execFileSync(process.execPath, [CLI_BIN, "grant", "math_lib", "--from-manifest"], {
+      cwd: appDir,
+      encoding: "utf8",
+    });
+    const afterGrantToml = fs.readFileSync(appCat, "utf8");
+    assert.ok(afterGrantToml.includes("[dependencies.math_lib]"));
+    assert.ok(afterGrantToml.includes("[dependencies.math_lib.grant.models]"));
+    assert.ok(afterGrantToml.includes('default = "default"'));
+
+    // 4. Target-relative manifest discovery: check consumer workflow from an unrelated cwd WITHOUT -c!
+    const wfPath = path.join(appDir, "workflow.spl");
+    fs.writeFileSync(
+      wfPath,
+      [
+        "module consumer_app;",
+        "use pure_lib::{ double };",
+        "",
+        "pub fn quad(x: Int) -> Int {",
+        "  return double(double(x));",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    execFileSync(process.execPath, [CLI_BIN, "check", wfPath], {
+      cwd: unrelatedDir,
+      encoding: "utf8",
+    });
+
+    // 5. Runnable TS (node dist/cli.js) and Python (python -m consumer_app) entrypoints from spl build!
+    const tsOut = path.join(root, "dist-ts");
+    const pyOut = path.join(root, "dist-py");
+    execFileSync(process.execPath, [CLI_BIN, "build", appDir, "--target", "ts", "-o", tsOut], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    const tscCli = path.resolve("node_modules/typescript/bin/tsc");
+    execFileSync(process.execPath, [tscCli, "-p", path.join(tsOut, "tsconfig.json")], { stdio: "pipe" });
+    const tsCliOut = execFileSync(process.execPath, [path.join(tsOut, "dist", "cli.js"), "quad", "7"], {
+      encoding: "utf8",
+    }).trim();
+    assert.equal(JSON.parse(tsCliOut), 28);
+
+    execFileSync(process.execPath, [CLI_BIN, "build", appDir, "--target", "py", "-o", pyOut], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    assert.ok(fs.existsSync(path.join(pyOut, "consumer_app", "__main__.py")));
+    assert.ok(fs.readFileSync(path.join(pyOut, "pyproject.toml"), "utf8").includes("[project.scripts]"));
+    let pyExe: string | null = null;
+    for (const candidate of ["python3", "python"]) {
+      try {
+        execFileSync(candidate, ["--version"], { stdio: "pipe" });
+        pyExe = candidate;
+        break;
+      } catch {
+        // try next
+      }
+    }
+    if (pyExe) {
+      const pyCliOut = execFileSync(pyExe, ["-m", "consumer_app", "quad", "--arg", "x=7"], {
+        cwd: pyOut,
+        encoding: "utf8",
+      }).trim();
+      assert.equal(JSON.parse(pyCliOut), 28);
+    }
+  });
 });

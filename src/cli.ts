@@ -6,8 +6,10 @@ import { pathToFileURL } from "node:url";
 import {
   CheckResult,
   CheckedFunction,
+  DependencyGrant,
   DependencySpec,
   EmbeddedWorkflowConfig,
+  FsPermission,
   HostRuntime,
   JsToolHandler,
   McpClientManager,
@@ -17,6 +19,7 @@ import {
   SplLockfile,
   SplType,
   TranspileTarget,
+  WebMethod,
   auditAndLinkProject,
   auditProjectDependencies,
   buildSplTarget,
@@ -40,6 +43,7 @@ import {
   runProgram,
   serializeLockfile,
   translateProseToSpl,
+  upsertDependencyGrantInToml,
   upsertDependencyInToml,
   validateRuntimeValue,
   wireImportedPackageIntoCatalogToml,
@@ -198,6 +202,7 @@ function printMainHelp(): void {
       c.bold("PACKAGE & BUILD COMMANDS"),
       `  ${c.cyan("import")}     Generate a typed SPL package from an OpenAPI 3.0 YAML/JSON spec and wire into catalog`,
       `  ${c.cyan("add")}        Add a dependency (--path, --git, or registry version) to spl.toml & lock`,
+      `  ${c.cyan("grant")}      Grant attenuated host capabilities to a dependency and verify audit`,
       `  ${c.cyan("remove")}     Remove a dependency from spl.toml and update spl.lock`,
       `  ${c.cyan("install")}    Fetch, cache, verify, and audit dependencies into spl.lock`,
       `  ${c.cyan("update")}     Re-resolve dependencies and refresh spl.lock`,
@@ -328,9 +333,11 @@ function printCommandHelp(cmd: string): void {
     init: [
       `${c.bold("spl init")} [directory] [options]`,
       "",
-      "Scaffold a starter self-contained spl.toml (with package metadata, capabilities, and embedded [workflow]) ready to translate and run.",
+      "Scaffold a starter self-contained catalog.toml (or a reusable library package with --lib) ready to translate and run.",
       "",
       c.bold("OPTIONS"),
+      "      --lib                  Scaffold a reusable SPL library package (spl.toml + src/<pkg>.spl with [package]/[exports])",
+      "  -n, --name <pkg>           Library package name when using --lib (default: directory name)",
       "      --force                Overwrite existing files if present",
     ],
     import: [
@@ -363,6 +370,27 @@ function printCommandHelp(cmd: string): void {
       "      --branch <branch>      Git branch to track",
       "      --registry <dir|url>   Sparse registry directory or HTTP URL",
       "  -c, --manifest <file>      Path to spl.toml (default: ./spl.toml)",
+    ],
+    grant: [
+      `${c.bold("spl grant")} <dep> [options]`,
+      "",
+      "Grant attenuated host capabilities to a dependency in spl.toml / catalog.toml and verify with spl audit.",
+      "",
+      c.bold("OPTIONS"),
+      "      --from-manifest            Grant capabilities declared in the dependency's own manifest",
+      "      --model <dep>[=<host>]     Grant model profile (repeatable, e.g. --model default=default)",
+      "      --decision <dep>[=<host>]  Grant decision profile (repeatable)",
+      "      --fs <root>[=<read|rw>]    Grant fs root permission (repeatable, e.g. --fs workspace=read)",
+      "      --web-search               Grant web.search capability",
+      "      --web-fetch-domain <dom>   Grant web.fetch domain (repeatable or comma-separated)",
+      "      --web-fetch-method <M>     Grant web.fetch HTTP method (repeatable or comma-separated)",
+      "      --env <VAR>                Grant environment variable access (repeatable or comma-separated)",
+      "      --shell <dep>[=<host>]     Grant shell profile (repeatable)",
+      "      --tool <name>              Grant host JS tool (repeatable)",
+      "      --mcp <server>.<tool>      Grant MCP tool (repeatable)",
+      "      --replace                  Replace existing grants for <dep> instead of merging",
+      "  -c, --manifest <file>          Path to spl.toml / catalog.toml",
+      "      --registry <dir|url>       Sparse registry URL or directory",
     ],
     remove: [
       `${c.bold("spl remove")} <name> [options]`,
@@ -436,9 +464,21 @@ function printCommandHelp(cmd: string): void {
 
 // --- Helpers ---
 
+function findNearestManifest(startDir: string): string | undefined {
+  let cur = path.resolve(startDir);
+  while (true) {
+    const found = findManifestInDir(cur);
+    if (found) return found;
+    const parent = path.dirname(cur);
+    if (parent === cur) return undefined;
+    cur = parent;
+  }
+}
+
 function resolveCatalog(
   flagPath: string | undefined,
-  quiet: boolean
+  quiet: boolean,
+  targetFilePath?: string
 ): {
   catalog: ReturnType<typeof createEmptyCatalog>;
   workflow?: EmbeddedWorkflowConfig;
@@ -457,37 +497,35 @@ function resolveCatalog(
       pathUsed: flagPath,
     };
   }
-  const autoSpl = path.resolve("spl.toml");
-  if (fs.existsSync(autoSpl)) {
-    if (!quiet) console.error(c.dim(`Using manifest: ./spl.toml`, true));
-    const manifest = parsePackageManifestText(fs.readFileSync(autoSpl, "utf8"), autoSpl);
-    return {
-      catalog: manifest.catalog,
-      workflow: manifest.workflow,
-      manifest,
-      pathUsed: autoSpl,
-    };
+
+  // 1. Prefer manifest nearest to the target .spl file (walking up parent dirs like Cargo)
+  if (targetFilePath && targetFilePath !== "-") {
+    const targetDir = fs.existsSync(targetFilePath) && fs.statSync(targetFilePath).isDirectory()
+      ? path.resolve(targetFilePath)
+      : path.dirname(path.resolve(targetFilePath));
+    const nearTarget = findNearestManifest(targetDir);
+    if (nearTarget) {
+      if (!quiet) console.error(c.dim(`Using manifest: ${formatDisplayPath(nearTarget)}`, true));
+      const manifest = parsePackageManifestText(fs.readFileSync(nearTarget, "utf8"), nearTarget);
+      return {
+        catalog: manifest.catalog,
+        workflow: manifest.workflow,
+        manifest,
+        pathUsed: nearTarget,
+      };
+    }
   }
-  const autoToml = path.resolve("catalog.toml");
-  if (fs.existsSync(autoToml)) {
-    if (!quiet) console.error(c.dim(`Using catalog: ./catalog.toml`, true));
-    const manifest = parsePackageManifestText(fs.readFileSync(autoToml, "utf8"), autoToml);
+
+  // 2. Fallback to current working directory
+  const inCwd = findManifestInDir(process.cwd());
+  if (inCwd) {
+    if (!quiet) console.error(c.dim(`Using manifest: ${formatDisplayPath(inCwd)}`, true));
+    const manifest = parsePackageManifestText(fs.readFileSync(inCwd, "utf8"), inCwd);
     return {
       catalog: manifest.catalog,
       workflow: manifest.workflow,
       manifest,
-      pathUsed: autoToml,
-    };
-  }
-  const autoJson = path.resolve("catalog.json");
-  if (fs.existsSync(autoJson)) {
-    if (!quiet) console.error(c.dim(`Using catalog: ./catalog.json`, true));
-    const manifest = parsePackageManifestText(fs.readFileSync(autoJson, "utf8"), autoJson);
-    return {
-      catalog: manifest.catalog,
-      workflow: manifest.workflow,
-      manifest,
-      pathUsed: autoJson,
+      pathUsed: inCwd,
     };
   }
   return { catalog: createEmptyCatalog() };
@@ -1039,6 +1077,8 @@ function formatCompileError(err: SplCompileError, source?: string): string {
 
 async function cmdInit(rawArgs: string[]): Promise<void> {
   const parsed = parseFlags(rawArgs, [
+    { name: "lib", takesValue: false },
+    { name: "name", short: "n", takesValue: true },
     { name: "force", takesValue: false },
     { name: "help", short: "h", takesValue: false },
   ]);
@@ -1048,6 +1088,60 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
   }
   const targetDir = path.resolve(parsed.positionals[0] ?? ".");
   fs.mkdirSync(targetDir, { recursive: true });
+
+  if (parsed.bools.lib) {
+    const rawName = parsed.values.name ?? path.basename(targetDir);
+    const pkgName = rawName.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "my_lib";
+    const manifestPath = path.join(targetDir, "spl.toml");
+    const modRel = `src/${pkgName}.spl`;
+    const modPath = path.join(targetDir, modRel);
+
+    if (!parsed.bools.force && (fs.existsSync(manifestPath) || fs.existsSync(modPath))) {
+      throw new Error(`spl.toml or ${modRel} already exists in '${targetDir}'. Use --force to overwrite.`);
+    }
+
+    const libToml = [
+      "[package]",
+      `name = ${JSON.stringify(pkgName)}`,
+      'version = "0.1.0"',
+      'spl_version = "5"',
+      `description = "Reusable SPL v5 library package"`,
+      "",
+      "[exports]",
+      `modules = [${JSON.stringify(modRel)}]`,
+      "",
+      "[workflow]",
+      `output = ${JSON.stringify(modRel)}`,
+      'prompt = """',
+      `Export reusable pure helper functions for ${pkgName}. Mark all exported functions and types with pub.`,
+      '"""',
+      "",
+    ].join("\n");
+
+    const starterMod = [
+      `module ${pkgName};`,
+      "",
+      "pub fn double(x: Int) -> Int {",
+      "  return x * 2;",
+      "}",
+      "",
+    ].join("\n");
+
+    fs.mkdirSync(path.dirname(modPath), { recursive: true });
+    fs.writeFileSync(manifestPath, libToml, "utf8");
+    fs.writeFileSync(modPath, starterMod, "utf8");
+
+    const displayManifest = formatDisplayPath(manifestPath);
+    const displayMod = formatDisplayPath(modPath);
+    console.log(`${c.green("✓")} Created library package ${c.cyan(pkgName)}`);
+    console.log(`  ${c.dim("•")} ${c.cyan(displayManifest)}`);
+    console.log(`  ${c.dim("•")} ${c.cyan(displayMod)}`);
+    console.log("");
+    console.log("Next steps:");
+    console.log(`  1. spl check ${displayMod}`);
+    console.log(`  2. spl add ${pkgName} --path ${formatDisplayPath(targetDir)}   # from a consumer project`);
+    return;
+  }
 
   const catPath = path.join(targetDir, "catalog.toml");
 
@@ -1106,7 +1200,7 @@ async function cmdInspect(rawArgs: string[]): Promise<void> {
 
   const srcPath = parsed.positionals[0];
   const quiet = Boolean(parsed.bools.quiet);
-  const resolvedCat = resolveCatalog(parsed.values.catalog, quiet);
+  const resolvedCat = resolveCatalog(parsed.values.catalog, quiet, srcPath);
   const raw = readTextOrStdin(srcPath);
 
   let res: CheckResult;
@@ -1206,7 +1300,7 @@ async function cmdCheck(rawArgs: string[]): Promise<void> {
 
   const srcPath = parsed.positionals[0];
   const quiet = Boolean(parsed.bools.quiet);
-  const resolvedCat = resolveCatalog(parsed.values.catalog, quiet);
+  const resolvedCat = resolveCatalog(parsed.values.catalog, quiet, srcPath);
   const src = readTextOrStdin(srcPath);
 
   try {
@@ -1310,7 +1404,7 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
       outPath = resolveRelativeToConfig(workflow.output, tomlSourcePath);
     }
   } else {
-    const resolved = resolveCatalog(parsed.values.catalog, quiet);
+    const resolved = resolveCatalog(parsed.values.catalog, quiet, rawTarget);
     catalog = resolved.catalog;
     workflow = resolved.workflow;
     manifest = resolved.manifest;
@@ -1351,6 +1445,7 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
   const client = createOfficialOpenAiClient();
   let printer: StreamingSplPrinter | null = null;
 
+  const isLibrary = Boolean(manifest?.package || (manifest?.exports.modules.length ?? 0) > 0);
   const res = await translateProseToSpl({
     prose,
     catalog,
@@ -1359,6 +1454,7 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
     inputs: workflow?.inputs,
     importedModules,
     importedSignatures,
+    isLibrary,
     checkSourceFn,
     temperature,
     maxAttempts,
@@ -1593,7 +1689,7 @@ async function cmdRun(rawArgs: string[]): Promise<void> {
     if (filePath !== "-") {
       baseDirs.push(path.dirname(path.resolve(filePath)));
     }
-    const resolved = resolveCatalog(catalogFlagPath, quiet);
+    const resolved = resolveCatalog(catalogFlagPath, quiet, filePath);
     if (resolved.pathUsed) {
       baseDirs.push(path.dirname(path.resolve(resolved.pathUsed)));
     }
@@ -1816,7 +1912,7 @@ async function cmdReplay(rawArgs: string[]): Promise<void> {
   const src = readTextOrStdin(srcPath);
   const strict = Boolean(parsed.bools.strict);
   const quiet = Boolean(parsed.bools.quiet);
-  const resolvedCat = resolveCatalog(parsed.values.catalog, quiet);
+  const resolvedCat = resolveCatalog(parsed.values.catalog, quiet, srcPath);
   const { catalog } = resolvedCat;
   const { checkedRes: replayChecked, lockSha256: replayLockSha256 } = await checkSourceWithManifest(
     src,
@@ -2162,6 +2258,200 @@ async function cmdAdd(rawArgs: string[]): Promise<void> {
   }
 }
 
+async function cmdGrant(rawArgs: string[]): Promise<void> {
+  const parsed = parseFlags(rawArgs, [
+    { name: "from-manifest", takesValue: false },
+    { name: "model", takesValue: true, multi: true },
+    { name: "decision", takesValue: true, multi: true },
+    { name: "fs", takesValue: true, multi: true },
+    { name: "web-search", takesValue: false },
+    { name: "web-fetch-domain", takesValue: true, multi: true },
+    { name: "web-fetch-method", takesValue: true, multi: true },
+    { name: "env", takesValue: true, multi: true },
+    { name: "shell", takesValue: true, multi: true },
+    { name: "tool", takesValue: true, multi: true },
+    { name: "mcp", takesValue: true, multi: true },
+    { name: "replace", takesValue: false },
+    { name: "manifest", short: "c", aliases: ["catalog"], takesValue: true },
+    { name: "registry", takesValue: true },
+    { name: "quiet", short: "q", takesValue: false },
+    { name: "help", short: "h", takesValue: false },
+  ]);
+  if (parsed.bools.help || parsed.positionals.length === 0) {
+    printCommandHelp("grant");
+    if (!parsed.bools.help) process.exitCode = 1;
+    return;
+  }
+
+  const depName = parsed.positionals[0];
+  const { manifestPath, projectDir } = resolveManifestForPkgCmd(parsed.values.manifest);
+  const beforeText = fs.readFileSync(manifestPath, "utf8");
+  const curManifest = parsePackageManifestText(beforeText, manifestPath);
+  const depSpec = curManifest.dependencies[depName];
+  if (!depSpec) {
+    throw new Error(`Dependency '${depName}' is not declared in '${formatDisplayPath(manifestPath)}'`);
+  }
+
+  const grant: DependencyGrant = parsed.bools.replace || !depSpec.grant
+    ? {}
+    : JSON.parse(JSON.stringify(depSpec.grant)) as DependencyGrant;
+
+  const parsePair = (raw: string): [string, string] => {
+    const eq = raw.indexOf("=");
+    return eq === -1 ? [raw.trim(), raw.trim()] : [raw.slice(0, eq).trim(), raw.slice(eq + 1).trim()];
+  };
+
+  if (parsed.bools["from-manifest"]) {
+    if (!depSpec.path) {
+      throw new Error("--from-manifest currently supports local path dependencies");
+    }
+    const depDir = path.resolve(projectDir, depSpec.path);
+    const depManifestPath = findManifestInDir(depDir);
+    if (!depManifestPath) {
+      throw new Error(`Dependency '${depName}' at '${depDir}' is missing spl.toml / catalog.toml`);
+    }
+    const depCat = parsePackageManifestText(fs.readFileSync(depManifestPath, "utf8"), depManifestPath).catalog;
+    const hostCat = curManifest.catalog;
+
+    for (const m of Object.keys(depCat.models)) {
+      grant.models = grant.models ?? {};
+      grant.models[m] = hostCat.models[m] ? m : (hostCat.models.default ? "default" : m);
+    }
+    for (const d of Object.keys(depCat.decisions)) {
+      grant.decisions = grant.decisions ?? {};
+      grant.decisions[d] = hostCat.decisions[d] ? d : (hostCat.decisions.classifier_default ? "classifier_default" : d);
+    }
+    for (const [root, cfg] of Object.entries(depCat.fs_roots)) {
+      grant.fs = grant.fs ?? {};
+      grant.fs[root] = { hostRoot: root, permissions: [...cfg.permissions] };
+    }
+    if (depCat.web.search.enabled) {
+      grant.web = grant.web ?? {};
+      grant.web.search = depCat.web.search.max_results_cap;
+    }
+    if (depCat.web.fetch.enabled) {
+      grant.web = grant.web ?? {};
+      grant.web.fetch = {
+        domains: [...depCat.web.fetch.allowed_domains],
+        methods: [...depCat.web.fetch.allowed_methods],
+      };
+    }
+    if (depCat.env && depCat.env.allow.length > 0) {
+      grant.env = Array.from(new Set([...(grant.env ?? []), ...depCat.env.allow]));
+    }
+    for (const s of Object.keys(depCat.shell_profiles)) {
+      grant.shell = grant.shell ?? {};
+      grant.shell[s] = s;
+    }
+    for (const t of Object.keys(depCat.js_tools)) {
+      grant.tools = Array.from(new Set([...(grant.tools ?? []), t]));
+    }
+    for (const fullMcp of Object.keys(depCat.mcp_tools)) {
+      const dot = fullMcp.indexOf(".");
+      if (dot !== -1) {
+        const srv = fullMcp.slice(0, dot);
+        const tool = fullMcp.slice(dot + 1);
+        grant.mcp = grant.mcp ?? {};
+        grant.mcp[srv] = Array.from(new Set([...(grant.mcp[srv] ?? []), tool]));
+      }
+    }
+  }
+
+  for (const m of parsed.multi.model ?? []) {
+    const [depP, hostP] = parsePair(m);
+    grant.models = grant.models ?? {};
+    grant.models[depP] = hostP;
+  }
+  for (const d of parsed.multi.decision ?? []) {
+    const [depP, hostP] = parsePair(d);
+    grant.decisions = grant.decisions ?? {};
+    grant.decisions[depP] = hostP;
+  }
+  for (const f of parsed.multi.fs ?? []) {
+    const [lhs, permRaw] = parsePair(f);
+    const colon = lhs.indexOf(":");
+    const depRoot = colon === -1 ? lhs : lhs.slice(0, colon).trim();
+    const hostRoot = colon === -1 ? lhs : lhs.slice(colon + 1).trim();
+    const perms: FsPermission[] =
+      permRaw === "readwrite" || permRaw === "rw" || permRaw === "write"
+        ? ["read", "exists", "list", "stat", "walk", "write", "append"]
+        : ["read", "exists", "list", "stat", "walk"];
+    grant.fs = grant.fs ?? {};
+    grant.fs[depRoot] = { hostRoot, permissions: perms };
+  }
+  if (parsed.bools["web-search"]) {
+    grant.web = grant.web ?? {};
+    grant.web.search = true;
+  }
+  const doms = (parsed.multi["web-fetch-domain"] ?? [])
+    .flatMap((s) => s.split(","))
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const meths = (parsed.multi["web-fetch-method"] ?? [])
+    .flatMap((s) => s.split(","))
+    .map((s) => s.trim().toUpperCase())
+    .filter(Boolean) as WebMethod[];
+  if (doms.length > 0 || meths.length > 0) {
+    grant.web = grant.web ?? {};
+    const prev =
+      grant.web.fetch && typeof grant.web.fetch === "object" && !Array.isArray(grant.web.fetch)
+        ? grant.web.fetch
+        : Array.isArray(grant.web.fetch)
+          ? { domains: grant.web.fetch }
+          : {};
+    grant.web.fetch = {
+      ...(prev.domains || doms.length > 0 ? { domains: Array.from(new Set([...(prev.domains ?? []), ...doms])) } : {}),
+      ...(prev.methods || meths.length > 0 ? { methods: Array.from(new Set([...(prev.methods ?? []), ...meths])) } : {}),
+    };
+  }
+  const envVars = (parsed.multi.env ?? [])
+    .flatMap((s) => s.split(","))
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (envVars.length > 0) {
+    grant.env = Array.from(new Set([...(grant.env ?? []), ...envVars]));
+  }
+  for (const s of parsed.multi.shell ?? []) {
+    const [depP, hostP] = parsePair(s);
+    grant.shell = grant.shell ?? {};
+    grant.shell[depP] = hostP;
+  }
+  for (const t of parsed.multi.tool ?? []) {
+    grant.tools = Array.from(new Set([...(grant.tools ?? []), t.trim()]));
+  }
+  for (const m of parsed.multi.mcp ?? []) {
+    const dot = m.indexOf(".");
+    if (dot === -1) throw new Error(`Invalid --mcp value '${m}'; expected '<server>.<tool>'`);
+    const srv = m.slice(0, dot).trim();
+    const tool = m.slice(dot + 1).trim();
+    grant.mcp = grant.mcp ?? {};
+    grant.mcp[srv] = Array.from(new Set([...(grant.mcp[srv] ?? []), tool]));
+  }
+
+  const updatedText = upsertDependencyGrantInToml(beforeText, depSpec, grant);
+  const updatedManifest = parsePackageManifestText(updatedText, manifestPath);
+  const audit = await auditProjectDependencies(projectDir, updatedManifest, {
+    registry: parsed.values.registry,
+  });
+
+  fs.writeFileSync(manifestPath, updatedText, "utf8");
+  const lockPath = path.join(projectDir, "spl.lock");
+  fs.writeFileSync(lockPath, serializeLockfile(audit.lock), "utf8");
+
+  if (!parsed.bools.quiet) {
+    const auditedDep = audit.audited.get(depName);
+    const capBadge = auditedDep?.pure
+      ? c.green("[pure — 0 capabilities]")
+      : c.yellow(`[${auditedDep?.capabilities.join(", ") ?? ""}]`);
+    console.log(`${c.green("✓")} Updated grants for ${c.cyan(depName)} ${capBadge}`);
+    console.log(
+      c.dim(
+        `  Updated ${formatDisplayPath(manifestPath)} and ${formatDisplayPath(lockPath)} (lock_sha256: ${audit.lockSha256.slice(0, 12)}...)`
+      )
+    );
+  }
+}
+
 async function cmdRemove(rawArgs: string[]): Promise<void> {
   const parsed = parseFlags(rawArgs, [
     { name: "manifest", short: "c", aliases: ["catalog"], takesValue: true },
@@ -2478,6 +2768,8 @@ async function main(): Promise<void> {
       return cmdImport(rest);
     case "add":
       return cmdAdd(rest);
+    case "grant":
+      return cmdGrant(rest);
     case "remove":
       return cmdRemove(rest);
     case "install":
@@ -2502,6 +2794,7 @@ async function main(): Promise<void> {
         "replay",
         "import",
         "add",
+        "grant",
         "remove",
         "install",
         "update",

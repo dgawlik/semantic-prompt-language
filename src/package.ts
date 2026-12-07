@@ -1069,52 +1069,206 @@ export async function resolveDependencies(
 }
 
 /**
- * Adds or updates a dependency entry inside an `spl.toml` file text.
+ * Adds or updates a dependency entry inside a `spl.toml` / `catalog.toml` text using
+ * a standard `[dependencies.<name>]` table header (never an inline table), so
+ * `[dependencies.<name>.grant.*]` sub-tables can always be added without TOML 1.0 errors.
  */
 export function upsertDependencyInToml(tomlText: string, spec: DependencySpec): string {
-  let valueExpr: string;
+  const sourceLines: string[] = [];
   if (spec.path) {
-    valueExpr = `{ path = ${escapeJsonString(spec.path)} }`;
+    sourceLines.push(`path = ${escapeJsonString(spec.path)}`);
   } else if (spec.git) {
-    const parts = [`git = ${escapeJsonString(spec.git)}`];
-    if (spec.tag) parts.push(`tag = ${escapeJsonString(spec.tag)}`);
-    if (spec.rev) parts.push(`rev = ${escapeJsonString(spec.rev)}`);
-    if (spec.branch) parts.push(`branch = ${escapeJsonString(spec.branch)}`);
-    valueExpr = `{ ${parts.join(", ")} }`;
-  } else if (spec.registry) {
-    valueExpr = `{ version = ${escapeJsonString(spec.version ?? "0.1.0")}, registry = ${escapeJsonString(spec.registry)} }`;
+    sourceLines.push(`git = ${escapeJsonString(spec.git)}`);
+    if (spec.tag) sourceLines.push(`tag = ${escapeJsonString(spec.tag)}`);
+    if (spec.rev) sourceLines.push(`rev = ${escapeJsonString(spec.rev)}`);
+    if (spec.branch) sourceLines.push(`branch = ${escapeJsonString(spec.branch)}`);
   } else {
-    valueExpr = escapeJsonString(spec.version ?? "0.1.0");
+    sourceLines.push(`version = ${escapeJsonString(spec.version ?? "0.1.0")}`);
+    if (spec.registry) sourceLines.push(`registry = ${escapeJsonString(spec.registry)}`);
   }
 
-  const entryLine = `${spec.name} = ${valueExpr}`;
   const lines = tomlText.replace(/\r\n/g, "\n").split("\n");
-  const depHeaderIdx = lines.findIndex((l) => /^\s*\[dependencies\]\s*(#.*)?$/.test(l));
+  const escaped = spec.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const tableHeaderRx = new RegExp(`^\\s*\\[dependencies\\.${escaped}\\]\\s*(#.*)?$`);
+  const inlineKeyRx = new RegExp(`^\\s*${escaped}\\s*=`);
 
-  if (depHeaderIdx === -1) {
-    const trimmed = tomlText.trimEnd();
-    return `${trimmed}\n\n[dependencies]\n${entryLine}\n`;
+  // 1. Strip any legacy inline `name = ...` under `[dependencies]` so we don't duplicate
+  const cleaned: string[] = [];
+  let inBareDeps = false;
+  for (const line of lines) {
+    if (/^\s*\[/.test(line)) {
+      inBareDeps = /^\s*\[dependencies\]\s*(#.*)?$/.test(line);
+      cleaned.push(line);
+      continue;
+    }
+    if (inBareDeps && inlineKeyRx.test(line)) {
+      continue;
+    }
+    cleaned.push(line);
   }
 
-  // Find end of [dependencies] section
-  let sectionEnd = lines.length;
-  for (let i = depHeaderIdx + 1; i < lines.length; i++) {
-    if (/^\s*\[/.test(lines[i])) {
-      sectionEnd = i;
-      break;
+  // 2. If `[dependencies.<name>]` already exists, update its source fields in place
+  const existingIdx = cleaned.findIndex((l) => tableHeaderRx.test(l));
+  if (existingIdx !== -1) {
+    let secEnd = cleaned.length;
+    for (let i = existingIdx + 1; i < cleaned.length; i++) {
+      if (/^\s*\[/.test(cleaned[i])) {
+        secEnd = i;
+        break;
+      }
+    }
+    const keptExtra: string[] = [];
+    for (let i = existingIdx + 1; i < secEnd; i++) {
+      const l = cleaned[i];
+      if (/^\s*(path|git|tag|rev|branch|version|registry)\s*=/.test(l)) continue;
+      if (l.trim() === "" && i === secEnd - 1) continue;
+      keptExtra.push(l);
+    }
+    const replacement = [
+      `[dependencies.${spec.name}]`,
+      ...sourceLines,
+      ...keptExtra,
+      ...(secEnd < cleaned.length ? [""] : []),
+    ];
+    cleaned.splice(existingIdx, secEnd - existingIdx, ...replacement);
+    return cleaned.join("\n").replace(/\n*$/, "\n");
+  }
+
+  // 3. Otherwise append a fresh `[dependencies.<name>]` table
+  const base = cleaned.join("\n").trimEnd();
+  return `${base}${base ? "\n\n" : ""}[dependencies.${spec.name}]\n${sourceLines.join("\n")}\n`;
+}
+
+/**
+ * Serializes and replaces `[dependencies.<depName>.grant*]` tables inside a manifest
+ * (automatically upgrading any inline `depName = { ... }` entry to `[dependencies.<depName>]`).
+ */
+export function upsertDependencyGrantInToml(
+  tomlText: string,
+  spec: DependencySpec,
+  grant: DependencyGrant
+): string {
+  // First ensure `[dependencies.<name>]` is a table header (not an inline table)
+  let updated = upsertDependencyInToml(tomlText, spec);
+
+  // Strip any existing `[dependencies.<name>.grant...]` sub-tables
+  const escaped = spec.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const grantHeaderRx = new RegExp(`^\\s*\\[dependencies\\.${escaped}\\.grant(\\.|\\])`);
+  const lines = updated.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let skipping = false;
+  for (const line of lines) {
+    if (/^\s*\[/.test(line)) {
+      if (grantHeaderRx.test(line)) {
+        skipping = true;
+        continue;
+      }
+      skipping = false;
+    }
+    if (!skipping) out.push(line);
+  }
+
+  const grantBlocks: string[] = [];
+
+  if (grant.models && Object.keys(grant.models).length > 0) {
+    grantBlocks.push(
+      [
+        `[dependencies.${spec.name}.grant.models]`,
+        ...sortKeysCodePoint(Object.keys(grant.models)).map(
+          (k) => `${k} = ${escapeJsonString(grant.models![k])}`
+        ),
+      ].join("\n")
+    );
+  }
+
+  if (grant.decisions && Object.keys(grant.decisions).length > 0) {
+    grantBlocks.push(
+      [
+        `[dependencies.${spec.name}.grant.decisions]`,
+        ...sortKeysCodePoint(Object.keys(grant.decisions)).map(
+          (k) => `${k} = ${escapeJsonString(grant.decisions![k])}`
+        ),
+      ].join("\n")
+    );
+  }
+
+  if (grant.fs && Object.keys(grant.fs).length > 0) {
+    const fsLines = [`[dependencies.${spec.name}.grant.fs]`];
+    for (const depRoot of sortKeysCodePoint(Object.keys(grant.fs))) {
+      const fg = grant.fs[depRoot];
+      const permsToml = `[${fg.permissions.map(escapeJsonString).join(", ")}]`;
+      if (fg.hostRoot === depRoot) {
+        fsLines.push(`${depRoot} = ${permsToml}`);
+      } else {
+        fsLines.push(`${depRoot} = { root = ${escapeJsonString(fg.hostRoot)}, permissions = ${permsToml} }`);
+      }
+    }
+    grantBlocks.push(fsLines.join("\n"));
+  }
+
+  if (grant.web?.search !== undefined && grant.web.search !== false) {
+    grantBlocks.push(
+      [
+        `[dependencies.${spec.name}.grant.web]`,
+        `search = ${typeof grant.web.search === "number" ? grant.web.search : "true"}`,
+      ].join("\n")
+    );
+  }
+
+  if (grant.web?.fetch) {
+    const f = grant.web.fetch;
+    if (f === true) {
+      grantBlocks.push(`[dependencies.${spec.name}.grant.web.fetch]\ndomains = ["*"]`);
+    } else if (Array.isArray(f)) {
+      grantBlocks.push(
+        `[dependencies.${spec.name}.grant.web.fetch]\ndomains = [${f.map(escapeJsonString).join(", ")}]`
+      );
+    } else {
+      const wfLines = [`[dependencies.${spec.name}.grant.web.fetch]`];
+      if (f.domains && f.domains.length > 0) {
+        wfLines.push(`domains = [${f.domains.map(escapeJsonString).join(", ")}]`);
+      }
+      if (f.methods && f.methods.length > 0) {
+        wfLines.push(`methods = [${f.methods.map(escapeJsonString).join(", ")}]`);
+      }
+      if (wfLines.length > 1) grantBlocks.push(wfLines.join("\n"));
     }
   }
 
-  const keyRx = new RegExp(`^\\s*${spec.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*=`);
-  for (let i = depHeaderIdx + 1; i < sectionEnd; i++) {
-    if (keyRx.test(lines[i])) {
-      lines[i] = entryLine;
-      return lines.join("\n").replace(/\n*$/, "\n");
-    }
+  if (grant.env && grant.env.length > 0) {
+    grantBlocks.push(
+      `[dependencies.${spec.name}.grant.env]\nallow = [${grant.env.map(escapeJsonString).join(", ")}]`
+    );
   }
 
-  lines.splice(sectionEnd, 0, entryLine);
-  return lines.join("\n").replace(/\n*$/, "\n");
+  if (grant.shell && Object.keys(grant.shell).length > 0) {
+    grantBlocks.push(
+      [
+        `[dependencies.${spec.name}.grant.shell]`,
+        ...sortKeysCodePoint(Object.keys(grant.shell)).map(
+          (k) => `${k} = ${escapeJsonString(grant.shell![k])}`
+        ),
+      ].join("\n")
+    );
+  }
+
+  if (grant.tools && grant.tools.length > 0) {
+    grantBlocks.push(
+      `[dependencies.${spec.name}.grant]\ntools = [${grant.tools.map(escapeJsonString).join(", ")}]`
+    );
+  }
+
+  if (grant.mcp && Object.keys(grant.mcp).length > 0) {
+    const mcpLines = [`[dependencies.${spec.name}.grant.mcp]`];
+    for (const srv of sortKeysCodePoint(Object.keys(grant.mcp))) {
+      mcpLines.push(`${srv} = [${grant.mcp[srv].map(escapeJsonString).join(", ")}]`);
+    }
+    grantBlocks.push(mcpLines.join("\n"));
+  }
+
+  updated = out.join("\n").trimEnd();
+  if (grantBlocks.length === 0) return `${updated}\n`;
+  return `${updated}\n\n${grantBlocks.join("\n\n")}\n`;
 }
 
 /**

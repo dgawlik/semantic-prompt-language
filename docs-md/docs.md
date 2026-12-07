@@ -659,26 +659,30 @@ const result = await evaluate({ id: "1", amount_cents: 5000 });
 
 **Running Python output** *(always import as a package from `dist/py` or install via `pip install -e dist/py` — do **not** run `python <pkg>/workflow.py` directly because modules use relative imports `from ._spl_runtime import ...`)*:
 ```bash
-# From dist/py:
-python -c "import asyncio, my_pkg; print(asyncio.run(my_pkg.evaluate({'id': '1', 'amount_cents': 5000})))"
+# From dist/py (via emitted __main__.py CLI entrypoint, or pip install -e dist/py):
+python -m my_pkg evaluate --args '{"id": "1", "amount_cents": 5000}'
+
+# Or from dist/ts (after npm run build):
+node dist/cli.js evaluate '{"id": "1", "amount_cents": 5000}'
 ```
 
 ---
 
 ## 6. Command Line
 
-All CLI commands live in `src/cli.ts`. When `-c` is omitted, manifests are auto-discovered in order: `spl.toml` → `catalog.toml` → `catalog.json`.
+All CLI commands live in `src/cli.ts`. When `-c` is omitted, manifests are auto-discovered nearest to the target `.spl` file (walking up parent directories, then `cwd`) in order: `spl.toml` → `catalog.toml` → `catalog.json`.
 
 | Command | Purpose & Key Flags |
 |---|---|
-| `spl init [dir] [--force]` | Scaffolds a starter self-contained `catalog.toml` (`gpt-6-luna` default model/decision profile + embedded `[workflow]`). |
+| `spl init [dir] [--lib [-n pkg]] [--force]` | Scaffolds a starter self-contained `catalog.toml` (`gpt-6-luna` default + embedded `[workflow]`), or a library package (`spl.toml` + `src/<pkg>.spl`) with `--lib`. |
 | `spl translate [file\|-] [-c cat.toml] [-m model] [--temperature n] [--max-attempts 3] [-o out.spl] [--no-stream] [--json]` | Translates `[workflow].prompt` (or prose file) via catalog- & dependency-locked Lark CFG with compile-repair loop. |
 | `spl inspect <file.spl> [-c cat.toml] [--json]` | Prints `source_sha256`, `catalog_sha256`, `lock_sha256`, required capabilities, inputs, state, and exported functions. |
 | `spl check <file.spl\|-> [-c cat.toml] [-q]` | Parses, links dependencies, audits capabilities, and type-checks without executing. |
 | `spl run <file.spl\|cat.toml\|prose.txt> [cat.toml] [options]` | Executes `.spl` in the AST interpreter. If a named module is run without `--fn`, opens an **interactive function picker** with default values and JSON/plain/`@file` argument prompts. Key flags: `--fn <name>`, `-i <inputs.json>`, `--arg k=v\|@file`, `-s <state.json>`, `--commit-state`, `--mount root=dir`, `--js-tools mod.mjs`, `--mcp-config mcp.json`, `--mcp-module mod.mjs`, `--wal wal.jsonl`, `--trace-out trace.json`, `--json`, `--result-only`. |
 | `spl replay <file.spl> [-c cat.toml] -t <trace.json> [--strict] [--wal wal.jsonl]` | Strictly verifies a recorded trace offline (0 live calls) or resumes a crashed run from a WAL. |
 | `spl import <spec.yml\|json\|url> [-n pkg] [-o dir] [--base-url url] [-c cat.toml] [--no-add] [--json]` | Generates a typed SPL package from an OpenAPI 3.x spec and wires `[web.fetch]`, `[dependencies.<pkg>]`, `[dependencies.<pkg>.grant.web.fetch]`, and `spl.lock`. |
-| `spl add <name[@ver]> [--path dir \| --git url [--tag\|--rev\|--branch] \| --registry dir\|url] [-c cat.toml]` | Adds a dependency (default pure), runs capability audit, and updates `spl.lock`. |
+| `spl add <name[@ver]> [--path dir \| --git url [--tag\|--rev\|--branch] \| --registry dir\|url] [-c cat.toml]` | Adds a `[dependencies.<name>]` table (default pure), runs capability audit, and updates `spl.lock`. |
+| `spl grant <dep> [--from-manifest \| --model dep=host \| --decision dep=host \| --fs root=read \| --web-search \| --web-fetch-domain d \| --web-fetch-method M \| --env VAR \| --shell p \| --tool t \| --mcp srv.tool]` | Grants attenuated host capabilities to `<dep>` (auto-upgrading inline entries), verifies with `spl audit`, and updates `spl.lock`. |
 | `spl remove <name> [-c cat.toml]` | Removes a dependency and its `.grant` tables and updates `spl.lock`. |
 | `spl install [--frozen] [--registry dir\|url] [-c cat.toml]` | Fetches, caches, audits capabilities, and verifies/writes `spl.lock` (`--frozen` fails on any missing/mismatched SHA-256 in CI). |
 | `spl update [name] [--registry dir\|url] [-c cat.toml]` | Re-resolves dependencies, re-audits capabilities, and refreshes `spl.lock`. |
