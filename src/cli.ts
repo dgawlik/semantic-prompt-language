@@ -258,7 +258,7 @@ function printCommandHelp(cmd: string): void {
       "",
       c.bold("OPTIONS"),
       "  -c, --catalog <file>       Master Signature Catalog / manifest TOML (auto-discovered for sidecar .toml)",
-      "  -m, --model <id>           OpenAI model ID (default: workflow.model, $SPL_MODEL, catalog default, or gpt-5)",
+      "  -m, --model <id>           OpenAI model ID (default: workflow.model, $SPL_MODEL, catalog default, or gpt-6-luna)",
       "  -o, --out <file.spl>       Output .spl path (overrides workflow.output; sidecar .toml defaults to <stem>.spl)",
       "      --max-attempts <n>     Max check-repair attempts (default: workflow.max_attempts or 3)",
       "      --temperature <n>      Explicit temperature (omitted by default for reasoning models)",
@@ -268,7 +268,7 @@ function printCommandHelp(cmd: string): void {
       "",
       c.bold("EXAMPLES"),
       "  spl translate examples/recipe/catalog.toml",
-      "  spl translate workflow.txt -c catalog.toml -m gpt-5 -o workflow.spl",
+      "  spl translate workflow.txt -c catalog.toml -m gpt-6-luna -o workflow.spl",
     ],
     refactor: [
       `${c.bold("spl refactor")} <file.spl> --fn <name> "<instruction>" [options]`,
@@ -285,7 +285,7 @@ function printCommandHelp(cmd: string): void {
       "  -f, --fn <name>              Target function name (AI mode & move)",
       "      --to <dst.spl>           Destination module file (move)",
       "  -c, --catalog <file>         Master manifest / catalog TOML (auto-discovered walking up)",
-      "  -m, --model <id>             OpenAI model ID for AI refactor (default: $SPL_MODEL, catalog default, or gpt-5)",
+      "  -m, --model <id>             OpenAI model ID for AI refactor (default: $SPL_MODEL, catalog default, or gpt-6-luna)",
       "      --allow-signature-change Allow AI refactor to change target fn signature (default: preserve)",
       "      --allow-new-capabilities Allow AI refactor to use capabilities not previously used by target fn",
       "      --max-attempts <n>       Max compile/invariant repair attempts (default: 3)",
@@ -730,7 +730,7 @@ function resolveTranslatorModel(
   flagModel: string | undefined,
   catalog: ReturnType<typeof createEmptyCatalog>
 ): string {
-  return flagModel ?? process.env.SPL_MODEL ?? catalog.models.default?.model ?? "gpt-5";
+  return flagModel ?? process.env.SPL_MODEL ?? catalog.models.default?.model ?? "gpt-6-luna";
 }
 
 function resolveAtFilePath(rawRef: string, baseDirs: string[]): string {
@@ -3644,7 +3644,7 @@ async function cmdRefactor(args: string[]): Promise<void> {
     parsed.values.model ??
     process.env.SPL_MODEL ??
     resolved.catalog.models.default?.model ??
-    "gpt-5";
+    "gpt-6-luna";
 
   // Pre-build context & verify baseline compiles BEFORE checking OPENAI_API_KEY
   const ctx = prepareAiRefactorContext(graph, absFile, fnName);

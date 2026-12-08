@@ -829,7 +829,7 @@ export async function refactorFunctionWithAi(opts: RefactorAiOptions): Promise<R
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes("Invalid value: 'custom'") || msg.includes("custom")) {
         throw new Error(
-          `Model '${opts.model}' does not support OpenAI Lark CFG custom tools (${msg}). Use a GPT-5/GPT-6 model (e.g. -m gpt-5).`
+          `Model '${opts.model}' does not support OpenAI Lark CFG custom tools (${msg}). Use a GPT-5/GPT-6 model (e.g. -m gpt-6-luna).`
         );
       }
       throw err;

@@ -1,5 +1,5 @@
 module package_to_import;
 
 pub fn double(x: Int) -> Int {
-  return x * 2;
+  return x * 3;
 }

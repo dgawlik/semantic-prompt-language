@@ -169,7 +169,7 @@ function buildParamsArgRules(rulePrefix: string, schema: JsonSchema): { argRef: 
   if (keys.length === 0) {
     return {
       argRef: rulePrefix,
-      rules: [`${rulePrefix}: "#{" "}" | IDENT`],
+      rules: [`${rulePrefix}: "#{" "}" | ident`],
     };
   }
   const entryRule = `${rulePrefix}_entry`;
@@ -186,7 +186,7 @@ function buildParamsArgRules(rulePrefix: string, schema: JsonSchema): { argRef: 
   return {
     argRef: rulePrefix,
     rules: [
-      `${rulePrefix}: "#{" (${entryRule} ("," ${entryRule})* ","?)? "}" | IDENT`,
+      `${rulePrefix}: "#{" (${entryRule} ("," ${entryRule})* ","?)? "}" | ident`,
       `${entryRule}: ${entryAlts.join(" | ")}`,
     ],
   };
@@ -229,12 +229,10 @@ export interface BuildLarkGrammarOptions {
  * - Catalog-locked effect rules, strict `model.ask[T]` schemas, and `use` imports
  */
 export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): string {
-  const identRegex = buildIdentExcludingRegex(LOWER_RESERVED_IDENT_WORDS, "lower");
-  const typeIdentRegex = buildIdentExcludingRegex(TYPE_KEYWORD_ROOTS, "upper");
-
   const effectAlts: string[] = [];
   const effectRules: string[] = [];
   const allowSysHttpReq = !opts.catalog || opts.catalog.web.fetch.enabled;
+  let needsStrictTypeRules = !opts.catalog;
 
   if (!opts.catalog) {
     effectAlts.push(
@@ -248,20 +246,20 @@ export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): strin
       "eff_mcp_tool"
     );
     effectRules.push(
-      'eff_ask: "model" "." "ask" "[" strict_type_expr "]" "(" STRING "," expr ("," ask_opts)? ")"',
+      'eff_ask: "model" "." "ask" "[" strict_type_expr "]" "(" str_lit "," expr ("," ask_opts)? ")"',
       ...buildOptsRules("ask_opts", ["system", "input"]),
-      'eff_decide: "model" "." "decide" "(" STRING "," expr "," decide_options ("," decide_opts)? ")"',
-      'decide_options: "[" STRING ("," STRING)+ ","? "]"',
+      'eff_decide: "model" "." "decide" "(" str_lit "," expr "," decide_options ("," decide_opts)? ")"',
+      'decide_options: "[" str_lit ("," str_lit)+ ","? "]"',
       ...buildOptsRules("decide_opts", ["min_confidence", "system", "context"]),
       'eff_web_search: "web" "." "search" "(" expr ("," web_search_opts)? ")"',
       ...buildOptsRules("web_search_opts", ["max_results", "domain"]),
       'eff_web_fetch: "web" "." "fetch" "(" expr ("," web_fetch_opts)? ")"',
       ...buildOptsRules("web_fetch_opts", ["method", "headers", "body"]),
-      'eff_fs: "fs" "." ("read" | "exists" | "list" | "stat" | "walk") "(" STRING "," expr ")"',
-      '      | "fs" "." ("write" | "append") "(" STRING "," expr "," expr ")"',
-      'eff_shell: "shell" "." "run" "(" STRING "," expr ")"',
-      'eff_js_tool: "tool" "." FIELD_IDENT "(" expr ")"',
-      'eff_mcp_tool: "mcp" "." FIELD_IDENT "." FIELD_IDENT "(" expr ")"'
+      'eff_fs: "fs" "." ("read" | "exists" | "list" | "stat" | "walk") "(" str_lit "," expr ")"',
+      '      | "fs" "." ("write" | "append") "(" str_lit "," expr "," expr ")"',
+      'eff_shell: "shell" "." "run" "(" str_lit "," expr ")"',
+      'eff_js_tool: "tool" "." field_ident "(" expr ")"',
+      'eff_mcp_tool: "mcp" "." field_ident "." field_ident "(" expr ")"'
     );
   } else {
     const cat = opts.catalog;
@@ -275,6 +273,7 @@ export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): strin
     }
     const askAlts: string[] = [];
     if (strictModels.length > 0) {
+      needsStrictTypeRules = true;
       const profRule = strictModels.map(larkQuotedSplString).join(" | ");
       askAlts.push(`"model" "." "ask" "[" strict_type_expr "]" "(" (${profRule}) "," expr ("," ask_opts)? ")"`);
     }
@@ -293,7 +292,7 @@ export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): strin
       const profRule = decisionProfiles.map(larkQuotedSplString).join(" | ");
       effectRules.push(
         `eff_decide: "model" "." "decide" "(" (${profRule}) "," expr "," decide_options ("," decide_opts)? ")"`,
-        'decide_options: "[" STRING ("," STRING)+ ","? "]"',
+        'decide_options: "[" str_lit ("," str_lit)+ ","? "]"',
         ...buildOptsRules("decide_opts", ["min_confidence", "system", "context"])
       );
     }
@@ -389,8 +388,10 @@ export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): strin
     ? '"now_ms" | "iso_date" | "date_add_days" | "sleep_ms" | "env" | "log" | "http_req"'
     : '"now_ms" | "iso_date" | "date_add_days" | "sleep_ms" | "env" | "log"';
 
-  const genericUseRule =
-    'use_decl: "use" IDENT ("::" IDENT)? "::" ("{" (IDENT | TYPE_IDENT) ("," (IDENT | TYPE_IDENT))* ","? "}" | IDENT | TYPE_IDENT) ";"';
+  const genericUseRule = [
+    'use_decl: "use" ident ("::" ident)? "::" ("{" use_sym ("," use_sym)* ","? "}" | use_sym) ";"',
+    "use_sym: ident | type_ident",
+  ].join("\n");
 
   let useRuleSection = genericUseRule;
   if (opts.importedModules && Object.keys(opts.importedModules).length > 0) {
@@ -417,81 +418,85 @@ export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): strin
     opts.fragmentMode === "fn_refactor"
       ? `program: type_decl* (fn_decl | main_fn_decl)+
 
-type_decl: "pub"? "type" TYPE_IDENT "=" type_expr ";"
-fn_decl: "pub"? "async"? "fn" IDENT "(" param_list? ")" "->" type_expr block
+type_decl: "pub"? "type" type_ident "=" type_expr ";"
+fn_decl: "pub"? "async"? "fn" ident "(" param_list? ")" "->" type_expr block
 main_fn_decl: "async"? "fn" "main" "(" ")" "->" type_expr block`
       : opts.moduleOnly
         ? `program: module_decl ${allowUseInModule ? "use_decl* " : ""}module_header_decl* fn_decl+
 
-module_decl: "module" IDENT ";"
+module_decl: "module" ident ";"
 ${allowUseInModule ? useRuleSection + "\n" : ""}module_header_decl: type_decl | state_decl
 
-type_decl: "pub"? "type" TYPE_IDENT "=" type_expr ";"
-state_decl: "state" IDENT ":" type_expr "=" expr ";"
-fn_decl: "pub"? "async"? "fn" IDENT "(" param_list? ")" "->" type_expr block`
+type_decl: "pub"? "type" type_ident "=" type_expr ";"
+state_decl: "state" ident ":" type_expr "=" expr ";"
+fn_decl: "pub"? "async"? "fn" ident "(" param_list? ")" "->" type_expr block`
         : `program: module_decl use_decl* header_decl* fn_decl+
        | use_decl* header_decl* (fn_decl* main_fn_decl | stmt+)
 
-module_decl: "module" IDENT ";"
+module_decl: "module" ident ";"
 ${useRuleSection}
 header_decl: type_decl | input_decl | state_decl
 
-type_decl: "pub"? "type" TYPE_IDENT "=" type_expr ";"
-input_decl: "input" IDENT ":" type_expr ("=" expr)? ";"
-state_decl: "state" IDENT ":" type_expr "=" expr ";"
-fn_decl: "pub"? "async"? "fn" IDENT "(" param_list? ")" "->" type_expr block
+type_decl: "pub"? "type" type_ident "=" type_expr ";"
+input_decl: "input" ident ":" type_expr ("=" expr)? ";"
+state_decl: "state" ident ":" type_expr "=" expr ";"
+fn_decl: "pub"? "async"? "fn" ident "(" param_list? ")" "->" type_expr block
 main_fn_decl: "async"? "fn" "main" "(" ")" "->" type_expr block`;
+
+  const strictTypeSection = needsStrictTypeRules
+    ? `strict_type_expr: str_union_type | strict_base_type "?"?
+strict_base_type: "Null" | "Bool" | "Int" | "Float" | "Str"
+                | "List" "[" strict_type_expr "]"
+                | "{" strict_field_type_list? "}"
+                | type_ident
+strict_field_type_list: strict_field_type ("," strict_field_type)* ","?
+strict_field_type: field_ident ":" strict_type_expr
+
+`
+    : "";
 
   return `start: program
 
 ${programHeaderSection}
 
 param_list: param ("," param)*
-param: IDENT ":" type_expr
+param: ident ":" type_expr
 
 type_expr: str_union_type | union_or_nullable_type
-str_union_type: STRING ("|" STRING)+ "?"?
+str_union_type: str_lit ("|" str_lit)+ "?"?
 union_or_nullable_type: record_or_named_type ("|" record_or_named_type)+ "?"?
                       | nullable_type
-record_or_named_type: "{" field_type_list? "}" | TYPE_IDENT
+record_or_named_type: "{" field_type_list? "}" | type_ident
 nullable_type: base_type "?"?
 base_type: "Null" | "Bool" | "Int" | "Float" | "Str" | "Json" | "Void" | "Error"
          | "List" "[" type_expr "]"
          | "Map" "[" "Str" "," type_expr "]"
          | "{" field_type_list? "}"
-         | TYPE_IDENT
+         | type_ident
 field_type_list: field_type ("," field_type)* ","?
-field_type: FIELD_IDENT "?"? ":" field_value_type
-field_value_type: STRING ("|" STRING)* "?"? | union_or_nullable_type
+field_type: field_ident "?"? ":" field_value_type
+field_value_type: str_lit ("|" str_lit)* "?"? | union_or_nullable_type
 
-strict_type_expr: str_union_type | strict_base_type "?"?
-strict_base_type: "Null" | "Bool" | "Int" | "Float" | "Str"
-                | "List" "[" strict_type_expr "]"
-                | "{" strict_field_type_list? "}"
-                | TYPE_IDENT
-strict_field_type_list: strict_field_type ("," strict_field_type)* ","?
-strict_field_type: FIELD_IDENT ":" strict_type_expr
+${strictTypeSection}block: "{" stmt* "}"
 
-block: "{" stmt* "}"
-
-stmt: "let" "mut"? IDENT (":" type_expr)? "=" expr ";"
+stmt: "let" "mut"? ident (":" type_expr)? "=" expr ";"
     | lvalue "=" expr ";"
     | if_stmt
     | switch_stmt
     | "loop" block
-    | "for" IDENT "in" expr block
-    | "try" block "catch" IDENT block
+    | "for" ident "in" expr block
+    | "try" block "catch" ident block
     | "return" expr? ";"
     | "break" ";"
     | "continue" ";"
     | expr ";"
 
-lvalue: IDENT ("." FIELD_IDENT | "[" expr "]")*
+lvalue: ident ("." field_ident | "[" expr "]")*
 if_stmt: "if" expr block ("else" (if_stmt | block))?
 switch_stmt: "switch" expr "{" switch_case* switch_default? "}"
 switch_case: "case" case_lit ("," case_lit)* ":" block
 switch_default: "default" ":" block
-case_lit: STRING | INT | "true" | "false"
+case_lit: str_lit | INT | "true" | "false"
 
 expr: pipe_expr
 pipe_expr: bin_expr ("|>" pipe_target)*
@@ -501,11 +506,11 @@ unary_expr: ("await" | "try" "?" | UNARY_OP) unary_expr
           | postfix_expr ("as" nullable_type)?
 
 postfix_expr: primary postfix_op*
-postfix_op: "." FIELD_IDENT | "?." FIELD_IDENT | "[" expr "]" | "?.[" expr "]"
+postfix_op: "." field_ident | "?." field_ident | "[" expr "]" | "?.[" expr "]"
 
 arg_list: expr ("," expr)* ","?
-lambda1: "(" IDENT ")" "=>" expr
-lambda2: "(" IDENT "," IDENT ")" "=>" expr
+lambda1: "(" ident ")" "=>" expr
+lambda2: "(" ident "," ident ")" "=>" expr
 
 primary: literal
 ${primaryEffectLine}       | builtin_call
@@ -514,52 +519,62 @@ ${primaryEffectLine}       | builtin_call
        | template_str
        | list_lit
        | record_lit
-       | IDENT
+       | ident
        | "(" expr ")"
 
-fn_call: IDENT "(" arg_list? ")"
+fn_call: ident "(" arg_list? ")"
 typed_empty_ctor: "List" "[" type_expr "]" "(" ")"
                 | "Map" "[" ("Str" ",")? type_expr "]" "(" ")"
 
-builtin_call: "seq" "." ("map" | "filter" | "flat_map" | "sort_by" | "group_by" | "find") "(" expr "," lambda1 ")"
+seq_hof: "map" | "filter" | "flat_map" | "sort_by" | "group_by" | "find"
+seq_op: "slice" | "concat" | "len" | "unique"
+rec_op: "keys" | "values" | "entries" | "get" | "del" | "has" | "merge" | "set"
+str_op: "trim" | "lower" | "upper" | "len" | "split" | "join" | "match" | "contains" | "starts_with" | "ends_with" | "slice" | "replace" | "fmt" | "base64_encode" | "base64_decode" | "url_encode" | "parse_float" | "parse_int"
+json_op: "stringify" | "parse" | "strip_nulls"
+math_op: "abs" | "floor" | "ceil" | "round" | "min" | "max" | "pow" | "clamp"
+
+builtin_call: "seq" "." seq_hof "(" expr "," lambda1 ")"
             | "seq" "." "reduce" "(" expr "," expr "," lambda2 ")"
-            | "seq" "." ("slice" | "concat" | "len" | "unique") "(" arg_list ")"
-            | "rec" "." ("keys" | "values" | "entries" | "get" | "del" | "has" | "merge" | "set") "(" arg_list ")"
-            | "str" "." ("trim" | "lower" | "upper" | "len" | "split" | "join" | "match" | "contains" | "starts_with" | "ends_with" | "slice" | "replace" | "fmt" | "base64_encode" | "base64_decode" | "url_encode" | "parse_float" | "parse_int") "(" arg_list ")"
-            | "json" "." ("stringify" | "parse" | "strip_nulls") "(" expr ")"
-            | "math" "." ("abs" | "floor" | "ceil" | "round" | "min" | "max" | "pow" | "clamp") "(" arg_list ")"
+            | "seq" "." seq_op "(" arg_list ")"
+            | "rec" "." rec_op "(" arg_list ")"
+            | "str" "." str_op "(" arg_list ")"
+            | "json" "." json_op "(" expr ")"
+            | "math" "." math_op "(" arg_list ")"
             | "sys" "." (${sysOps}) "(" arg_list? ")"
 
-pipe_builtin_call: "seq" "." ("map" | "filter" | "flat_map" | "sort_by" | "group_by" | "find") "(" lambda1 ")"
+pipe_builtin_call: "seq" "." seq_hof "(" lambda1 ")"
                  | "seq" "." "reduce" "(" expr "," lambda2 ")"
-                 | "seq" "." ("slice" | "concat" | "len" | "unique") "(" arg_list? ")"
-                 | "rec" "." ("keys" | "values" | "entries" | "get" | "del" | "has" | "merge" | "set") "(" arg_list? ")"
-                 | "str" "." ("trim" | "lower" | "upper" | "len" | "split" | "join" | "match" | "contains" | "starts_with" | "ends_with" | "slice" | "replace" | "base64_encode" | "base64_decode" | "url_encode" | "parse_float" | "parse_int") "(" arg_list? ")"
-                 | "json" "." ("stringify" | "parse" | "strip_nulls") "(" ")"
-                 | "math" "." ("abs" | "floor" | "ceil" | "round" | "min" | "max" | "pow" | "clamp") "(" arg_list? ")"
+                 | "seq" "." seq_op "(" arg_list? ")"
+                 | "rec" "." rec_op "(" arg_list? ")"
+                 | "str" "." str_op "(" arg_list? ")"
+                 | "json" "." json_op "(" ")"
+                 | "math" "." math_op "(" arg_list? ")"
 
-${effectSection}literal: "null" | "true" | "false" | FLOAT | INT | STRING
+${effectSection}literal: "null" | "true" | "false" | FLOAT | INT | str_lit
 list_lit: "[" arg_list? "]"
 record_lit: "#{" record_entry_list? "}"
 record_entry_list: record_entry ("," record_entry)* ","?
-record_entry: "..." expr | (FIELD_IDENT | STRING) ":" expr | IDENT
+record_entry: "..." expr | field_ident ":" expr | str_lit ":" expr | ident
 
-template_str: TEMPLATE_NO_SUB
-            | TEMPLATE_HEAD expr (TEMPLATE_MIDDLE expr)* TEMPLATE_TAIL
+template_str: "\`" template_part* "$"? "\`"
+template_part: TEMPLATE_TEXT | TEMPLATE_DOLLAR | "\${" expr "}" | "\$\${" expr "}"
+
+ident: IDENT
+type_ident: TYPE_IDENT
+field_ident: FIELD_IDENT
+str_lit: STRING
 
 BIN_OP: "??" | "or" | "and" | "==" | "!=" | "<=" | ">=" | "<" | ">" | "..=" | ".." | ">>>" | "<<" | ">>" | "+" | "-" | "*" | "/" | "%" | "|" | "^" | "&"
 UNARY_OP: "!" | "-" | "~"
 
-IDENT: /${identRegex}/
-TYPE_IDENT: /${typeIdentRegex}/
+IDENT: /[a-z_][0-9A-Za-z_]*/
+TYPE_IDENT: /[A-Z][0-9A-Za-z_]*/
 FIELD_IDENT: /[A-Za-z_][A-Za-z0-9_]*/
 FLOAT: /[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9]+)?|[0-9][0-9_]*[eE][+-]?[0-9]+/
 INT: /0[xX][0-9a-fA-F][0-9a-fA-F_]*|[0-9][0-9_]*/
-STRING: /"([^"\\\\\\r\\n]|\\\\["\\\\nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\})*"/
-TEMPLATE_NO_SUB: /\`(([^\`\\\\$]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\})|\\$+([^\`\\\\\${]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\}))*\\$*\`/
-TEMPLATE_HEAD: /\`(([^\`\\\\$]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\})|\\$+([^\`\\\\\${]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\}))*\\$*\\$\\{/
-TEMPLATE_MIDDLE: /\\}(([^\`\\\\$]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\})|\\$+([^\`\\\\\${]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\}))*\\$*\\$\\{/
-TEMPLATE_TAIL: /\\}(([^\`\\\\$]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\})|\\$+([^\`\\\\\${]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\}))*\\$*\`/
+STRING: /"([^"\\\\\\r\\n]|\\\\["\\\\nrt])*"/
+TEMPLATE_TEXT: /([^\`\\\\$]|\\\\[\`\\\\$nrt])+/
+TEMPLATE_DOLLAR: /\\$+[^\`\\\\\${]/
 
 %ignore /[ \\t\\r\\n]+/
 `;

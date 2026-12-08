@@ -194,22 +194,26 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
     assert.ok(fileGrammar.includes('bin_expr: unary_expr (BIN_OP unary_expr)*'));
     assert.ok(fileGrammar.includes('BIN_OP:') && fileGrammar.includes('"..="') && fileGrammar.includes('".."'));
     assert.ok(fileGrammar.includes('"loop" block'));
-    assert.ok(fileGrammar.includes('fn_decl: "pub"? "async"? "fn" IDENT "(" param_list? ")" "->" type_expr block'));
-    assert.ok(fileGrammar.includes('type_decl: "pub"? "type" TYPE_IDENT "=" type_expr ";"'));
+    assert.ok(fileGrammar.includes('fn_decl: "pub"? "async"? "fn" ident "(" param_list? ")" "->" type_expr block'));
+    assert.ok(fileGrammar.includes('type_decl: "pub"? "type" type_ident "=" type_expr ";"'));
     assert.ok(fileGrammar.includes("use_decl:"));
     assert.ok(fileGrammar.includes('unary_expr: ("await" | "try" "?" | UNARY_OP) unary_expr'));
     assert.ok(fileGrammar.includes('record_lit: "#{" record_entry_list? "}"'));
-    assert.ok(fileGrammar.includes('record_entry: "..." expr | (FIELD_IDENT | STRING) ":" expr | IDENT'));
+    assert.ok(fileGrammar.includes('record_entry: "..." expr | field_ident ":" expr | str_lit ":" expr | ident'));
     assert.ok(fileGrammar.includes('"List" "[" type_expr "]"'));
     assert.ok(fileGrammar.includes('"Map" "[" "Str" "," type_expr "]"'));
     assert.ok(fileGrammar.includes("typed_empty_ctor:"));
     assert.ok(fileGrammar.includes('main_fn_decl: "async"? "fn" "main" "(" ")" "->" type_expr block'));
-    assert.ok(fileGrammar.includes("str_union_type: STRING (\"|\" STRING)+ \"?\"?"));
+    assert.ok(fileGrammar.includes('str_union_type: str_lit ("|" str_lit)+ "?"?'));
     assert.ok(fileGrammar.includes("strict_type_expr:"));
-    assert.ok(fileGrammar.includes('input_decl: "input" IDENT ":" type_expr ("=" expr)? ";"'));
-    assert.ok(fileGrammar.includes('state_decl: "state" IDENT ":" type_expr "=" expr ";"'));
+    assert.ok(fileGrammar.includes('input_decl: "input" ident ":" type_expr ("=" expr)? ";"'));
+    assert.ok(fileGrammar.includes('state_decl: "state" ident ":" type_expr "=" expr ";"'));
     assert.ok(!fileGrammar.includes("loop_stmt:") && !fileGrammar.includes("loop_block:"), "duplicated loop_* rules should be collapsed");
     assert.ok(fileGrammar.includes("TYPE_IDENT:"), "TYPE_IDENT should separate PascalCase types from lowercase IDENT");
+    // Guard against llguidance regex construction fuel exhaustion: heavy terminals referenced once via wrapper rules
+    assert.equal((fileGrammar.match(/\bIDENT\b/g) ?? []).length, 2, "IDENT should appear once in rule and once in terminal def");
+    assert.equal((fileGrammar.match(/\bTYPE_IDENT\b/g) ?? []).length, 2, "TYPE_IDENT should appear once in rule and once in terminal def");
+    assert.equal((fileGrammar.match(/\bSTRING\b/g) ?? []).length, 2, "STRING should appear once in rule and once in terminal def");
 
     // Verify split casing IDENT (lowercase) vs TYPE_IDENT (PascalCase)
     const lowerIdentRx = new RegExp(`^(${buildIdentExcludingRegex(RESERVED_IDENT_WORDS, "lower")})$`);
@@ -222,30 +226,23 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
     assert.equal(upperTypeRx.test("Str"), false);
     assert.equal(upperTypeRx.test("my_var"), false);
 
-    // Fused delimiter template tokens (no lookarounds; prevents BPE `$` + `{` split from trapping TEMPLATE_TEXT)
-    const noSubMatch = /TEMPLATE_NO_SUB: \/(.+)\//.exec(fileGrammar);
-    const headMatch = /TEMPLATE_HEAD: \/(.+)\//.exec(fileGrammar);
-    const midMatch = /TEMPLATE_MIDDLE: \/(.+)\//.exec(fileGrammar);
-    const tailMatch = /TEMPLATE_TAIL: \/(.+)\//.exec(fileGrammar);
-    assert.ok(noSubMatch && headMatch && midMatch && tailMatch);
-    const noSubRx = new RegExp(`^(${noSubMatch[1]})$`);
-    const headRx = new RegExp(`^(${headMatch[1]})$`);
-    const midRx = new RegExp(`^(${midMatch[1]})$`);
-    const tailRx = new RegExp(`^(${tailMatch[1]})$`);
+    // Compact zero-overlap template tokens (prevents BPE `$` + `{` trapping AND stays well within llguidance regex fuel)
+    const textMatch = /TEMPLATE_TEXT: \/(.+)\//.exec(fileGrammar);
+    const dollarMatch = /TEMPLATE_DOLLAR: \/(.+)\//.exec(fileGrammar);
+    assert.ok(textMatch && dollarMatch);
+    const textRx = new RegExp(`^(${textMatch[1]})$`);
+    const dollarRx = new RegExp(`^(${dollarMatch[1]})$`);
 
-    assert.equal(noSubRx.test("`Total: $100`"), true);
-    assert.equal(noSubRx.test("`Cost: $$50.00 and $HOME`"), true);
-    assert.equal(noSubRx.test("`trailing $`"), true);
-    assert.equal(noSubRx.test("`hello ${x}`"), false, "TEMPLATE_NO_SUB must reject unescaped '${'");
-    assert.equal(headRx.test("`https://api.github.com/repos/${"), true);
-    assert.equal(headRx.test("`Price: $100 for ${"), true);
-    assert.equal(headRx.test("`Cost: $${"), true);
-    assert.equal(headRx.test("`hello`"), false);
-    assert.equal(midRx.test("}/issues/${"), true);
-    assert.equal(midRx.test("}${"), true);
-    assert.equal(tailRx.test("}`"), true);
-    assert.equal(tailRx.test("} ($$5 off)`"), true);
-    assert.equal(tailRx.test("} ${x}`"), false);
+    assert.equal(textRx.test("https://api.github.com/repos/"), true);
+    assert.equal(textRx.test("hello {world}"), true);
+    assert.equal(textRx.test("escaped \\$ and \\`"), true);
+    assert.equal(textRx.test("Total: $100"), false, "TEMPLATE_TEXT must never consume unescaped '$'");
+    assert.equal(textRx.test("hello ${x}"), false, "TEMPLATE_TEXT must reject unescaped '${'");
+    assert.equal(dollarRx.test("$1"), true);
+    assert.equal(dollarRx.test("$$5"), true);
+    assert.equal(dollarRx.test("$H"), true);
+    assert.equal(dollarRx.test("${"), false, "TEMPLATE_DOLLAR must reject '${'");
+    assert.equal(fileGrammar.includes('template_part: TEMPLATE_TEXT | TEMPLATE_DOLLAR | "${" expr "}" | "$${" expr "}"'), true);
 
     // End-to-end compile & run with bare '$' in template and unambiguous `as` + bitwise `|`
     const src = `
@@ -318,7 +315,7 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
     assert.ok(specialized.includes('"shell" "." "run" "(" "\\"git_show\\"" "," shell_args_0_git_show ")"'));
     assert.ok(specialized.includes('shell_args_0_git_show_entry: "rev" ":" expr | "rev"'));
     assert.ok(specialized.includes('"shell" "." "run" "(" "\\"git_status\\"" "," shell_args_1_git_status ")"'));
-    assert.ok(specialized.includes('shell_args_1_git_status: "#{" "}" | IDENT'));
+    assert.ok(specialized.includes('shell_args_1_git_status: "#{" "}" | ident'));
     assert.ok(specialized.includes('"tool" "." "parse_csv" "(" tool_args_0_parse_csv ")"'));
     assert.ok(specialized.includes('tool_args_0_parse_csv_entry: "raw" ":" expr | "raw"'));
     assert.ok(specialized.includes('"mcp" "." "github" "." "list_issues" "(" mcp_args_0_github_list_issues ")"'));
@@ -330,7 +327,7 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
     assert.ok(!emptyCfg.includes("effect_expr:"));
     assert.ok(emptyCfg.includes('unary_expr: ("await" | "try" "?" | UNARY_OP) unary_expr'));
     assert.ok(emptyCfg.includes("program: module_decl module_header_decl* fn_decl+"));
-    assert.ok(emptyCfg.includes('module_decl: "module" IDENT ";"'));
+    assert.ok(emptyCfg.includes('module_decl: "module" ident ";"'));
     assert.ok(!emptyCfg.includes("main_fn_decl:"));
   });
 
@@ -542,7 +539,7 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
 
   it("supports object spread (#{ ...base, k: v }) in grammar, checker, interpreter, and TS/Python transpilers", async () => {
     const lark = buildCatalogLarkGrammar(createEmptyCatalog());
-    assert.ok(lark.includes('record_entry: "..." expr | (FIELD_IDENT | STRING) ":" expr | IDENT'));
+    assert.ok(lark.includes('record_entry: "..." expr | field_ident ":" expr | str_lit ":" expr | ident'));
 
     const src = `
       module spread_demo;
