@@ -436,18 +436,25 @@ All digests use standard UTF-8 SHA-256 hex (`createHash("sha256").update(data).d
 
 SPL supports Cargo-style modular packages with explicit `pub` exports, capability attenuation, lockfile pinning (`spl.lock`), local/Git/sparse-registry sources, and AST-level linking.
 
-### 3.1 Package Layout & Manifest (`spl.toml` or `catalog.toml`)
+### 3.1 App vs Library Packages (`spl.toml` or `catalog.toml`)
 
-Both `spl.toml` and `catalog.toml` use the exact same manifest parser (`parsePackageManifestText`). Auto-discovery checks `spl.toml` → `catalog.toml` → `catalog.json`. (Only `spl publish` requires a `[package]` table.)
+SPL packages come in two kinds (`[package].kind = "app" | "lib"`):
+- **App package (`kind = "app"`, created by `spl init [dir]`):** Declares an `[entry]` table (`file`, optional `fn`, and optional `[entry.inputs]`). Run, check, inspect, audit, or build it directly with `spl run`, `spl check`, `spl inspect`, `spl audit`, or `spl build` (no `.spl` filename needed!).
+- **Library package (`kind = "lib"`, created by `spl init --lib [dir]`):** Declares `[exports].modules` for reuse by apps and other libraries via `use <pkg>::...`. Attempting `spl run` directly on a library package raises a clear error pointing to its exported modules.
+
+Both `spl.toml` and `catalog.toml` use the exact same manifest parser (`parsePackageManifestText`). Auto-discovery checks `spl.toml` → `catalog.toml` → `catalog.json`. (When `kind` is omitted, `[entry]` infers `"app"` and `[exports].modules` infers `"lib"`.)
 
 ```text
-examples/multi_module/
-├── spl.toml                  # Host workflow manifest + [dependencies]
+my_app/
+├── spl.toml                  # [package] kind = "app" + [entry] + master capability ceiling + [dependencies]
 ├── spl.lock                  # Canonical lockfile with SHA-256 digests
-├── workflow.spl              # Main module importing from math_pkg
+├── src/
+│   ├── main.spl              # App entry point ([entry].file)
+│   ├── fetcher.spl           # Sibling module (imported via `use self::fetcher::{ ... }`)
+│   └── fetcher.toml          # Optional per-file capability sidecar
 └── packages/
     └── math_pkg/
-        ├── spl.toml          # [package] + [exports]
+        ├── spl.toml          # [package] kind = "lib" + [exports]
         └── src/
             └── math_pkg.spl  # pub fn / pub type definitions
 ```
@@ -457,6 +464,7 @@ examples/multi_module/
 [package]
 name = "math_pkg"
 version = "0.1.0"
+kind = "lib"
 spl_version = "5"
 description = "Pure math helpers"
 
@@ -464,16 +472,33 @@ description = "Pure math helpers"
 modules = ["src/math_pkg.spl"]
 ```
 
-**Consumer manifest (`spl.toml` or `catalog.toml`):**
+**App package (`spl.toml`):**
 ```toml
 [package]
-name = "multi_module_demo"
+name = "my_app"
 version = "0.1.0"
+kind = "app"
 spl_version = "5"
 
-[dependencies]
-# Pure dependency — 0 capabilities granted
-math_pkg = { path = "./packages/math_pkg" }
+[entry]
+file = "src/main.spl"
+# fn = "run"               # optional default function name (defaults to `main` if present)
+
+[entry.inputs]             # optional default inputs / arguments for `spl run`
+repo = "octocat/Hello-World"
+
+[dependencies.math_pkg]
+path = "./packages/math_pkg"
+```
+
+```bash
+# Run, check, inspect, or audit the app package directly (zero file args needed):
+spl run
+spl run --arg repo=octocat/Hello-World
+spl check
+spl inspect
+spl audit
+spl build . --target ts
 ```
 
 ### 3.2 Importing Symbols (`use`)
@@ -481,22 +506,58 @@ math_pkg = { path = "./packages/math_pkg" }
 ```spl
 module main_workflow;
 
-use math_pkg::{ clamp_score, ScoreBox };   // explicit symbol list
+use math_pkg::{ clamp_score, ScoreBox };   // external package symbol list
+use self::fetcher::{ load_page };          // intra-package sibling module (src/fetcher.spl or fetcher.spl)
 // Also supported:
 // use math_pkg::clamp_score;              // single symbol
 // use math_pkg;                           // all pub symbols in package
 // use math_pkg::submodule::symbol;        // specific submodule symbol
+// use self::helpers::clean;               // single pub symbol from sibling module
+// use self::helpers;                      // all pub symbols from sibling module
 ```
 
-### 3.3 How Linking & Profile Remapping Work (`src/linker.ts`)
+### 3.3 Intra-Package Multisource Modules & Split Per-File Capabilities
 
-1. **Topological post-order audit:** Transitive dependencies are audited first against their parent's attenuated catalog (a child can never hold a capability its parent lacks).
-2. **Deterministic symbol mangling:** Each dependency module's types, states, and functions are renamed with `__pkg_<pkgName>__<modIndex>__<symbol>` so symbol names can never collide across packages.
+Split a single project across multiple `.spl` files without creating separate packages using **`use self::<submod>::...`** and optional per-file capability sidecars (**`<stem>.toml`** next to `<stem>.spl`):
+
+```text
+my_app/
+├── spl.toml                 # optional root ceiling (or empty for pure bottom-up split mode)
+├── workflow.spl             # entry point (imports self::reader, self::helpers)
+├── workflow.toml            # sidecar: grants ONLY workflow.spl capabilities (e.g. [fs] out = "readwrite")
+└── src/
+    ├── reader.spl           # sibling module
+    ├── reader.toml          # sidecar: grants ONLY src/reader.spl capabilities (e.g. [fs] data = "read")
+    └── helpers.spl          # no sidecar -> pure (0 capabilities in bottom-up split mode)
+```
+
+How per-file capability scoping and master computation work:
+1. **Least-privilege per-file static checking:** Each file's functions are statically verified strictly against its own `<stem>.toml` (or explicit `catalog = "..."` in `[[workflows]]`). `workflow.spl` cannot directly call `fs.read("data", ...)` even though `src/reader.spl` holds `"data"`.
+2. **Optional root ceiling enforcement:** If the root `catalog.toml` / `spl.toml` declares any capabilities, every per-file `<stem>.toml` is strictly validated against that root ceiling (`validateCatalogWithinCeiling`); any over-privileged domain, FS permission, model, or tool fails immediately.
+3. **Computed merged master capabilities:** When running `spl check`, `spl run`, `spl inspect`, `spl audit workflow.spl`, or `spl build`, the entry point transitively scans all reachable `use self::...` modules (rejecting cycles with `E_IMPORT_CYCLE`), computes the merged master `SignatureCatalog` + `master_catalog_sha256`, executes/transpiles with it, and prints the per-file + merged master capabilities summary:
+
+```text
+Computed merged master capabilities:
+  Modules:
+    - workflow.spl (entry, catalog: workflow.toml)  used: [fs:out:write]
+    - src/helpers.spl (self::helpers, catalog: (pure — no catalog))  used: [pure — 0 capabilities]
+    - src/reader.spl (self::reader, catalog: src/reader.toml)  used: [fs:data:read]
+  Master capabilities (used): [fs:data:read, fs:out:write]
+  Master catalog (declared): [fs:data[exists,list,read,stat,walk], fs:out[append,exists,list,read,stat,walk,write]]
+  master_catalog_sha256: <sha256>
+```
+
+4. **Multi-file translation (`[[workflows]]`):** Declare ordered `[[workflows]]` blocks in `spl.toml` / `catalog.toml` (with optional per-step `catalog = "..."`) so `spl translate` generates helper modules first and automatically grammar-locks their `pub` exports as `use self::<submod>::{ ... };` when translating downstream files.
+
+### 3.4 How Linking & Profile Remapping Work (`src/linker.ts`)
+
+1. **Topological post-order audit:** Transitive dependencies and intra-package `use self::...` sibling graphs are sorted topologically (rejecting cycles with `E_IMPORT_CYCLE`) and audited against their attenuated or per-file capability catalogs.
+2. **Deterministic symbol mangling:** External dependency symbols are renamed with `__pkg_<pkgName>__<modIndex>__<symbol>` and intra-package sibling symbols with `__self__<stem>__<modIndex>__<symbol>` so names never collide.
 3. **Profile & root remapping:** When a host grants `[dependencies.summarizer.grant.models] extractor = "fast"`, the linker rewrites `model.ask("extractor", ...)` inside `summarizer` to target the host's `"fast"` profile (likewise for `decisions`, `fs` roots, and `shell` profiles).
 4. **Dependency sources:**
-   - **Local path:** `{ path = "./packages/math_pkg" }`
-   - **Git repository:** `{ git = "https://github.com/org/pkg.git", tag = "v1.0.0" }` (also `rev` or `branch`; cached in `~/.spl/cache`, override via `SPL_CACHE_DIR`)
-   - **Sparse registry:** `{ version = "1.2.3", registry = "./my-registry" }` or HTTP registry (`PUT /packages/<name>-<version>.splpkg`, `POST /index/<name>.json`)
+   - **Local path:** `[dependencies.math_pkg]` with `path = "./packages/math_pkg"`
+   - **Git repository:** `git = "https://github.com/org/pkg.git"`, `tag = "v1.0.0"` (also `rev` or `branch`; cached in `~/.spl/cache`, override via `SPL_CACHE_DIR`)
+   - **Sparse registry:** `version = "1.2.3"`, `registry = "./my-registry"` or HTTP registry (`PUT /packages/<name>-<version>.splpkg`, `POST /index/<name>.json`)
 
 ---
 

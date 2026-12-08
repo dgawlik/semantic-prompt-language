@@ -384,7 +384,7 @@ export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): strin
     : '"now_ms" | "iso_date" | "date_add_days" | "sleep_ms" | "env" | "log"';
 
   const genericUseRule =
-    'use_decl: "use" IDENT "::" ("{" (IDENT | TYPE_IDENT) ("," (IDENT | TYPE_IDENT))* ","? "}" | IDENT | TYPE_IDENT) ";"';
+    'use_decl: "use" IDENT ("::" IDENT)? "::" ("{" (IDENT | TYPE_IDENT) ("," (IDENT | TYPE_IDENT))* ","? "}" | IDENT | TYPE_IDENT) ";"';
 
   let useRuleSection = genericUseRule;
   if (opts.importedModules && Object.keys(opts.importedModules).length > 0) {
@@ -392,11 +392,11 @@ export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): strin
     for (const modName of sortKeysCodePoint(Object.keys(opts.importedModules))) {
       const syms = sortKeysCodePoint(opts.importedModules[modName]);
       if (syms.length === 0) continue;
-      const modLit = escapeJsonString(modName);
+      const modParts = modName.split("::").map(escapeJsonString).join(' "::" ');
       const symChoice = syms.map(escapeJsonString).join(" | ");
       useAlts.push(
-        `"use" ${modLit} "::" "{" (${symChoice}) ("," (${symChoice}))* ","? "}" ";"`,
-        `"use" ${modLit} "::" (${symChoice}) ";"`
+        `"use" ${modParts} "::" "{" (${symChoice}) ("," (${symChoice}))* ","? "}" ";"`,
+        `"use" ${modParts} "::" (${symChoice}) ";"`
       );
     }
     if (useAlts.length > 0) {
@@ -417,7 +417,7 @@ type_decl: "pub"? "type" TYPE_IDENT "=" type_expr ";"
 state_decl: "state" IDENT ":" type_expr "=" expr ";"
 fn_decl: "pub"? "async"? "fn" IDENT "(" param_list? ")" "->" type_expr block`
     : `program: module_decl use_decl* header_decl* fn_decl+
-       | header_decl* (fn_decl* main_fn_decl | stmt+)
+       | use_decl* header_decl* (fn_decl* main_fn_decl | stmt+)
 
 module_decl: "module" IDENT ";"
 ${useRuleSection}
@@ -531,8 +531,8 @@ record_lit: "#{" record_entry_list? "}"
 record_entry_list: record_entry ("," record_entry)* ","?
 record_entry: "..." expr | (FIELD_IDENT | STRING) ":" expr | IDENT
 
-template_str: "\`" template_part* "\`"
-template_part: TEMPLATE_TEXT | "\${" expr "}"
+template_str: TEMPLATE_NO_SUB
+            | TEMPLATE_HEAD expr (TEMPLATE_MIDDLE expr)* TEMPLATE_TAIL
 
 BIN_OP: "??" | "or" | "and" | "==" | "!=" | "<=" | ">=" | "<" | ">" | "..=" | ".." | ">>>" | "<<" | ">>" | "+" | "-" | "*" | "/" | "%" | "|" | "^" | "&"
 UNARY_OP: "!" | "-" | "~"
@@ -543,7 +543,10 @@ FIELD_IDENT: /[A-Za-z_][A-Za-z0-9_]*/
 FLOAT: /[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9]+)?|[0-9][0-9_]*[eE][+-]?[0-9]+/
 INT: /0[xX][0-9a-fA-F][0-9a-fA-F_]*|[0-9][0-9_]*/
 STRING: /"([^"\\\\\\r\\n]|\\\\["\\\\nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\})*"/
-TEMPLATE_TEXT: /([^\`\\\\$]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\}|\\$+([^\`\\\\\${]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\}))+/
+TEMPLATE_NO_SUB: /\`(([^\`\\\\$]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\})|\\$+([^\`\\\\\${]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\}))*\\$*\`/
+TEMPLATE_HEAD: /\`(([^\`\\\\$]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\})|\\$+([^\`\\\\\${]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\}))*\\$*\\$\\{/
+TEMPLATE_MIDDLE: /\\}(([^\`\\\\$]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\})|\\$+([^\`\\\\\${]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\}))*\\$*\\$\\{/
+TEMPLATE_TAIL: /\\}(([^\`\\\\$]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\})|\\$+([^\`\\\\\${]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\}))*\\$*\`/
 
 %ignore /[ \\t\\r\\n]+/
 `;

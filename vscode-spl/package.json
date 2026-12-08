@@ -1,13 +1,19 @@
 {
   "name": "spl-lang",
   "displayName": "SPL v5 (Semantic Prompt Language)",
-  "description": "Syntax highlighting, language configuration, and snippets for SPL v5 (.spl) modules, pipes, optional record fields, tagged unions, and effects.",
-  "version": "5.0.0",
+  "description": "Syntax highlighting, snippets, and full IntelliSense for SPL v5 (.spl) tools, MCP, built-ins, imports, and catalog.toml / sidecar capabilities.",
+  "version": "5.2.0",
   "publisher": "spl-lang",
   "license": "MIT",
   "engines": {
     "vscode": "^1.75.0"
   },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished",
+    "onLanguage:spl",
+    "onLanguage:toml"
+  ],
   "categories": [
     "Programming Languages"
   ],

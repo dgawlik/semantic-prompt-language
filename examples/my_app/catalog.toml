@@ -1,0 +1,17 @@
+# SPL v5 Signature Catalog & Workflow — only declared capabilities are allowed.
+
+[entry]
+path = "workflow.spl"
+
+[models]
+default = "gpt-6-luna"
+
+[decisions]
+classifier_default = "gpt-6-luna"
+
+[fs]
+output = "readwrite"
+
+[web.fetch]
+domains = ["api.github.com"]
+methods = ["GET"]

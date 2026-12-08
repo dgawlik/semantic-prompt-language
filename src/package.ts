@@ -10,15 +10,28 @@ import {
   WebMethod,
   createEmptyCatalog,
   extractWorkflowConfig,
+  extractWorkflowsConfig,
   validateSignatureCatalog,
 } from "./catalog.js";
 import { canonicalJsonStringify, escapeJsonString, sha256Hex, sortKeysCodePoint } from "./canonical.js";
 import { matchDomainPattern } from "./host/web_adapter.js";
 import { parseToml } from "./toml.js";
 
+export type PackageKind = "app" | "lib";
+
+export interface EntryConfig {
+  /** Relative path to the entry `.spl` file (e.g. `"src/main.spl"`). */
+  file: string;
+  /** Optional default function name to invoke when the entry file is a named module. */
+  fn?: string;
+  /** Optional default inputs / arguments for `spl run`. */
+  inputs?: Record<string, unknown>;
+}
+
 export interface PackageMetadata {
   name: string;
   version: string;
+  kind?: PackageKind;
   spl_version: "5";
   description?: string;
   license?: string;
@@ -63,11 +76,14 @@ export interface DependencySpec {
 
 export interface PackageManifest {
   package?: PackageMetadata;
+  kind?: PackageKind;
+  entry?: EntryConfig;
   exports: { modules: string[] };
   requires?: Record<string, unknown>;
   dependencies: Record<string, DependencySpec>;
   catalog: SignatureCatalog;
   workflow?: EmbeddedWorkflowConfig;
+  workflows?: EmbeddedWorkflowConfig[];
 }
 
 export interface ProfileRemap {
@@ -103,7 +119,7 @@ export interface ResolvedPackage {
   dir: string;
   sha256: string;
   manifest: PackageManifest;
-  moduleFiles: Array<{ relPath: string; source: string }>;
+  moduleFiles: PackageModuleFile[];
   attenuatedCatalog: SignatureCatalog;
   remap: ProfileRemap;
   dependencies: string[];
@@ -280,14 +296,50 @@ export function parsePackageManifestText(text: string, filePath?: string): Packa
     if (typeof p.version !== "string" || !p.version.trim()) {
       throw new Error("package.version: must be a non-empty semver string");
     }
+    let pkgKind: PackageKind | undefined;
+    if (p.kind !== undefined) {
+      if (p.kind === "app" || p.kind === "lib" || p.kind === "library") {
+        pkgKind = p.kind === "library" ? "lib" : p.kind;
+      } else {
+        throw new Error(`package.kind: expected "app" or "lib", got ${JSON.stringify(p.kind)}`);
+      }
+    }
     pkg = {
       name: p.name.trim(),
       version: p.version.trim(),
+      ...(pkgKind ? { kind: pkgKind } : {}),
       spl_version: "5",
       ...(typeof p.description === "string" ? { description: p.description } : {}),
       ...(typeof p.license === "string" ? { license: p.license } : {}),
       ...(typeof p.entry === "string" ? { entry: p.entry } : {}),
     };
+  }
+
+  let entry: EntryConfig | undefined;
+  if (raw.entry !== undefined) {
+    if (typeof raw.entry === "string" && raw.entry.trim()) {
+      entry = { file: raw.entry.trim() };
+    } else if (raw.entry && typeof raw.entry === "object" && !Array.isArray(raw.entry)) {
+      const e = raw.entry as Record<string, unknown>;
+      const rawFile = e.file ?? e.path ?? e.main;
+      if (typeof rawFile !== "string" || !rawFile.trim()) {
+        throw new Error("[entry].file: must be a non-empty .spl file path (e.g. file = \"src/main.spl\")");
+      }
+      const rawFn = e.fn ?? e.function;
+      const rawInputs =
+        e.inputs && typeof e.inputs === "object" && !Array.isArray(e.inputs)
+          ? (e.inputs as Record<string, unknown>)
+          : undefined;
+      entry = {
+        file: rawFile.trim(),
+        ...(typeof rawFn === "string" && rawFn.trim() ? { fn: rawFn.trim() } : {}),
+        ...(rawInputs ? { inputs: rawInputs } : {}),
+      };
+    } else {
+      throw new Error("[entry]: expected a table with 'file = \"...\"' or a path string");
+    }
+  } else if (pkg?.entry) {
+    entry = { file: pkg.entry };
   }
 
   let modules: string[] = [];
@@ -297,6 +349,9 @@ export function parsePackageManifestText(text: string, filePath?: string): Packa
       modules = ex.modules.map(String);
     }
   }
+
+  const inferredKind: PackageKind | undefined =
+    pkg?.kind ?? (entry ? "app" : modules.length > 0 ? "lib" : undefined);
 
   const dependencies: Record<string, DependencySpec> = {};
   if (raw.dependencies && typeof raw.dependencies === "object" && !Array.isArray(raw.dependencies)) {
@@ -312,12 +367,48 @@ export function parsePackageManifestText(text: string, filePath?: string): Packa
 
   return {
     ...(pkg ? { package: pkg } : {}),
+    ...(inferredKind ? { kind: inferredKind } : {}),
+    ...(entry ? { entry } : {}),
     exports: { modules },
     ...(requires ? { requires } : {}),
     dependencies,
     catalog: validateSignatureCatalog(raw),
     workflow: extractWorkflowConfig(raw),
+    workflows: extractWorkflowsConfig(raw),
   };
+}
+
+/**
+ * Resolves the entry point of a package manifest (`[entry]` takes priority over
+ * legacy `[workflow].output` / `[[workflows]]`).
+ */
+export function resolveManifestEntry(
+  manifest: PackageManifest,
+  manifestPath: string
+): { filePath?: string; fn?: string; inputs?: Record<string, unknown>; fromEntryTable: boolean } {
+  const baseDir = path.dirname(path.resolve(manifestPath));
+  if (manifest.entry?.file) {
+    let resolved = path.resolve(baseDir, manifest.entry.file);
+    if (!fs.existsSync(resolved) && !manifest.entry.file.includes("/") && !manifest.entry.file.includes("\\")) {
+      const inSrc = path.resolve(baseDir, "src", manifest.entry.file);
+      if (fs.existsSync(inSrc)) resolved = inSrc;
+    }
+    return {
+      filePath: resolved,
+      fn: manifest.entry.fn,
+      inputs: manifest.entry.inputs,
+      fromEntryTable: true,
+    };
+  }
+  const legacyWf = manifest.workflow ?? manifest.workflows?.[manifest.workflows.length - 1];
+  if (legacyWf?.output) {
+    return {
+      filePath: path.resolve(baseDir, legacyWf.output),
+      inputs: legacyWf.inputs,
+      fromEntryTable: false,
+    };
+  }
+  return { fromEntryTable: false };
 }
 
 /**
@@ -606,9 +697,11 @@ export function validateDependencyDeclaredCapabilities(
       ungranted.push(`tool '${tool}' (grant via [dependencies.${depName}.grant].tools)`);
     }
   }
-  for (const tool of Object.keys(depCatalog.mcp_tools)) {
-    if (!attenuatedCatalog.mcp_tools[tool]) {
-      ungranted.push(`mcp tool '${tool}' (grant via [dependencies.${depName}.grant.mcp])`);
+  for (const [srv, tools] of Object.entries(depCatalog.mcp_tools)) {
+    for (const tool of Object.keys(tools)) {
+      if (!attenuatedCatalog.mcp_tools[srv]?.[tool]) {
+        ungranted.push(`mcp tool '${srv}.${tool}' (grant via [dependencies.${depName}.grant.mcp])`);
+      }
     }
   }
 
@@ -619,14 +712,41 @@ export function validateDependencyDeclaredCapabilities(
   }
 }
 
+export interface PackageModuleFile {
+  relPath: string;
+  source: string;
+  sidecarCatalogPath?: string;
+}
+
+/**
+ * Finds an optional per-file capability sidecar `<stem>.toml` next to `<stem>.spl`
+ * (ignoring `rootManifestPath`, `spl.toml`, and `catalog.toml`).
+ */
+export function findSidecarCatalogForSpl(splAbsPath: string, rootManifestPath?: string): string | undefined {
+  const absSpl = path.resolve(splAbsPath);
+  const dir = path.dirname(absSpl);
+  const stem = path.basename(absSpl, path.extname(absSpl));
+  const candidate = path.join(dir, `${stem}.toml`);
+  if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) return undefined;
+  if (rootManifestPath && path.resolve(candidate) === path.resolve(rootManifestPath)) {
+    return undefined;
+  }
+  const baseLower = path.basename(candidate).toLowerCase();
+  if (baseLower === "spl.toml" || baseLower === "catalog.toml") {
+    return undefined;
+  }
+  return candidate;
+}
+
 /**
  * Discovers exported `.spl` files for a package directory.
  * Uses `[exports].modules` if declared, else `src/*.spl`, else `*.spl` in package root.
  */
 export function discoverPackageModuleFiles(
   pkgDir: string,
-  manifest: PackageManifest
-): Array<{ relPath: string; source: string }> {
+  manifest: PackageManifest,
+  rootManifestPath?: string
+): PackageModuleFile[] {
   let relPaths: string[] = [];
   if (manifest.exports.modules.length > 0) {
     relPaths = [...manifest.exports.modules];
@@ -648,7 +768,8 @@ export function discoverPackageModuleFiles(
       throw new Error(`Exported module file '${relPath}' not found in '${pkgDir}'`);
     }
     const raw = fs.readFileSync(full, "utf8").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-    return { relPath, source: raw };
+    const sidecarCatalogPath = findSidecarCatalogForSpl(full, rootManifestPath);
+    return { relPath, source: raw, ...(sidecarCatalogPath ? { sidecarCatalogPath } : {}) };
   });
 }
 
@@ -664,8 +785,12 @@ export function collectPackageFiles(pkgDir: string, manifestPath: string, manife
   const files: Record<string, string> = {};
   const manifestName = path.basename(manifestPath);
   files[manifestName] = fs.readFileSync(manifestPath, "utf8").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  for (const mod of discoverPackageModuleFiles(pkgDir, manifest)) {
+  for (const mod of discoverPackageModuleFiles(pkgDir, manifest, manifestPath)) {
     files[mod.relPath] = mod.source;
+    if (mod.sidecarCatalogPath) {
+      const relSidecar = path.relative(pkgDir, mod.sidecarCatalogPath).replace(/\\/g, "/");
+      files[relSidecar] = fs.readFileSync(mod.sidecarCatalogPath, "utf8").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    }
   }
   return files;
 }
@@ -715,7 +840,7 @@ export function computeLockSha256(lock: SplLockfile): string {
 }
 
 export function findManifestInDir(dir: string): string | undefined {
-  for (const name of ["spl.toml", "catalog.toml", "catalog.json"]) {
+  for (const name of ["catalog.toml", "spl.toml", "catalog.json"]) {
     const full = path.join(dir, name);
     if (fs.existsSync(full)) return full;
   }

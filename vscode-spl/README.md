@@ -1,6 +1,13 @@
-# SPL v5 VS Code Syntax Highlighting Extension
+# SPL v5 VS Code Extension
 
-Provides TextMate syntax highlighting, bracket/comment/folding configuration, and code snippets for **SPL v5** (`.spl`) files—including named modules (`module`, `use`, `pub`), optional record fields (`field?: T`), discriminated tagged unions, pipes (`|>`), ranges (`..` / `..=`), template strings (`` `${expr}` ``), all effect namespaces (`model.*`, `web.*`, `fs.*`, `shell.run`, `tool.*`, `mcp.*`), and the full orthogonal standard library (`seq`, `rec`, `str`, `json`, `math`, `sys`).
+Provides TextMate syntax highlighting, bracket/comment/folding configuration, snippets, and **full code completion + hover documentation** for both **`.spl` source files** and **`catalog.toml` / `spl.toml` / per-file sidecar `<stem>.toml` files**:
+
+- **`.spl` IntelliSense**:
+  - **Catalog tools & MCP**: `tool.<name>`, `mcp.<server>.<tool>` (with typed `#{ ... }` argument snippets & descriptions), plus string-literal completion for `model.ask[T]("...")`, `model.decide("...")`, `fs.<op>("...")`, `shell.run("...")`, `sys.env("...")`, and `web.fetch` methods — respecting per-file `<stem>.toml` sidecars when present.
+  - **Built-in stdlib (pipe-aware)**: `str.*`, `seq.*`, `rec.*`, `json.*`, `math.*`, `sys.*`, `list.*`, `map.*`, `log()`, `len()`, automatically omitting the piped first argument after `|>`.
+  - **Imports & symbols**: `use self::<submod>::{ ... }` and `use <pkg>::{ ... }` auto-discover sibling `.spl` files and local `[dependencies]` packages, and complete imported `pub fn` / `pub async fn` / `pub type` symbols directly in code with full signatures and hover docs.
+- **`catalog.toml` / `spl.toml` / sidecar `.toml` IntelliSense**:
+  - Section snippets, section-aware keys & values, host profile remapping in `[dependencies.*.grant.*]`, and master-ceiling-aware sidecar suggestions.
 
 ## Install
 

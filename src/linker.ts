@@ -1,12 +1,21 @@
-import { SignatureCatalog } from "./catalog.js";
-import { sortKeysCodePoint } from "./canonical.js";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import {
+  SignatureCatalog,
+  computeCatalogSha256,
+  createEmptyCatalog,
+  describeCatalogCapabilities,
+  isCatalogEmpty,
+  mergeSignatureCatalogs,
+  parseCatalogText,
+  validateCatalogWithinCeiling,
+} from "./catalog.js";
+import { sha256Hex, sortKeysCodePoint } from "./canonical.js";
 import { CheckedProgram, checkProgram } from "./checker.js";
 import {
   CheckResult,
   normalizeSplSource,
 } from "./interpreter.js";
-import { sha256Hex } from "./canonical.js";
-import { computeCatalogSha256 } from "./catalog.js";
 import {
   PackageManifest,
   ProfileRemap,
@@ -14,6 +23,7 @@ import {
   ResolvedPackage,
   SplLockfile,
   computeLockSha256,
+  findSidecarCatalogForSpl,
   resolveDependencies,
 } from "./package.js";
 import { parse } from "./parser.js";
@@ -116,10 +126,44 @@ export interface ProjectAuditResult {
   importedSignatures: string[];
 }
 
+export interface ModuleCapabilityReport {
+  /** Display path relative to projectDir (or basename). */
+  file: string;
+  /** Logical module name (e.g. entry stem or sibling module name). */
+  moduleName: string;
+  /** Whether this is the entry point or a reachable sibling module. */
+  role: "entry" | "sibling";
+  /** Source of capabilities for this file (e.g. sidecar path, root manifest, or pure). */
+  catalogSource: string;
+  /** Capabilities declared in this file's catalog. */
+  declaredCapabilities: string[];
+  /** Statically used capabilities scanned from this file's own functions. */
+  usedCapabilities: string[];
+}
+
 export interface LinkedProjectCheckResult extends CheckResult {
   rawAst: ProgramAst;
   linkedAst: ProgramAst;
   audit: ProjectAuditResult;
+  /** Effective merged master catalog computed from entry + reachable sibling catalogs. */
+  mergedCatalog: SignatureCatalog;
+  /** SHA-256 of the computed merged master catalog. */
+  mergedCatalogSha256: string;
+  /** True when per-file sidecar catalogs or sibling `use self::` modules were used. */
+  hasSplitOrMultisource: boolean;
+  /** Per-file capability scan (entry + reachable siblings). */
+  moduleCapabilities: ModuleCapabilityReport[];
+}
+
+export interface AuditAndLinkOptions extends ResolveDependenciesOptions {
+  /** Absolute or relative path to the entry `.spl` file being checked/run/built. */
+  entryFilePath?: string;
+  /** Path to the root manifest (`spl.toml` / `catalog.toml`) so sidecar lookup ignores it. */
+  manifestPath?: string;
+}
+
+function isMangledIdent(name: string): boolean {
+  return name.startsWith("__pkg_") || name.startsWith("__self__");
 }
 
 function sanitizeIdentPart(s: string): string {
@@ -431,7 +475,8 @@ function rewriteProgramAst(
 function resolveUseDeclsIntoAst(
   consumerAst: ProgramAst,
   availableDeps: Map<string, AuditedPackage>,
-  allowedDepNames: Set<string>
+  allowedDepNames: Set<string>,
+  selfSubmodules?: Map<string, AuditedPackageModule>
 ): ProgramAst {
   const uses: UseDecl[] = consumerAst.uses ?? [];
   if (uses.length === 0) {
@@ -448,11 +493,19 @@ function resolveUseDeclsIntoAst(
   const localStateNames = new Set(consumerAst.states.map((s) => s.name));
   const localInputNames = new Set(consumerAst.inputs.map((i) => i.name));
 
-  function bindImportedSymbol(sym: ExportedSymbolInfo, span: UseDecl["span"]): void {
+  function bindImportedSymbol(
+    sym: ExportedSymbolInfo,
+    span: UseDecl["span"],
+    directModule?: AuditedPackageModule
+  ): void {
     if (!sym.isPub) {
+      const ownerDesc =
+        sym.pkgName === "self"
+          ? `sibling module 'self::${sym.moduleName}'`
+          : `package '${sym.pkgName}'`;
       diagnostics.push({
         code: "E_PRIVATE_SYMBOL",
-        message: `Symbol '${sym.name}' in package '${sym.pkgName}' is private; mark it 'pub' to export it`,
+        message: `Symbol '${sym.name}' in ${ownerDesc} is private; mark it 'pub' to export it`,
         span,
       });
       return;
@@ -485,6 +538,11 @@ function resolveUseDeclsIntoAst(
       importFnMap.set(sym.name, sym.mangledName);
     }
 
+    if (directModule) {
+      includedModules.set(`${directModule.pkgName}::${directModule.moduleIndex}`, directModule);
+      return;
+    }
+
     const pkg = availableDeps.get(sym.pkgName);
     if (pkg) {
       const mod = pkg.modules[sym.moduleIndex];
@@ -496,6 +554,77 @@ function resolveUseDeclsIntoAst(
 
   for (const u of uses) {
     const pkgName = u.modulePath[0];
+
+    // Intra-package sibling module import: `use self::<submod>::...`
+    if (pkgName === "self") {
+      if (u.modulePath.length < 2) {
+        diagnostics.push({
+          code: "E_UNKNOWN_MODULE",
+          message: `'use self::...' requires a sibling module name (e.g., 'use self::helpers::{ foo };')`,
+          span: u.span,
+        });
+        continue;
+      }
+      const subName = u.modulePath[1];
+      const selfMod = selfSubmodules?.get(subName);
+      if (!selfMod) {
+        diagnostics.push({
+          code: "E_UNKNOWN_MODULE",
+          message: `Unknown sibling module '${subName}' in 'use self::${subName}' (create '${subName}.spl' or 'src/${subName}.spl')`,
+          span: u.span,
+        });
+        continue;
+      }
+
+      if (u.items && u.items.length > 0) {
+        if (u.modulePath.length !== 2) {
+          diagnostics.push({
+            code: "E_UNKNOWN_MODULE",
+            message: `Unsupported module path '${u.modulePath.join("::")}'`,
+            span: u.span,
+          });
+          continue;
+        }
+        for (const item of u.items) {
+          const sym = selfMod.symbols.get(item);
+          if (!sym) {
+            diagnostics.push({
+              code: "E_UNKNOWN_SYMBOL",
+              message: `Symbol '${item}' not found in 'self::${subName}'`,
+              span: u.span,
+            });
+            continue;
+          }
+          bindImportedSymbol(sym, u.span, selfMod);
+        }
+      } else if (u.modulePath.length === 2) {
+        // `use self::submod;` -> import all pub symbols from sibling module
+        for (const sym of selfMod.symbols.values()) {
+          if (sym.isPub) bindImportedSymbol(sym, u.span, selfMod);
+        }
+      } else if (u.modulePath.length === 3) {
+        // `use self::submod::sym;`
+        const symName = u.modulePath[2];
+        const sym = selfMod.symbols.get(symName);
+        if (!sym) {
+          diagnostics.push({
+            code: "E_UNKNOWN_SYMBOL",
+            message: `Symbol '${symName}' not found in 'self::${subName}'`,
+            span: u.span,
+          });
+          continue;
+        }
+        bindImportedSymbol(sym, u.span, selfMod);
+      } else {
+        diagnostics.push({
+          code: "E_UNKNOWN_MODULE",
+          message: `Unsupported module path '${u.modulePath.join("::")}'`,
+          span: u.span,
+        });
+      }
+      continue;
+    }
+
     if (!pkgName || !allowedDepNames.has(pkgName) || !availableDeps.has(pkgName)) {
       diagnostics.push({
         code: "E_UNKNOWN_MODULE",
@@ -648,33 +777,110 @@ function resolveUseDeclsIntoAst(
 }
 
 function buildMangledModuleAst(
-  pkg: ResolvedPackage,
+  ownerName: string,
   moduleIndex: number,
-  linkedAst: ProgramAst
+  linkedAst: ProgramAst,
+  remap?: ProfileRemap,
+  prefixOverride?: string
 ): { mangledAst: ProgramAst; typeMap: Map<string, string>; fnMap: Map<string, string> } {
-  const prefix = `__pkg_${sanitizeIdentPart(pkg.name)}__${moduleIndex}__`;
+  const prefix = prefixOverride ?? `__pkg_${sanitizeIdentPart(ownerName)}__${moduleIndex}__`;
   const typeMap = new Map<string, string>();
   const stateMap = new Map<string, string>();
   const fnMap = new Map<string, string>();
 
   for (const td of linkedAst.types) {
-    // Already-mangled symbols from transitive dependencies keep their globally unique prefix
-    typeMap.set(td.name, td.name.startsWith("__pkg_") ? td.name : `${prefix}${td.name}`);
+    // Already-mangled symbols from transitive dependencies/siblings keep their globally unique prefix
+    typeMap.set(td.name, isMangledIdent(td.name) ? td.name : `${prefix}${td.name}`);
   }
   for (const st of linkedAst.states) {
-    stateMap.set(st.name, st.name.startsWith("__pkg_") ? st.name : `${prefix}${st.name}`);
+    stateMap.set(st.name, isMangledIdent(st.name) ? st.name : `${prefix}${st.name}`);
   }
   for (const fn of linkedAst.functions) {
-    fnMap.set(fn.name, fn.name.startsWith("__pkg_") ? fn.name : `${prefix}${fn.name}`);
+    fnMap.set(fn.name, isMangledIdent(fn.name) ? fn.name : `${prefix}${fn.name}`);
   }
 
   const mangledAst = rewriteProgramAst(
     linkedAst,
-    { typeMap, fnMap, stateMap, remap: pkg.remap },
+    { typeMap, fnMap, stateMap, remap },
     true
   );
 
   return { mangledAst, typeMap, fnMap };
+}
+
+interface SelfTopoItem {
+  relPath: string;
+  modName: string;
+  stem: string;
+  rawAst: ProgramAst;
+}
+
+/**
+ * Topologically sorts sibling modules in a package by their `use self::<submod>` edges
+ * (dependencies before dependents), rejecting circular imports with `E_IMPORT_CYCLE`.
+ */
+function toposortSelfModules<T extends SelfTopoItem>(items: T[]): T[] {
+  const keyToIdx = new Map<string, number>();
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!keyToIdx.has(it.modName)) keyToIdx.set(it.modName, i);
+    if (!keyToIdx.has(it.stem)) keyToIdx.set(it.stem, i);
+  }
+
+  const state = new Array<0 | 1 | 2>(items.length).fill(0);
+  const stack: number[] = [];
+  const order: T[] = [];
+
+  function visit(idx: number): void {
+    if (state[idx] === 2) return;
+    state[idx] = 1;
+    stack.push(idx);
+
+    const ast = items[idx].rawAst;
+    for (const u of ast.uses ?? []) {
+      if (u.modulePath[0] === "self" && u.modulePath.length >= 2) {
+        const targetIdx = keyToIdx.get(u.modulePath[1]);
+        if (targetIdx === undefined) continue;
+        if (state[targetIdx] === 1) {
+          const cycleStart = stack.indexOf(targetIdx);
+          const cycleChain = [
+            ...stack.slice(cycleStart).map((k) => items[k].modName),
+            items[targetIdx].modName,
+          ];
+          throw new SplCompileError([
+            {
+              code: "E_IMPORT_CYCLE",
+              message: `Circular 'use self::...' import cycle detected: ${cycleChain.join(" -> ")}`,
+              span: u.span,
+            },
+          ]);
+        }
+        if (state[targetIdx] === 0) {
+          visit(targetIdx);
+        }
+      }
+    }
+
+    stack.pop();
+    state[idx] = 2;
+    order.push(items[idx]);
+  }
+
+  for (let i = 0; i < items.length; i++) {
+    if (state[i] === 0) visit(i);
+  }
+  return order;
+}
+
+function asLibraryCheckAst(ast: ProgramAst, fallbackModName: string): ProgramAst {
+  if (
+    ast.moduleName === undefined &&
+    ast.topStmts.length === 0 &&
+    !ast.functions.some((f) => f.name === "main")
+  ) {
+    return { ...ast, moduleName: fallbackModName };
+  }
+  return ast;
 }
 
 /**
@@ -709,15 +915,40 @@ export async function auditProjectDependencies(
     const exportsBySymbol = new Map<string, ExportedSymbolInfo>();
     const exportsBySubmodule = new Map<string, Map<string, ExportedSymbolInfo>>();
 
-    for (let i = 0; i < pkg.moduleFiles.length; i++) {
-      const mf = pkg.moduleFiles[i];
+    // Parse & topologically sort intra-package `use self::...` modules
+    const parsedPkgFiles = pkg.moduleFiles.map((mf) => {
       const rawAst = parse(mf.source);
-      const linkedAst = resolveUseDeclsIntoAst(rawAst, audited, allowedSubs);
+      const stem = stemName(mf.relPath);
+      const modName = rawAst.moduleName ?? stem;
+      return { mf, rawAst, stem, modName, relPath: mf.relPath };
+    });
+    const orderedPkgFiles = toposortSelfModules(parsedPkgFiles);
+    const pkgSelfModules = new Map<string, AuditedPackageModule>();
+    const pkgFnCatalogs = new Map<string, SignatureCatalog>();
 
-      // Statically verify dependency against its attenuated catalog!
+    for (let i = 0; i < orderedPkgFiles.length; i++) {
+      const { mf, rawAst, stem, modName } = orderedPkgFiles[i];
+      const linkedAst = resolveUseDeclsIntoAst(rawAst, audited, allowedSubs, pkgSelfModules);
+
+      // Optional per-file capability sidecar inside dependency package (must stay within attenuatedCatalog)
+      let modCatalog = pkg.attenuatedCatalog;
+      if (mf.sidecarCatalogPath) {
+        const sidecarText = fs.readFileSync(mf.sidecarCatalogPath, "utf8");
+        const sidecarCat = parseCatalogText(sidecarText, mf.sidecarCatalogPath);
+        validateCatalogWithinCeiling(
+          `dependency ${pkg.name} (${path.relative(pkg.dir, mf.sidecarCatalogPath).replace(/\\/g, "/")})`,
+          sidecarCat,
+          pkg.attenuatedCatalog
+        );
+        modCatalog = sidecarCat;
+      }
+
+      const checkAst = asLibraryCheckAst(linkedAst, modName);
+
+      // Statically verify dependency module against its catalog (per-file sidecar or attenuated catalog)!
       let checked: CheckedProgram;
       try {
-        checked = checkProgram(linkedAst, pkg.attenuatedCatalog);
+        checked = checkProgram(checkAst, modCatalog, { fnCatalogs: pkgFnCatalogs });
       } catch (err) {
         if (err instanceof SplCompileError) {
           const prefixed = err.diagnostics.map((d) => ({
@@ -733,10 +964,14 @@ export async function auditProjectDependencies(
         capSet.add(cap);
       }
 
-      const { mangledAst, typeMap, fnMap } = buildMangledModuleAst(pkg, i, linkedAst);
-      const modName = rawAst.moduleName ?? stemName(mf.relPath);
+      const { mangledAst, typeMap, fnMap } = buildMangledModuleAst(pkg.name, i, linkedAst, pkg.remap);
       const checkedFnMap = new Map(checked.functions.map((f) => [f.name, f]));
       const modSymbols = new Map<string, ExportedSymbolInfo>();
+
+      for (const fn of rawAst.functions) {
+        const mangledFn = fnMap.get(fn.name);
+        if (mangledFn) pkgFnCatalogs.set(mangledFn, modCatalog);
+      }
 
       for (const td of rawAst.types) {
         const info: ExportedSymbolInfo = {
@@ -780,12 +1015,11 @@ export async function auditProjectDependencies(
       }
 
       exportsBySubmodule.set(modName, modSymbols);
-      const stem = stemName(mf.relPath);
       if (stem !== modName && !exportsBySubmodule.has(stem)) {
         exportsBySubmodule.set(stem, modSymbols);
       }
 
-      modules.push({
+      const auditedMod: AuditedPackageModule = {
         pkgName: pkg.name,
         moduleIndex: i,
         relPath: mf.relPath,
@@ -794,7 +1028,12 @@ export async function auditProjectDependencies(
         checked,
         mangledAst,
         symbols: modSymbols,
-      });
+      };
+      modules.push(auditedMod);
+      pkgSelfModules.set(modName, auditedMod);
+      if (stem !== modName && !pkgSelfModules.has(stem)) {
+        pkgSelfModules.set(stem, auditedMod);
+      }
     }
 
     const capabilities = sortKeysCodePoint(Array.from(capSet));
@@ -875,49 +1114,703 @@ export async function auditProjectDependencies(
   };
 }
 
+interface CandidateSiblingFile {
+  absPath: string;
+  relPath: string;
+  stem: string;
+}
+
+function indexCandidateSiblingFiles(
+  projectDir: string,
+  manifest?: PackageManifest,
+  entryFilePath?: string
+): CandidateSiblingFile[] {
+  const absRoot = path.resolve(projectDir);
+  const absEntry = entryFilePath ? path.resolve(entryFilePath) : undefined;
+  const seen = new Set<string>();
+  const out: CandidateSiblingFile[] = [];
+
+  function addFile(fullPath: string): void {
+    const resolved = path.resolve(fullPath);
+    if (absEntry && resolved === absEntry) return;
+    if (seen.has(resolved)) return;
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) return;
+    if (!resolved.toLowerCase().endsWith(".spl")) return;
+    seen.add(resolved);
+    const rel = path.relative(absRoot, resolved).replace(/\\/g, "/");
+    out.push({
+      absPath: resolved,
+      relPath: rel.startsWith("..") ? path.basename(resolved) : rel,
+      stem: path.basename(resolved, path.extname(resolved)),
+    });
+  }
+
+  function scanDir(dir: string): void {
+    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return;
+    for (const f of sortKeysCodePoint(fs.readdirSync(dir))) {
+      if (f.toLowerCase().endsWith(".spl")) {
+        addFile(path.join(dir, f));
+      }
+    }
+  }
+
+  if (manifest) {
+    for (const modRel of manifest.exports.modules) {
+      addFile(path.resolve(absRoot, modRel));
+    }
+    for (const wf of manifest.workflows ?? []) {
+      if (wf.output) addFile(path.resolve(absRoot, wf.output));
+    }
+  }
+
+  scanDir(path.join(absRoot, "src"));
+  scanDir(absRoot);
+
+  if (absEntry) {
+    const entryDir = path.dirname(absEntry);
+    if (entryDir !== absRoot) {
+      scanDir(path.join(entryDir, "src"));
+      scanDir(entryDir);
+    }
+  }
+
+  return out;
+}
+
+interface ResolvedFileCatalog {
+  catalog: SignatureCatalog;
+  catalogSource: string;
+  hasSidecar: boolean;
+}
+
+function resolvePerFileCatalog(
+  absSplPath: string | undefined,
+  projectDir: string | undefined,
+  manifest: PackageManifest | undefined,
+  manifestPath: string | undefined,
+  rootCatalog: SignatureCatalog,
+  explicitSidecarPath?: string
+): ResolvedFileCatalog {
+  const rootLabel = manifestPath
+    ? path.basename(manifestPath)
+    : "catalog.toml";
+  const rootIsEmpty = isCatalogEmpty(rootCatalog);
+
+  if (absSplPath || explicitSidecarPath) {
+    const resolvedSpl = absSplPath ? path.resolve(absSplPath) : undefined;
+    const absRoot = projectDir
+      ? path.resolve(projectDir)
+      : resolvedSpl
+        ? path.dirname(resolvedSpl)
+        : path.dirname(path.resolve(explicitSidecarPath!));
+
+    // Priority 0: explicit sidecar path passed directly (e.g. `spl translate src/my_fetcher.toml`)
+    let explicitCatalogPath: string | undefined = explicitSidecarPath
+      ? path.resolve(explicitSidecarPath)
+      : undefined;
+
+    // Priority 1: explicit `catalog = "..."` from matching [[workflows]] entry
+    if (!explicitCatalogPath && resolvedSpl && manifest?.workflows) {
+      for (const wf of manifest.workflows) {
+        if (wf.output && wf.catalog && path.resolve(absRoot, wf.output) === resolvedSpl) {
+          explicitCatalogPath = path.resolve(absRoot, wf.catalog);
+          break;
+        }
+      }
+    }
+
+    // Priority 2: auto-discovered sidecar `<stem>.toml` next to `<stem>.spl`
+    const sidecarPath =
+      explicitCatalogPath ?? (resolvedSpl ? findSidecarCatalogForSpl(resolvedSpl, manifestPath) : undefined);
+    if (sidecarPath) {
+      if (!fs.existsSync(sidecarPath)) {
+        throw new Error(`Per-file capability catalog '${sidecarPath}' not found`);
+      }
+      const relSidecar = path.relative(absRoot, sidecarPath).replace(/\\/g, "/");
+      const label = relSidecar.startsWith("..") ? path.basename(sidecarPath) : relSidecar;
+      const sidecarCat = parseCatalogText(fs.readFileSync(sidecarPath, "utf8"), sidecarPath);
+      if (!rootIsEmpty) {
+        validateCatalogWithinCeiling(label, sidecarCat, rootCatalog);
+      }
+      return {
+        catalog: sidecarCat,
+        catalogSource: label,
+        hasSidecar: true,
+      };
+    }
+  }
+
+  // Priority 3: fallback when no sidecar exists
+  if (rootIsEmpty) {
+    return {
+      catalog: createEmptyCatalog(),
+      catalogSource: "(pure — no catalog)",
+      hasSidecar: false,
+    };
+  }
+  return {
+    catalog: rootCatalog,
+    catalogSource: rootLabel,
+    hasSidecar: false,
+  };
+}
+
+interface AuditedSiblingInfo {
+  module: AuditedPackageModule;
+  absPath: string;
+  relPath: string;
+  modName: string;
+  stem: string;
+  resolvedCatalog: ResolvedFileCatalog;
+  ownUsedCapabilities: string[];
+  ownMangledFnNames: string[];
+}
+
+function loadReachableSelfModules(
+  entryAst: ProgramAst,
+  projectDir: string,
+  manifest: PackageManifest | undefined,
+  manifestPath: string | undefined,
+  rootCatalog: SignatureCatalog,
+  audit: ProjectAuditResult,
+  allowedDepNames: Set<string>,
+  entryFilePath?: string
+): {
+  selfSubmodules: Map<string, AuditedPackageModule>;
+  siblings: AuditedSiblingInfo[];
+  fnCatalogs: Map<string, SignatureCatalog>;
+  usedExternalDep: boolean;
+} {
+  const selfSubmodules = new Map<string, AuditedPackageModule>();
+  const siblings: AuditedSiblingInfo[] = [];
+  const fnCatalogs = new Map<string, SignatureCatalog>();
+  let usedExternalDep = false;
+
+  const entrySelfTargets = (entryAst.uses ?? [])
+    .filter((u) => u.modulePath[0] === "self" && u.modulePath.length >= 2)
+    .map((u) => u.modulePath[1]);
+
+  if (entrySelfTargets.length === 0) {
+    return { selfSubmodules, siblings, fnCatalogs, usedExternalDep };
+  }
+
+  const candidates = indexCandidateSiblingFiles(projectDir, manifest, entryFilePath);
+  const byStem = new Map<string, CandidateSiblingFile>();
+  for (const c of candidates) {
+    if (!byStem.has(c.stem)) byStem.set(c.stem, c);
+  }
+  const byDeclaredMod = new Map<string, CandidateSiblingFile>();
+  let scannedDeclaredMods = false;
+
+  function findCandidate(subName: string): CandidateSiblingFile | undefined {
+    const direct = byStem.get(subName);
+    if (direct) return direct;
+    if (!scannedDeclaredMods) {
+      scannedDeclaredMods = true;
+      for (const c of candidates) {
+        try {
+          const text = fs.readFileSync(c.absPath, "utf8");
+          const m = /^\s*module\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/m.exec(text);
+          if (m && !byDeclaredMod.has(m[1])) {
+            byDeclaredMod.set(m[1], c);
+          }
+        } catch {
+          // ignore unreadable candidate
+        }
+      }
+    }
+    return byDeclaredMod.get(subName);
+  }
+
+  const entryNames = new Set<string>();
+  if (entryFilePath) entryNames.add(path.basename(entryFilePath, path.extname(entryFilePath)));
+  if (entryAst.moduleName) entryNames.add(entryAst.moduleName);
+
+  // Demand-driven discovery of all transitively reachable sibling modules
+  const discoveredByAbs = new Map<
+    string,
+    { candidate: CandidateSiblingFile; rawAst: ProgramAst; modName: string; stem: string; relPath: string }
+  >();
+  const queue: string[] = [...entrySelfTargets];
+  const queuedNames = new Set<string>(queue);
+
+  while (queue.length > 0) {
+    const targetName = queue.shift()!;
+    const cand = findCandidate(targetName);
+    if (!cand) continue; // Let resolveUseDeclsIntoAst emit E_UNKNOWN_MODULE with exact span
+    if (discoveredByAbs.has(cand.absPath)) continue;
+
+    const rawSource = normalizeSplSource(fs.readFileSync(cand.absPath, "utf8"));
+    let rawAst: ProgramAst;
+    try {
+      rawAst = parse(rawSource);
+    } catch (err) {
+      if (err instanceof SplCompileError) {
+        throw new SplCompileError(
+          err.diagnostics.map((d) => ({ ...d, message: `[${cand.relPath}] ${d.message}` }))
+        );
+      }
+      throw err;
+    }
+
+    const modName = rawAst.moduleName ?? cand.stem;
+    discoveredByAbs.set(cand.absPath, {
+      candidate: cand,
+      rawAst,
+      modName,
+      stem: cand.stem,
+      relPath: cand.relPath,
+    });
+
+    for (const u of rawAst.uses ?? []) {
+      if (u.modulePath[0] === "self" && u.modulePath.length >= 2) {
+        const nextTarget = u.modulePath[1];
+        if (entryNames.has(nextTarget)) {
+          const entryLabel = entryAst.moduleName ?? (entryFilePath ? path.basename(entryFilePath, ".spl") : "entry");
+          throw new SplCompileError([
+            {
+              code: "E_IMPORT_CYCLE",
+              message: `Circular 'use self::...' import cycle detected: ${entryLabel} -> ${modName} -> ${nextTarget}`,
+              span: u.span,
+            },
+          ]);
+        }
+        if (!queuedNames.has(nextTarget)) {
+          queuedNames.add(nextTarget);
+          queue.push(nextTarget);
+        }
+      } else if (u.modulePath[0] && u.modulePath[0] !== "self") {
+        usedExternalDep = true;
+      }
+    }
+  }
+
+  // Register external dep mangled functions in fnCatalogs against rootCatalog (post-remap host profiles)
+  for (const dep of audit.audited.values()) {
+    for (const mod of dep.modules) {
+      for (const fn of mod.mangledAst.functions) {
+        fnCatalogs.set(fn.name, rootCatalog);
+      }
+    }
+  }
+
+  // Topologically sort reachable siblings (dependencies before dependents)
+  const ordered = toposortSelfModules(Array.from(discoveredByAbs.values()));
+
+  for (let i = 0; i < ordered.length; i++) {
+    const item = ordered[i];
+    const resolvedCatalog = resolvePerFileCatalog(
+      item.candidate.absPath,
+      projectDir,
+      manifest,
+      manifestPath,
+      rootCatalog
+    );
+
+    let linkedAst: ProgramAst;
+    try {
+      linkedAst = resolveUseDeclsIntoAst(item.rawAst, audit.audited, allowedDepNames, selfSubmodules);
+    } catch (err) {
+      if (err instanceof SplCompileError) {
+        throw new SplCompileError(
+          err.diagnostics.map((d) => ({ ...d, message: `[${item.relPath}] ${d.message}` }))
+        );
+      }
+      throw err;
+    }
+
+    const checkAst = asLibraryCheckAst(linkedAst, item.modName);
+
+    let checked: CheckedProgram;
+    try {
+      checked = checkProgram(checkAst, resolvedCatalog.catalog, { fnCatalogs });
+    } catch (err) {
+      if (err instanceof SplCompileError) {
+        throw new SplCompileError(
+          err.diagnostics.map((d) => ({ ...d, message: `[${item.relPath}] ${d.message}` }))
+        );
+      }
+      throw err;
+    }
+
+    // Collect capabilities used specifically by this sibling's own functions
+    const ownFnNames = new Set(item.rawAst.functions.map((f) => f.name));
+    const ownCapSet = new Set<string>();
+    for (const cfn of checked.functions) {
+      if (ownFnNames.has(cfn.name)) {
+        for (const cap of cfn.capabilities ?? []) ownCapSet.add(cap);
+      }
+    }
+    const ownUsedCapabilities = sortKeysCodePoint(ownCapSet);
+
+    const prefix = `__self__${sanitizeIdentPart(item.stem)}__${i}__`;
+    const { mangledAst, typeMap, fnMap } = buildMangledModuleAst(
+      "self",
+      i,
+      linkedAst,
+      undefined,
+      prefix
+    );
+
+    const ownMangledFnNames: string[] = [];
+    for (const fn of item.rawAst.functions) {
+      const mangled = fnMap.get(fn.name);
+      if (mangled) {
+        ownMangledFnNames.push(mangled);
+        fnCatalogs.set(mangled, resolvedCatalog.catalog);
+      }
+    }
+
+    const checkedFnMap = new Map(checked.functions.map((f) => [f.name, f]));
+    const modSymbols = new Map<string, ExportedSymbolInfo>();
+
+    for (const td of item.rawAst.types) {
+      modSymbols.set(td.name, {
+        kind: "type",
+        name: td.name,
+        mangledName: typeMap.get(td.name)!,
+        isPub: Boolean(td.isPub),
+        signature: `pub type ${td.name} = ${formatTypeAstForPrompt(td.typeAst)}`,
+        pkgName: "self",
+        moduleName: item.modName,
+        moduleIndex: i,
+      });
+    }
+
+    for (const fn of item.rawAst.functions) {
+      const cfn = checkedFnMap.get(fn.name);
+      const sig = cfn
+        ? `${cfn.isAsync ? "async " : ""}fn ${fn.name}(${cfn.params
+            .map((p) => `${p.name}: ${canonicalTypeString(p.type)}`)
+            .join(", ")}) -> ${canonicalTypeString(cfn.retType)}`
+        : undefined;
+      modSymbols.set(fn.name, {
+        kind: "fn",
+        name: fn.name,
+        mangledName: fnMap.get(fn.name)!,
+        isPub: Boolean(fn.isPub),
+        isAsync: Boolean(fn.isAsync),
+        signature: sig,
+        pkgName: "self",
+        moduleName: item.modName,
+        moduleIndex: i,
+      });
+    }
+
+    const auditedMod: AuditedPackageModule = {
+      pkgName: "self",
+      moduleIndex: i,
+      relPath: item.relPath,
+      moduleName: item.modName,
+      linkedAst,
+      checked,
+      mangledAst,
+      symbols: modSymbols,
+    };
+
+    selfSubmodules.set(item.modName, auditedMod);
+    if (item.stem !== item.modName && !selfSubmodules.has(item.stem)) {
+      selfSubmodules.set(item.stem, auditedMod);
+    }
+
+    siblings.push({
+      module: auditedMod,
+      absPath: item.candidate.absPath,
+      relPath: item.relPath,
+      modName: item.modName,
+      stem: item.stem,
+      resolvedCatalog,
+      ownUsedCapabilities,
+      ownMangledFnNames,
+    });
+  }
+
+  return { selfSubmodules, siblings, fnCatalogs, usedExternalDep };
+}
+
+export interface LinkAndCheckOptions {
+  projectDir?: string;
+  rootManifest?: PackageManifest;
+  entryFilePath?: string;
+  manifestPath?: string;
+  /** Optional explicit per-file sidecar TOML path for the entry file (overrides stem matching). */
+  entryCatalogPath?: string;
+}
+
 /**
  * Links an SPL root source file against an already-audited project dependency set
- * and statically checks the combined program against `hostCatalog`.
+ * (and any reachable intra-package `use self::<submod>::...` sibling modules),
+ * enforces per-file capability catalogs, and computes the merged master catalog.
  */
 export function linkAndCheckSource(
   rootSource: string,
   hostCatalog: SignatureCatalog,
   audit: ProjectAuditResult,
-  directDepNames: string[]
+  directDepNames: string[],
+  opts: LinkAndCheckOptions = {}
 ): LinkedProjectCheckResult {
   const normalized = normalizeSplSource(rootSource);
   const rawAst = parse(normalized);
-  const linkedAst = resolveUseDeclsIntoAst(rawAst, audit.audited, new Set(directDepNames));
-  const checked = checkProgram(linkedAst, hostCatalog);
+  const allowedDeps = new Set(directDepNames);
+
+  const projectDir =
+    opts.projectDir ??
+    (opts.entryFilePath ? path.dirname(path.resolve(opts.entryFilePath)) : undefined);
+
+  const entryResolved = resolvePerFileCatalog(
+    opts.entryFilePath,
+    projectDir,
+    opts.rootManifest,
+    opts.manifestPath,
+    hostCatalog,
+    opts.entryCatalogPath
+  );
+
+  let selfSubmodules: Map<string, AuditedPackageModule> | undefined;
+  let siblings: AuditedSiblingInfo[] = [];
+  const fnCatalogs = new Map<string, SignatureCatalog>();
+  let usedExternalDep = (rawAst.uses ?? []).some((u) => u.modulePath[0] && u.modulePath[0] !== "self");
+
+  // External dep mangled functions use hostCatalog (already audited pre-remap against attenuatedCatalog)
+  for (const dep of audit.audited.values()) {
+    for (const mod of dep.modules) {
+      for (const fn of mod.mangledAst.functions) {
+        fnCatalogs.set(fn.name, hostCatalog);
+      }
+    }
+  }
+
+  if (projectDir) {
+    const loaded = loadReachableSelfModules(
+      rawAst,
+      projectDir,
+      opts.rootManifest,
+      opts.manifestPath,
+      hostCatalog,
+      audit,
+      allowedDeps,
+      opts.entryFilePath
+    );
+    selfSubmodules = loaded.selfSubmodules;
+    siblings = loaded.siblings;
+    if (loaded.usedExternalDep) usedExternalDep = true;
+    for (const [k, v] of loaded.fnCatalogs) {
+      fnCatalogs.set(k, v);
+    }
+  }
+
+  const linkedAst = resolveUseDeclsIntoAst(rawAst, audit.audited, allowedDeps, selfSubmodules);
+  const checked = checkProgram(
+    linkedAst,
+    entryResolved.catalog,
+    fnCatalogs.size > 0 ? { fnCatalogs } : undefined
+  );
+
+  // Compute entry file's own statically used capabilities
+  const entryOwnFnNames = new Set(rawAst.functions.map((f) => f.name));
+  if (rawAst.topStmts.length > 0) entryOwnFnNames.add("main");
+  const entryOwnCapSet = new Set<string>();
+  for (const cfn of checked.functions) {
+    if (entryOwnFnNames.has(cfn.name)) {
+      for (const cap of cfn.capabilities ?? []) entryOwnCapSet.add(cap);
+    }
+  }
+  const entryOwnUsedCaps = sortKeysCodePoint(entryOwnCapSet);
+
+  // Compute merged master SignatureCatalog across entry + reachable siblings
+  const anySidecar = entryResolved.hasSidecar || siblings.some((s) => s.resolvedCatalog.hasSidecar);
+  let mergedCatalog: SignatureCatalog;
+  if (!anySidecar) {
+    mergedCatalog = hostCatalog;
+  } else {
+    const toMerge: SignatureCatalog[] = [];
+    if (entryResolved.hasSidecar || entryOwnUsedCaps.length > 0) {
+      toMerge.push(entryResolved.catalog);
+    }
+    for (const sib of siblings) {
+      if (sib.resolvedCatalog.hasSidecar || sib.ownUsedCapabilities.length > 0) {
+        toMerge.push(sib.resolvedCatalog.catalog);
+      }
+    }
+    if (usedExternalDep && !isCatalogEmpty(hostCatalog)) {
+      // Include host catalog if an external dep uses remapped host profiles
+      const anyImpureDep = Array.from(audit.audited.values()).some((a) => !a.pure);
+      if (anyImpureDep) toMerge.push(hostCatalog);
+    }
+    mergedCatalog = mergeSignatureCatalogs(toMerge);
+  }
+  const mergedCatalogSha256 = computeCatalogSha256(mergedCatalog);
+
+  const absRoot = projectDir ? path.resolve(projectDir) : undefined;
+  const entryFileDisplay = opts.entryFilePath
+    ? absRoot
+      ? (() => {
+          const rel = path.relative(absRoot, path.resolve(opts.entryFilePath)).replace(/\\/g, "/");
+          return rel.startsWith("..") ? path.basename(opts.entryFilePath) : rel;
+        })()
+      : path.basename(opts.entryFilePath)
+    : rawAst.moduleName
+      ? `${rawAst.moduleName}.spl`
+      : "<entry>";
+  const entryModName =
+    rawAst.moduleName ??
+    (opts.entryFilePath ? path.basename(opts.entryFilePath, path.extname(opts.entryFilePath)) : "main");
+
+  const entrySourceLabel =
+    !entryResolved.hasSidecar && anySidecar && entryOwnUsedCaps.length === 0
+      ? "(pure — no sidecar)"
+      : entryResolved.catalogSource;
+  const entryDeclared =
+    !entryResolved.hasSidecar && anySidecar && entryOwnUsedCaps.length === 0
+      ? []
+      : describeCatalogCapabilities(entryResolved.catalog);
+
+  const moduleCapabilities: ModuleCapabilityReport[] = [
+    {
+      file: entryFileDisplay,
+      moduleName: entryModName,
+      role: "entry",
+      catalogSource: entrySourceLabel,
+      declaredCapabilities: entryDeclared,
+      usedCapabilities: entryOwnUsedCaps,
+    },
+    ...siblings.map((sib): ModuleCapabilityReport => {
+      const pureNoSidecar =
+        !sib.resolvedCatalog.hasSidecar && anySidecar && sib.ownUsedCapabilities.length === 0;
+      return {
+        file: sib.relPath,
+        moduleName: sib.modName,
+        role: "sibling",
+        catalogSource: pureNoSidecar ? "(pure — no sidecar)" : sib.resolvedCatalog.catalogSource,
+        declaredCapabilities: pureNoSidecar ? [] : describeCatalogCapabilities(sib.resolvedCatalog.catalog),
+        usedCapabilities: sib.ownUsedCapabilities,
+      };
+    }),
+  ];
+
   return {
     source: normalized,
     sha256: sha256Hex(normalized),
-    catalogSha256: computeCatalogSha256(hostCatalog),
+    catalogSha256: mergedCatalogSha256,
     capabilities: checked.capabilities,
     ast: linkedAst,
     rawAst,
     linkedAst,
     checked,
     audit,
+    mergedCatalog,
+    mergedCatalogSha256,
+    hasSplitOrMultisource: anySidecar || siblings.length > 0,
+    moduleCapabilities,
   };
 }
 
 /**
- * Convenience helper: audits dependencies of `projectDir` + `rootManifest` and links/checks `rootSource`.
+ * Convenience helper: audits dependencies of `projectDir` + `rootManifest`,
+ * links any external dependencies and intra-package `use self::...` siblings,
+ * enforces per-file capability catalogs, and computes the merged master catalog.
  */
 export async function auditAndLinkProject(
   rootSource: string,
   projectDir: string,
   rootManifest: PackageManifest,
-  opts: ResolveDependenciesOptions = {}
+  opts: AuditAndLinkOptions = {}
 ): Promise<LinkedProjectCheckResult> {
   const audit = await auditProjectDependencies(projectDir, rootManifest, opts);
   return linkAndCheckSource(
     rootSource,
     rootManifest.catalog,
     audit,
-    Object.keys(rootManifest.dependencies)
+    Object.keys(rootManifest.dependencies),
+    {
+      projectDir,
+      rootManifest,
+      entryFilePath: opts.entryFilePath,
+      manifestPath: opts.manifestPath,
+    }
   );
+}
+
+/**
+ * Collects exported `pub fn` and `pub type` symbols from sibling `.spl` files in `projectDir`
+ * so `spl translate` can grammar-lock and prompt `use self::<submod>::{ ... };`.
+ */
+export function collectSiblingImportsForTranslate(
+  projectDir: string,
+  manifest?: PackageManifest,
+  opts: { excludeFilePath?: string } = {}
+): { importedModules: Record<string, string[]>; importedSignatures: string[] } {
+  const importedModules: Record<string, string[]> = {};
+  const importedSignatures: string[] = [];
+  const candidates = indexCandidateSiblingFiles(projectDir, manifest, opts.excludeFilePath);
+
+  for (const cand of candidates) {
+    let rawAst: ProgramAst;
+    try {
+      const src = normalizeSplSource(fs.readFileSync(cand.absPath, "utf8"));
+      rawAst = parse(src);
+    } catch {
+      // Skip incomplete/unparseable sibling files while translating
+      continue;
+    }
+
+    const modName = rawAst.moduleName ?? cand.stem;
+    const modKey = `self::${modName}`;
+    const pubNames: string[] = [];
+
+    for (const td of rawAst.types) {
+      if (!td.isPub) continue;
+      pubNames.push(td.name);
+      importedSignatures.push(
+        `use ${modKey}::${td.name}; // pub type ${td.name} = ${formatTypeAstForPrompt(td.typeAst)}`
+      );
+    }
+    for (const fn of rawAst.functions) {
+      if (!fn.isPub) continue;
+      pubNames.push(fn.name);
+      const paramsStr = fn.params
+        .map((p) => `${p.name}: ${formatTypeAstForPrompt(p.typeAst)}`)
+        .join(", ");
+      const retStr = formatTypeAstForPrompt(fn.retTypeAst);
+      importedSignatures.push(
+        `use ${modKey}::${fn.name}; // ${fn.isAsync ? "async " : ""}fn ${fn.name}(${paramsStr}) -> ${retStr}`
+      );
+    }
+
+    const sortedPubs = sortKeysCodePoint(new Set(pubNames));
+    if (sortedPubs.length > 0) {
+      importedModules[modKey] = sortedPubs;
+    }
+  }
+
+  return { importedModules, importedSignatures };
+}
+
+/**
+ * Renders the per-file capability scan and computed merged master capabilities report.
+ */
+export function formatMasterCapabilitiesSummary(result: LinkedProjectCheckResult): string {
+  const lines: string[] = ["Computed merged master capabilities:"];
+  lines.push("  Modules:");
+  for (const mod of result.moduleCapabilities) {
+    const usedStr =
+      mod.usedCapabilities.length > 0
+        ? `[${mod.usedCapabilities.join(", ")}]`
+        : "[pure — 0 capabilities]";
+    const tag = mod.role === "entry" ? "entry" : `self::${mod.moduleName}`;
+    lines.push(`    - ${mod.file} (${tag}, catalog: ${mod.catalogSource})  used: ${usedStr}`);
+  }
+  const mergedUsed =
+    result.capabilities.length > 0
+      ? `[${result.capabilities.join(", ")}]`
+      : "[pure — 0 capabilities]";
+  const mergedDeclared = describeCatalogCapabilities(result.mergedCatalog);
+  const declaredStr =
+    mergedDeclared.length > 0 ? `[${mergedDeclared.join(", ")}]` : "[none]";
+  lines.push(`  Master capabilities (used): ${mergedUsed}`);
+  lines.push(`  Master catalog (declared): ${declaredStr}`);
+  lines.push(`  master_catalog_sha256: ${result.mergedCatalogSha256}`);
+  return lines.join("\n");
 }
 
 /**

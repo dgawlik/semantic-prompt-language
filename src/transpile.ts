@@ -1,11 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { SignatureCatalog, createEmptyCatalog } from "./catalog.js";
+import { SignatureCatalog, createEmptyCatalog, mergeSignatureCatalogs } from "./catalog.js";
 import { auditAndLinkProject } from "./linker.js";
 import {
+  PackageManifest,
   ResolveDependenciesOptions,
   discoverPackageModuleFiles,
   findManifestInDir,
+  findSidecarCatalogForSpl,
   parsePackageManifestText,
 } from "./package.js";
 import { parse } from "./parser.js";
@@ -614,12 +616,13 @@ export function transpileToTypeScript(ast: ProgramAst, opts: TranspileOptions = 
     lines.push("");
   }
 
-  const rootFns = ast.functions.filter((f) => !f.name.startsWith("__pkg_"));
+  const isInternalName = (n: string) => n.startsWith("__pkg_") || n.startsWith("__self__");
+  const rootFns = ast.functions.filter((f) => !isInternalName(f.name));
   const hasExplicitPub =
-    rootFns.some((f) => f.isPub) || ast.types.some((t) => !t.name.startsWith("__pkg_") && t.isPub);
+    rootFns.some((f) => f.isPub) || ast.types.some((t) => !isInternalName(t.name) && t.isPub);
 
   for (const td of ast.types) {
-    const isInternal = td.name.startsWith("__pkg_");
+    const isInternal = isInternalName(td.name);
     const exp = !isInternal && (td.isPub || !hasExplicitPub) ? "export " : "";
     if (td.typeAst.kind === "t_record") {
       lines.push(`${exp}interface ${td.name} {`);
@@ -639,7 +642,7 @@ export function transpileToTypeScript(ast: ProgramAst, opts: TranspileOptions = 
   if (ast.states.length > 0) lines.push("");
 
   for (const fn of ast.functions) {
-    const isInternal = fn.name.startsWith("__pkg_");
+    const isInternal = isInternalName(fn.name);
     const exp = !isInternal && (fn.isPub || !hasExplicitPub) ? "export " : "";
     const asyncKw = fn.isAsync ? "async " : "";
     const params = fn.params.map((p) => `${p.name}: ${tsType(p.typeAst)}`).join(", ");
@@ -1068,19 +1071,27 @@ export async function buildSplTarget(
     const source = fs.readFileSync(resolvedInput, "utf8");
     const projectDir = path.dirname(resolvedInput);
     const manifestPath = findManifestInDir(projectDir);
-    let ast: ProgramAst;
+    const sidecarPath = findSidecarCatalogForSpl(resolvedInput, manifestPath);
+    const rawAst = parse(source);
+    const needsLink =
+      Boolean(sidecarPath) ||
+      (rawAst.uses?.length ?? 0) > 0 ||
+      Boolean(manifestPath && Object.keys(parsePackageManifestText(fs.readFileSync(manifestPath, "utf8"), manifestPath).dependencies).length > 0);
+    let ast: ProgramAst = rawAst;
     let catalog: SignatureCatalog = createEmptyCatalog();
-    if (manifestPath) {
-      const manifest = parsePackageManifestText(fs.readFileSync(manifestPath, "utf8"), manifestPath);
-      catalog = manifest.catalog;
-      if (Object.keys(manifest.dependencies).length > 0) {
-        const linked = await auditAndLinkProject(source, projectDir, manifest, opts);
-        ast = linked.linkedAst;
-      } else {
-        ast = parse(source);
-      }
-    } else {
-      ast = parse(source);
+    if (needsLink) {
+      const manifest: PackageManifest = manifestPath
+        ? parsePackageManifestText(fs.readFileSync(manifestPath, "utf8"), manifestPath)
+        : { exports: { modules: [] }, dependencies: {}, catalog: createEmptyCatalog() };
+      const linked = await auditAndLinkProject(source, projectDir, manifest, {
+        ...opts,
+        entryFilePath: resolvedInput,
+        manifestPath,
+      });
+      ast = linked.linkedAst;
+      catalog = linked.mergedCatalog;
+    } else if (manifestPath) {
+      catalog = parsePackageManifestText(fs.readFileSync(manifestPath, "utf8"), manifestPath).catalog;
     }
 
     const runtimePath = path.join(
@@ -1123,7 +1134,26 @@ export async function buildSplTarget(
   const manifest = parsePackageManifestText(fs.readFileSync(manifestPath, "utf8"), manifestPath);
   const pkgName = manifest.package?.name ?? path.basename(projectDir);
   const pkgVersion = manifest.package?.version ?? "0.1.0";
-  const modFiles = discoverPackageModuleFiles(projectDir, manifest);
+
+  // App packages with `[entry]` (and no `[exports].modules`) build from their entry file (which links siblings)
+  let modFiles: ReturnType<typeof discoverPackageModuleFiles>;
+  if (manifest.entry?.file && manifest.exports.modules.length === 0) {
+    const absEntry = path.resolve(projectDir, manifest.entry.file);
+    if (!fs.existsSync(absEntry)) {
+      throw new Error(`App entry file '${manifest.entry.file}' not found in '${projectDir}'`);
+    }
+    const rawEntry = fs.readFileSync(absEntry, "utf8").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const sidecarCatalogPath = findSidecarCatalogForSpl(absEntry, manifestPath);
+    modFiles = [
+      {
+        relPath: manifest.entry.file.replace(/\\/g, "/"),
+        source: rawEntry,
+        ...(sidecarCatalogPath ? { sidecarCatalogPath } : {}),
+      },
+    ];
+  } else {
+    modFiles = discoverPackageModuleFiles(projectDir, manifest, manifestPath);
+  }
   if (modFiles.length === 0) {
     throw new Error(`No .spl module files found in '${projectDir}'`);
   }
@@ -1132,25 +1162,26 @@ export async function buildSplTarget(
   const codeDir = target === "ts" ? path.join(resolvedOut, "src") : path.join(resolvedOut, pyPkgName);
   fs.mkdirSync(codeDir, { recursive: true });
 
-  const runtimePath = path.join(
-    codeDir,
-    target === "ts" ? SPL_TS_RUNTIME_FILENAME : SPL_PY_RUNTIME_FILENAME
-  );
-  fs.writeFileSync(
-    runtimePath,
-    target === "ts" ? getSplTypeScriptRuntime(manifest.catalog) : getSplPythonRuntime(manifest.catalog),
-    "utf8"
-  );
-  emittedFiles.push(runtimePath);
-
   const modStems: string[] = [];
+  const mergedCatalogs: SignatureCatalog[] = [];
   for (const mf of modFiles) {
-    let ast: ProgramAst;
-    if (Object.keys(manifest.dependencies).length > 0) {
-      const linked = await auditAndLinkProject(mf.source, projectDir, manifest, opts);
+    const absModPath = path.resolve(projectDir, mf.relPath);
+    const rawAst = parse(mf.source);
+    const needsLink =
+      Boolean(mf.sidecarCatalogPath) ||
+      (rawAst.uses?.length ?? 0) > 0 ||
+      Object.keys(manifest.dependencies).length > 0;
+    let ast: ProgramAst = rawAst;
+    if (needsLink) {
+      const linked = await auditAndLinkProject(mf.source, projectDir, manifest, {
+        ...opts,
+        entryFilePath: absModPath,
+        manifestPath,
+      });
       ast = linked.linkedAst;
+      mergedCatalogs.push(linked.mergedCatalog);
     } else {
-      ast = parse(mf.source);
+      mergedCatalogs.push(manifest.catalog);
     }
     const stem = path.basename(mf.relPath, ".spl");
     modStems.push(stem);
@@ -1162,6 +1193,19 @@ export async function buildSplTarget(
     fs.writeFileSync(outFile, code, "utf8");
     emittedFiles.push(outFile);
   }
+
+  const masterCatalog =
+    mergedCatalogs.length > 0 ? mergeSignatureCatalogs(mergedCatalogs) : manifest.catalog;
+  const runtimePath = path.join(
+    codeDir,
+    target === "ts" ? SPL_TS_RUNTIME_FILENAME : SPL_PY_RUNTIME_FILENAME
+  );
+  fs.writeFileSync(
+    runtimePath,
+    target === "ts" ? getSplTypeScriptRuntime(masterCatalog) : getSplPythonRuntime(masterCatalog),
+    "utf8"
+  );
+  emittedFiles.push(runtimePath);
 
   if (target === "ts") {
     const barrelPath = path.join(codeDir, "index.ts");
@@ -1335,7 +1379,8 @@ export async function buildSplTarget(
       "        fn_name = args[0]",
       "        rest = args[1:]",
       "    if fn_name not in fns:",
-      '        print(f"Unknown function {fn_name!r}. Available: {", ".join(sorted(fns.keys()))}", file=sys.stderr)',
+      "        avail = ', '.join(sorted(fns.keys()))",
+      '        print(f"Unknown function {fn_name!r}. Available: {avail}", file=sys.stderr)',
       "        sys.exit(1)",
       "    fn = fns[fn_name]",
       "    pos_args: list[object] = []",

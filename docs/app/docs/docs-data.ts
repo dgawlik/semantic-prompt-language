@@ -193,7 +193,7 @@ export const CFG_LOCK_ROWS = [
   { source: "[fs]", locked: "Only permitted fs.<op> operations (read, write, list, walk, ...) and declared virtual root names exist in the grammar." },
   { source: "[web.search] / [web.fetch]", locked: "Omitted completely when disabled; [web.fetch] locks allowed HTTP method strings." },
   { source: "[shell] / [tools] / [mcp]", locked: "Locks profile/tool/MCP server paths and accepted argument record keys." },
-  { source: "[dependencies]", locked: "Locks use <pkg>::{ ... }; strictly to installed package names and exported pub symbols, and injects full signatures into the prompt." },
+  { source: "[dependencies] & self::", locked: "Locks use <pkg>::{ ... }; and intra-package use self::<submod>::{ ... }; strictly to exported pub symbols and injects full signatures into the prompt." },
 ];
 
 export const RUNTIME_LIMIT_ROWS = [
@@ -253,17 +253,33 @@ pub async fn run_pipeline(scores: List[Int], note: Str) -> { boxes: List[ScoreBo
   return #{ boxes, summary };
 }`;
 
-export const MULTIMODULE_AUDIT_OUT = `$ spl audit
+export const MULTIMODULE_AUDIT_OUT = `$ spl audit workflow.spl
+Computed merged master capabilities:
+  Modules:
+    - workflow.spl (entry, catalog: workflow.toml)  used: [fs:out:write]
+    - src/helpers.spl (self::helpers, catalog: (pure — no catalog))  used: [pure — 0 capabilities]
+    - src/reader.spl (self::reader, catalog: src/reader.toml)  used: [fs:data:read]
+  Master capabilities (used): [fs:data:read, fs:out:write]
+  Master catalog (declared): [fs:data[exists,list,read,stat,walk], fs:out[append,exists,list,read,stat,walk,write]]
+  master_catalog_sha256: 8d2f41a9...
+
 invoice_pipeline v0.1.0
 ├── math_pkg v0.1.0    [pure — 0 capabilities]
 └── summarizer v0.2.0  [model:extractor] (remapped: model:extractor->fast)
-lock_sha256: 9f4c81e2...
+lock_sha256: 9f4c81e2...`;
 
-# If a dependency adds ungranted capabilities in its own manifest:
-$ spl audit
-Error: Capability audit error for dependency 'math_pkg': package manifest declares ungranted capabilities:
-  - model 'default' (grant via [dependencies.math_pkg.grant.models])
-  - web.fetch (domains: *, methods: GET, HEAD) (grant via [dependencies.math_pkg.grant.web.fetch])`;
+export const SPLIT_WORKFLOWS_TOML = `# spl.toml — Split per-file capability sidecars (<stem>.toml) + ordered [[workflows]]
+# Leave root capabilities empty for bottom-up merge, or declare a root ceiling that all sidecars must stay within.
+
+[[workflows]]
+output = "src/reader.spl"
+catalog = "src/reader.toml"      # sidecar: grants ONLY [fs] data = "read"
+prompt = "Export pub fn load_input() -> Str that reads input.txt from the data root."
+
+[[workflows]]
+output = "workflow.spl"
+catalog = "workflow.toml"        # sidecar: grants ONLY [fs] out = "readwrite"
+prompt = "Import load_input via use self::reader::{ load_input }; normalize it and write result.txt to out."`;
 
 export const FULL_CATALOG_TOML = `# Both spl.toml and catalog.toml use the exact same parser.
 # Auto-discovery precedence: spl.toml -> catalog.toml -> catalog.json

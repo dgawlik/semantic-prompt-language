@@ -1,0 +1,9 @@
+[workflow]
+prompt = """
+Export a pub async fn fetch_repo(repo: Str) -> Str that fetches
+https://api.github.com/repos/${repo} and returns the response body.
+"""
+
+[web.fetch]
+domains = ["api.github.com"]
+methods = ["GET"]

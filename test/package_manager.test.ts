@@ -647,21 +647,23 @@ describe("SPL Packaging, Capability-Audited Dependencies, Sparse Registry & Dual
     const unrelatedDir = path.join(root, "outside");
     fs.mkdirSync(unrelatedDir, { recursive: true });
 
-    // 1. spl init --lib scaffolds spl.toml + src/<pkg>.spl
+    // 1. spl init --lib scaffolds catalog.toml + src/<pkg>.spl
     execFileSync(process.execPath, [CLI_BIN, "init", "--lib", libDir, "--name", "math_lib"], {
       cwd: root,
       encoding: "utf8",
     });
-    assert.ok(fs.existsSync(path.join(libDir, "spl.toml")));
+    assert.ok(fs.existsSync(path.join(libDir, "catalog.toml")));
     assert.ok(fs.existsSync(path.join(libDir, "src", "math_lib.spl")));
 
     // Add a declared capability to math_lib so we can test spl grant --from-manifest
-    fs.appendFileSync(path.join(libDir, "spl.toml"), '\n[models]\ndefault = "gpt-6-luna"\n', "utf8");
+    fs.appendFileSync(path.join(libDir, "catalog.toml"), '\n[models]\ndefault = "gpt-6-luna"\n', "utf8");
 
-    // 2. Scaffold consumer via plain spl init (catalog.toml with gpt-6-luna)
+    // 2. Scaffold consumer app via plain spl init (catalog.toml with kind = "app", [entry], and gpt-6-luna)
     execFileSync(process.execPath, [CLI_BIN, "init", appDir], { cwd: root, encoding: "utf8" });
     const appCat = path.join(appDir, "catalog.toml");
     assert.ok(fs.readFileSync(appCat, "utf8").includes('default = "gpt-6-luna"'));
+    assert.ok(fs.readFileSync(appCat, "utf8").includes('kind = "app"'));
+    assert.ok(fs.existsSync(path.join(appDir, "src", "main.spl")));
 
     // 3. spl add writes table header [dependencies.pure_lib] (never non-extensible inline table)
     const pureLibDir = path.join(root, "pure_lib");
@@ -688,8 +690,8 @@ describe("SPL Packaging, Capability-Audited Dependencies, Sparse Registry & Dual
     assert.ok(afterGrantToml.includes("[dependencies.math_lib.grant.models]"));
     assert.ok(afterGrantToml.includes('default = "default"'));
 
-    // 4. Target-relative manifest discovery: check consumer workflow from an unrelated cwd WITHOUT -c!
-    const wfPath = path.join(appDir, "workflow.spl");
+    // 4. Target-relative manifest discovery: write consumer app entry src/main.spl and check from unrelated cwd WITHOUT -c!
+    const wfPath = path.join(appDir, "src", "main.spl");
     fs.writeFileSync(
       wfPath,
       [

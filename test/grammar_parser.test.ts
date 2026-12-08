@@ -222,13 +222,30 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
     assert.equal(upperTypeRx.test("Str"), false);
     assert.equal(upperTypeRx.test("my_var"), false);
 
-    // Bare '$' inside TEMPLATE_TEXT regex (no lookarounds)
-    const tmplMatch = /TEMPLATE_TEXT: \/(.+)\//.exec(fileGrammar);
-    assert.ok(tmplMatch);
-    const tmplRx = new RegExp(`^(${tmplMatch[1]})$`);
-    assert.equal(tmplRx.test("Total: $100"), true);
-    assert.equal(tmplRx.test("Cost: $$50.00 and $HOME"), true);
-    assert.equal(tmplRx.test("hello ${x}"), false, "TEMPLATE_TEXT must stop before '${'");
+    // Fused delimiter template tokens (no lookarounds; prevents BPE `$` + `{` split from trapping TEMPLATE_TEXT)
+    const noSubMatch = /TEMPLATE_NO_SUB: \/(.+)\//.exec(fileGrammar);
+    const headMatch = /TEMPLATE_HEAD: \/(.+)\//.exec(fileGrammar);
+    const midMatch = /TEMPLATE_MIDDLE: \/(.+)\//.exec(fileGrammar);
+    const tailMatch = /TEMPLATE_TAIL: \/(.+)\//.exec(fileGrammar);
+    assert.ok(noSubMatch && headMatch && midMatch && tailMatch);
+    const noSubRx = new RegExp(`^(${noSubMatch[1]})$`);
+    const headRx = new RegExp(`^(${headMatch[1]})$`);
+    const midRx = new RegExp(`^(${midMatch[1]})$`);
+    const tailRx = new RegExp(`^(${tailMatch[1]})$`);
+
+    assert.equal(noSubRx.test("`Total: $100`"), true);
+    assert.equal(noSubRx.test("`Cost: $$50.00 and $HOME`"), true);
+    assert.equal(noSubRx.test("`trailing $`"), true);
+    assert.equal(noSubRx.test("`hello ${x}`"), false, "TEMPLATE_NO_SUB must reject unescaped '${'");
+    assert.equal(headRx.test("`https://api.github.com/repos/${"), true);
+    assert.equal(headRx.test("`Price: $100 for ${"), true);
+    assert.equal(headRx.test("`Cost: $${"), true);
+    assert.equal(headRx.test("`hello`"), false);
+    assert.equal(midRx.test("}/issues/${"), true);
+    assert.equal(midRx.test("}${"), true);
+    assert.equal(tailRx.test("}`"), true);
+    assert.equal(tailRx.test("} ($$5 off)`"), true);
+    assert.equal(tailRx.test("} ${x}`"), false);
 
     // End-to-end compile & run with bare '$' in template and unambiguous `as` + bitwise `|`
     const src = `

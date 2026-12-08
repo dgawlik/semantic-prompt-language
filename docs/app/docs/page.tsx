@@ -20,6 +20,7 @@ import {
   MULTIMODULE_APP_SPL,
   MULTIMODULE_AUDIT_OUT,
   MULTIMODULE_LIB_SPL,
+  SPLIT_WORKFLOWS_TOML,
   OPENAPI_CLI,
   OPENAPI_USAGE_SPL,
   REPLAY_CLI,
@@ -444,15 +445,16 @@ export default function DocsPage() {
             <SectionHeader
               num="03"
               eyebrow="Multi-Module Projects"
-              title="Packages, pub/use Visibility, Mangling & Sparse Registries"
+              title="Packages, use self:: Siblings, Split Capabilities & Sparse Registries"
               summary={
                 <>
-                  Share reusable SPL modules via local paths, Git repos, or Cargo-style sparse registries (
-                  <code className="font-semibold text-neutral-950">.splpkg</code>). Dependencies default to{" "}
-                  <strong>pure (0 capabilities)</strong>, are linked in topological post-order with deterministic{" "}
-                  <code className="font-semibold text-neutral-950">__pkg_&lt;name&gt;__&lt;idx&gt;__&lt;sym&gt;</code>{" "}
-                  AST mangling and profile remapping, and are pinned in{" "}
-                  <code className="font-semibold text-neutral-950">spl.lock</code>.
+                  Organize projects across sibling files with{" "}
+                  <code className="font-semibold text-neutral-950">use self::&lt;submod&gt;::...</code> and per-file{" "}
+                  <code className="font-semibold text-neutral-950">&lt;stem&gt;.toml</code> capability sidecars, or share
+                  reusable packages via local paths, Git repos, or sparse registries (
+                  <code className="font-semibold text-neutral-950">.splpkg</code>). Entry points scan all reachable
+                  modules, enforce per-file least privilege + optional root ceiling, and print the computed merged
+                  master capabilities.
                 </>
               }
             />
@@ -462,8 +464,9 @@ export default function DocsPage() {
               <CodeBlock code={MULTIMODULE_APP_SPL} language="spl" title="Consumer: workflow.spl" showLineNumbers />
             </div>
 
-            <div className="mt-5">
-              <CodeBlock code={MULTIMODULE_AUDIT_OUT} language="text" title="Static Capability Audit & Ungranted Manifest Rejection" />
+            <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
+              <CodeBlock code={SPLIT_WORKFLOWS_TOML} language="toml" title="Split Per-File Capabilities & [[workflows]] (spl.toml)" showLineNumbers />
+              <CodeBlock code={MULTIMODULE_AUDIT_OUT} language="text" title="Computed Merged Master Capabilities & Dependency Audit" />
             </div>
           </section>
 

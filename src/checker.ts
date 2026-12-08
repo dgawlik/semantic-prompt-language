@@ -93,6 +93,7 @@ export interface CheckedFunction {
   body: BlockStmt;
   localsCount: number;
   localTypes: SplType[];
+  capabilities?: string[];
 }
 
 export interface CheckedProgram {
@@ -105,11 +106,24 @@ export interface CheckedProgram {
   stmtMeta: Map<Stmt, StmtMeta>;
 }
 
+export interface CheckProgramOptions {
+  /**
+   * Optional per-function capability catalog overrides (keyed by function name in the AST,
+   * e.g. mangled sibling/dependency function names or `"main"`). Functions without an entry
+   * fall back to the default `catalog` passed to `checkProgram`.
+   */
+  fnCatalogs?: Map<string, SignatureCatalog>;
+}
+
 const RESERVED_BUILTIN_NS = new Set(["str", "list", "map", "math", "json", "seq", "rec", "sys"]);
 const EFFECT_NS = new Set(["model", "web", "fs", "shell", "tool", "mcp"]);
 
-export function checkProgram(ast: ProgramAst, catalog: SignatureCatalog): CheckedProgram {
-  const checker = new Checker(ast, catalog);
+export function checkProgram(
+  ast: ProgramAst,
+  catalog: SignatureCatalog,
+  opts?: CheckProgramOptions
+): CheckedProgram {
+  const checker = new Checker(ast, catalog, opts?.fnCatalogs);
   return checker.run();
 }
 
@@ -142,6 +156,8 @@ class Checker {
   private states = new Map<string, CheckedState>();
   private fnSigs = new Map<string, { params: SplType[]; retType: SplType; isAsync: boolean; decl: FnDecl }>();
   private capabilities = new Set<string>();
+  private currentFnCapabilities = new Set<string>();
+  private activeCatalog: SignatureCatalog;
 
   private exprMeta = new Map<Expr, ExprMeta>();
   private stmtMeta = new Map<Stmt, StmtMeta>();
@@ -153,6 +169,11 @@ class Checker {
   private loopDepth = 0;
   private pureMode = false;
 
+  private recordCapability(cap: string): void {
+    this.capabilities.add(cap);
+    this.currentFnCapabilities.add(cap);
+  }
+
   private allocLocalSlot(type: SplType): number {
     const slot = this.currentLocalTypes.length;
     this.currentLocalTypes.push(type);
@@ -161,8 +182,11 @@ class Checker {
 
   constructor(
     private readonly ast: ProgramAst,
-    private readonly catalog: SignatureCatalog
-  ) {}
+    private readonly catalog: SignatureCatalog,
+    private readonly fnCatalogs?: Map<string, SignatureCatalog>
+  ) {
+    this.activeCatalog = catalog;
+  }
 
   private err(code: string, message: string, span?: Span, expected?: string, found?: string): void {
     this.diagnostics.push({ code, message, span, expected, found });
@@ -510,95 +534,111 @@ class Checker {
   }
 
   private checkFunction(fn: FnDecl, paramTypes: SplType[], retType: SplType): CheckedFunction {
-    const modScope = this.createModuleScope();
-    const fnScope = new Scope(modScope);
-    this.currentLocalTypes = [];
-    this.currentFnRetType = retType;
-    this.currentFnIsAsync = Boolean(fn.isAsync);
-    this.inAwaitExpr = false;
-    this.loopDepth = 0;
+    const prevCatalog = this.activeCatalog;
+    this.activeCatalog = this.fnCatalogs?.get(fn.name) ?? this.catalog;
+    this.currentFnCapabilities = new Set<string>();
+    try {
+      const modScope = this.createModuleScope();
+      const fnScope = new Scope(modScope);
+      this.currentLocalTypes = [];
+      this.currentFnRetType = retType;
+      this.currentFnIsAsync = Boolean(fn.isAsync);
+      this.inAwaitExpr = false;
+      this.loopDepth = 0;
 
-    const checkedParams: Array<{ name: string; type: SplType; slot: number }> = [];
-    for (let i = 0; i < fn.params.length; i++) {
-      const p = fn.params[i];
-      if (fnScope.vars.has(p.name)) {
-        this.err("E_DUPLICATE_BINDING", `Duplicate parameter '${p.name}'`, p.span);
-        continue;
+      const checkedParams: Array<{ name: string; type: SplType; slot: number }> = [];
+      for (let i = 0; i < fn.params.length; i++) {
+        const p = fn.params[i];
+        if (fnScope.vars.has(p.name)) {
+          this.err("E_DUPLICATE_BINDING", `Duplicate parameter '${p.name}'`, p.span);
+          continue;
+        }
+        const slot = this.allocLocalSlot(paramTypes[i]);
+        fnScope.vars.set(p.name, { kind: "local", slot, mutable: false, type: paramTypes[i] });
+        checkedParams.push({ name: p.name, type: paramTypes[i], slot });
       }
-      const slot = this.allocLocalSlot(paramTypes[i]);
-      fnScope.vars.set(p.name, { kind: "local", slot, mutable: false, type: paramTypes[i] });
-      checkedParams.push({ name: p.name, type: paramTypes[i], slot });
-    }
 
-    const alwaysReturns = this.checkBlock(fn.body, fnScope, false);
-    if (retType.kind !== "void" && !alwaysReturns) {
-      this.err(
-        "E_MISSING_RETURN",
-        `Function '${fn.name}' must return a value of type '${canonicalTypeString(retType)}' on all paths`,
-        fn.span
-      );
-    }
+      const alwaysReturns = this.checkBlock(fn.body, fnScope, false);
+      if (retType.kind !== "void" && !alwaysReturns) {
+        this.err(
+          "E_MISSING_RETURN",
+          `Function '${fn.name}' must return a value of type '${canonicalTypeString(retType)}' on all paths`,
+          fn.span
+        );
+      }
 
-    return {
-      name: fn.name,
-      ...(fn.isPub ? { isPub: true } : {}),
-      ...(fn.isAsync ? { isAsync: true } : {}),
-      params: checkedParams,
-      retType,
-      body: fn.body,
-      localsCount: this.currentLocalTypes.length,
-      localTypes: [...this.currentLocalTypes],
-    };
+      return {
+        name: fn.name,
+        ...(fn.isPub ? { isPub: true } : {}),
+        ...(fn.isAsync ? { isAsync: true } : {}),
+        params: checkedParams,
+        retType,
+        body: fn.body,
+        localsCount: this.currentLocalTypes.length,
+        localTypes: [...this.currentLocalTypes],
+        capabilities: sortKeysCodePoint(this.currentFnCapabilities),
+      };
+    } finally {
+      this.activeCatalog = prevCatalog;
+    }
   }
 
   private checkSyntheticMain(body: BlockStmt): CheckedFunction {
-    const modScope = this.createModuleScope();
-    const fnScope = new Scope(modScope);
-    this.currentLocalTypes = [];
-    this.loopDepth = 0;
+    const prevCatalog = this.activeCatalog;
+    this.activeCatalog = this.fnCatalogs?.get("main") ?? this.catalog;
+    this.currentFnCapabilities = new Set<string>();
+    try {
+      const modScope = this.createModuleScope();
+      const fnScope = new Scope(modScope);
+      this.currentLocalTypes = [];
+      this.loopDepth = 0;
 
-    // Infer unified return type from top-level return statements
-    const inferredReturns: SplType[] = [];
-    this.currentFnRetType = T_JSON; // sentinel while collecting returns? Better: two-pass or infer directly!
-    // Collect return types cleanly by tracking a collector array:
-    this.syntheticReturnCollector = inferredReturns;
-    this.checkBlock(body, fnScope, false);
-    this.syntheticReturnCollector = null;
+      // Infer unified return type from top-level return statements
+      const inferredReturns: SplType[] = [];
+      this.currentFnRetType = T_JSON; // sentinel while collecting returns? Better: two-pass or infer directly!
+      // Collect return types cleanly by tracking a collector array:
+      this.syntheticReturnCollector = inferredReturns;
+      this.checkBlock(body, fnScope, false);
+      this.syntheticReturnCollector = null;
 
-    let retType: SplType = T_VOID;
-    if (inferredReturns.length > 0) {
-      retType = inferredReturns[0];
-      for (let i = 1; i < inferredReturns.length; i++) {
-        const next = inferredReturns[i];
-        if (typesEqual(retType, next)) continue;
-        if (retType.kind === "null" && next.kind !== "void") {
-          retType = makeNullable(next);
-        } else if (next.kind === "null" && retType.kind !== "void") {
-          retType = makeNullable(retType);
-        } else if (isAssignable(next, retType)) {
-          continue;
-        } else if (isAssignable(retType, next)) {
-          retType = next;
-        } else {
-          this.err(
-            "E_TYPE_MISMATCH",
-            "Incompatible return types in top-level statements",
-            body.span,
-            canonicalTypeString(retType),
-            canonicalTypeString(next)
-          );
+      let retType: SplType = T_VOID;
+      if (inferredReturns.length > 0) {
+        retType = inferredReturns[0];
+        for (let i = 1; i < inferredReturns.length; i++) {
+          const next = inferredReturns[i];
+          if (typesEqual(retType, next)) continue;
+          if (retType.kind === "null" && next.kind !== "void") {
+            retType = makeNullable(next);
+          } else if (next.kind === "null" && retType.kind !== "void") {
+            retType = makeNullable(retType);
+          } else if (isAssignable(next, retType)) {
+            continue;
+          } else if (isAssignable(retType, next)) {
+            retType = next;
+          } else {
+            this.err(
+              "E_TYPE_MISMATCH",
+              "Incompatible return types in top-level statements",
+              body.span,
+              canonicalTypeString(retType),
+              canonicalTypeString(next)
+            );
+          }
         }
       }
-    }
 
-    return {
-      name: "main",
-      params: [],
-      retType,
-      body,
-      localsCount: this.currentLocalTypes.length,
-      localTypes: [...this.currentLocalTypes],
-    };
+      return {
+        name: "main",
+        params: [],
+        retType,
+        body,
+        localsCount: this.currentLocalTypes.length,
+        localTypes: [...this.currentLocalTypes],
+        capabilities: sortKeysCodePoint(this.currentFnCapabilities),
+      };
+    } finally {
+      this.activeCatalog = prevCatalog;
+    }
   }
 
   private syntheticReturnCollector: SplType[] | null = null;
@@ -1762,12 +1802,12 @@ class Checker {
         }
         let strict = true;
         if (profName !== null) {
-          const prof = this.catalog.models[profName];
+          const prof = this.activeCatalog.models[profName];
           if (!prof) {
             this.err("E_UNKNOWN_CAPABILITY", `Unknown model profile '${profName}' in Signature Catalog`, expr.args[0].span);
           } else {
             strict = prof.strict_schema;
-            this.capabilities.add(`model:${profName}`);
+            this.recordCapability(`model:${profName}`);
           }
         }
         const schemaRes = splTypeToJsonSchema(targetType, { strict });
@@ -1786,10 +1826,10 @@ class Checker {
         }
         const profName = this.requireStringLiteral(expr.args[0], "model.decide profile");
         if (profName !== null) {
-          if (!this.catalog.decisions[profName]) {
+          if (!this.activeCatalog.decisions[profName]) {
             this.err("E_UNKNOWN_CAPABILITY", `Unknown decision profile '${profName}' in Signature Catalog`, expr.args[0].span);
           } else {
-            this.capabilities.add(`decision:${profName}`);
+            this.recordCapability(`decision:${profName}`);
           }
         }
         const promptType = this.checkExpr(expr.args[1], scope, T_STRING);
@@ -1833,10 +1873,10 @@ class Checker {
 
       case "eff_web_search": {
         if (this.pureMode) this.err("E_IMPURE_INIT", "Effects are forbidden in state/input initializers", expr.span);
-        if (!this.catalog.web.search.enabled) {
+        if (!this.activeCatalog.web.search.enabled) {
           this.err("E_UNKNOWN_CAPABILITY", "web.search is not enabled in Signature Catalog", expr.span);
         } else {
-          this.capabilities.add("web:search");
+          this.recordCapability("web:search");
         }
         if (expr.args.length < 1 || expr.args.length > 2) {
           this.err("E_ARITY", "web.search expects 1 or 2 arguments (query, opts?)", expr.span);
@@ -1854,10 +1894,10 @@ class Checker {
 
       case "eff_web_fetch": {
         if (this.pureMode) this.err("E_IMPURE_INIT", "Effects are forbidden in state/input initializers", expr.span);
-        if (!this.catalog.web.fetch.enabled) {
+        if (!this.activeCatalog.web.fetch.enabled) {
           this.err("E_UNKNOWN_CAPABILITY", "web.fetch is not enabled in Signature Catalog", expr.span);
         } else {
-          this.capabilities.add("web:fetch");
+          this.recordCapability("web:fetch");
         }
         if (expr.args.length < 1 || expr.args.length > 2) {
           this.err("E_ARITY", "web.fetch expects 1 or 2 arguments (url, opts?)", expr.span);
@@ -1892,7 +1932,7 @@ class Checker {
         }
         const rootName = this.requireStringLiteral(expr.args[0], `fs.${expr.op} root`);
         if (rootName !== null) {
-          const rootCfg = this.catalog.fs_roots[rootName];
+          const rootCfg = this.activeCatalog.fs_roots[rootName];
           const permitted = rootCfg
             ? expr.op === "walk"
               ? rootCfg.permissions.includes("walk") ||
@@ -1908,7 +1948,7 @@ class Checker {
               expr.span
             );
           } else {
-            this.capabilities.add(`fs:${rootName}:${expr.op}`);
+            this.recordCapability(`fs:${rootName}:${expr.op}`);
           }
         }
         const pathT = this.checkExpr(expr.args[1], scope, T_STRING);
@@ -1945,12 +1985,12 @@ class Checker {
         }
         const profName = this.requireStringLiteral(expr.args[0], "shell.run profile");
         if (profName !== null) {
-          const prof = this.catalog.shell_profiles[profName];
+          const prof = this.activeCatalog.shell_profiles[profName];
           if (!prof) {
             this.err("E_UNKNOWN_CAPABILITY", `Unknown shell profile '${profName}' in Signature Catalog`, expr.args[0].span);
             this.checkExpr(expr.args[1], scope);
           } else {
-            this.capabilities.add(`shell:${profName}`);
+            this.recordCapability(`shell:${profName}`);
             const paramsType = jsonSchemaToSplType(prof.params_schema);
             const argT = this.checkExpr(expr.args[1], scope, paramsType);
             this.checkRecordMatchesSchemaType(expr.args[1], argT, paramsType, `shell.run("${profName}") args`);
@@ -1964,13 +2004,13 @@ class Checker {
 
       case "eff_js_tool": {
         if (this.pureMode) this.err("E_IMPURE_INIT", "Effects are forbidden in state/input initializers", expr.span);
-        const sig = this.catalog.js_tools[expr.name];
+        const sig = this.activeCatalog.js_tools[expr.name];
         if (!sig) {
           this.err("E_UNKNOWN_CAPABILITY", `Unknown JS tool 'tool.${expr.name}' in Signature Catalog`, expr.span);
           this.checkExpr(expr.arg, scope);
           return finish(T_JSON);
         }
-        this.capabilities.add(`tool:${expr.name}`);
+        this.recordCapability(`tool:${expr.name}`);
         const paramsType = jsonSchemaToSplType(sig.params_schema);
         const resultType = jsonSchemaToSplType(sig.result_schema);
         const argT = this.checkExpr(expr.arg, scope, paramsType);
@@ -1980,14 +2020,14 @@ class Checker {
 
       case "eff_mcp_tool": {
         if (this.pureMode) this.err("E_IMPURE_INIT", "Effects are forbidden in state/input initializers", expr.span);
-        const srv = this.catalog.mcp_tools[expr.server];
+        const srv = this.activeCatalog.mcp_tools[expr.server];
         const sig = srv?.[expr.tool];
         if (!sig) {
           this.err("E_UNKNOWN_CAPABILITY", `Unknown MCP tool 'mcp.${expr.server}.${expr.tool}' in Signature Catalog`, expr.span);
           this.checkExpr(expr.arg, scope);
           return finish(T_JSON);
         }
-        this.capabilities.add(`mcp:${expr.server}.${expr.tool}`);
+        this.recordCapability(`mcp:${expr.server}.${expr.tool}`);
         const paramsType = jsonSchemaToSplType(sig.params_schema);
         const resultType = jsonSchemaToSplType(sig.result_schema);
         const argT = this.checkExpr(expr.arg, scope, paramsType);
@@ -2951,8 +2991,8 @@ class Checker {
       case "sys.env": {
         if (this.pureMode) this.err("E_IMPURE_INIT", "sys.env() is forbidden in state/input initializers", span);
         checkArgs([T_STRING]);
-        if (this.catalog.env) {
-          const allowed = this.catalog.env.allow;
+        if (this.activeCatalog.env) {
+          const allowed = this.activeCatalog.env.allow;
           if (args[0]?.kind === "lit_string") {
             const key = args[0].value;
             if (!allowed.includes(key)) {
@@ -2962,12 +3002,12 @@ class Checker {
                 args[0].span
               );
             } else {
-              this.capabilities.add(`env:${key}`);
+              this.recordCapability(`env:${key}`);
             }
           } else if (allowed.length === 0) {
             this.err("E_CAPABILITY_DENIED", "Catalog [env].allow is empty; sys.env is denied", span);
           } else {
-            this.capabilities.add("env:*");
+            this.recordCapability("env:*");
           }
         }
         return finish(makeNullable(T_STRING), { builtinId: id });
@@ -2989,10 +3029,10 @@ class Checker {
         } else if (!this.inAwaitExpr) {
           this.err("E_MISSING_AWAIT", "sys.http_req() must be called with 'await'", span);
         }
-        if (!this.catalog.web.fetch.enabled) {
+        if (!this.activeCatalog.web.fetch.enabled) {
           this.err("E_UNKNOWN_CAPABILITY", "sys.http_req requires web.fetch enabled in Signature Catalog", span);
         } else {
-          this.capabilities.add("web:fetch");
+          this.recordCapability("web:fetch");
         }
         checkArgs([
           makeStrUnion(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]),

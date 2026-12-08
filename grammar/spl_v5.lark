@@ -1,10 +1,10 @@
 start: program
 
 program: module_decl use_decl* header_decl* fn_decl+
-       | header_decl* (fn_decl* main_fn_decl | stmt+)
+       | use_decl* header_decl* (fn_decl* main_fn_decl | stmt+)
 
 module_decl: "module" IDENT ";"
-use_decl: "use" IDENT "::" ("{" (IDENT | TYPE_IDENT) ("," (IDENT | TYPE_IDENT))* ","? "}" | IDENT | TYPE_IDENT) ";"
+use_decl: "use" IDENT ("::" IDENT)? "::" ("{" (IDENT | TYPE_IDENT) ("," (IDENT | TYPE_IDENT))* ","? "}" | IDENT | TYPE_IDENT) ";"
 header_decl: type_decl | input_decl | state_decl
 
 type_decl: "pub"? "type" TYPE_IDENT "=" type_expr ";"
@@ -132,8 +132,8 @@ record_lit: "#{" record_entry_list? "}"
 record_entry_list: record_entry ("," record_entry)* ","?
 record_entry: "..." expr | (FIELD_IDENT | STRING) ":" expr | IDENT
 
-template_str: "`" template_part* "`"
-template_part: TEMPLATE_TEXT | "${" expr "}"
+template_str: TEMPLATE_NO_SUB
+            | TEMPLATE_HEAD expr (TEMPLATE_MIDDLE expr)* TEMPLATE_TAIL
 
 BIN_OP: "??" | "or" | "and" | "==" | "!=" | "<=" | ">=" | "<" | ">" | "..=" | ".." | ">>>" | "<<" | ">>" | "+" | "-" | "*" | "/" | "%" | "|" | "^" | "&"
 UNARY_OP: "!" | "-" | "~"
@@ -144,6 +144,9 @@ FIELD_IDENT: /[A-Za-z_][A-Za-z0-9_]*/
 FLOAT: /[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9]+)?|[0-9][0-9_]*[eE][+-]?[0-9]+/
 INT: /0[xX][0-9a-fA-F][0-9a-fA-F_]*|[0-9][0-9_]*/
 STRING: /"([^"\\\r\n]|\\["\\nrt]|\\u\{[0-9a-fA-F]{1,6}\})*"/
-TEMPLATE_TEXT: /([^`\\$]|\\[`\\$nrt]|\\u\{[0-9a-fA-F]{1,6}\}|\$+([^`\\${]|\\[`\\$nrt]|\\u\{[0-9a-fA-F]{1,6}\}))+/
+TEMPLATE_NO_SUB: /`(([^`\\$]|\\[`\\$nrt]|\\u\{[0-9a-fA-F]{1,6}\})|\$+([^`\\${]|\\[`\\$nrt]|\\u\{[0-9a-fA-F]{1,6}\}))*\$*`/
+TEMPLATE_HEAD: /`(([^`\\$]|\\[`\\$nrt]|\\u\{[0-9a-fA-F]{1,6}\})|\$+([^`\\${]|\\[`\\$nrt]|\\u\{[0-9a-fA-F]{1,6}\}))*\$*\$\{/
+TEMPLATE_MIDDLE: /\}(([^`\\$]|\\[`\\$nrt]|\\u\{[0-9a-fA-F]{1,6}\})|\$+([^`\\${]|\\[`\\$nrt]|\\u\{[0-9a-fA-F]{1,6}\}))*\$*\$\{/
+TEMPLATE_TAIL: /\}(([^`\\$]|\\[`\\$nrt]|\\u\{[0-9a-fA-F]{1,6}\})|\$+([^`\\${]|\\[`\\$nrt]|\\u\{[0-9a-fA-F]{1,6}\}))*\$*`/
 
 %ignore /[ \t\r\n]+/

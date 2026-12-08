@@ -103,6 +103,7 @@ export interface SignatureCatalog {
 export interface EmbeddedWorkflowConfig {
   prompt?: string;
   output?: string;
+  catalog?: string;
   inputs?: Record<string, unknown>;
   model?: string;
   max_attempts?: number;
@@ -112,6 +113,7 @@ export interface EmbeddedWorkflowConfig {
 export interface ParsedWorkflowCatalog {
   catalog: SignatureCatalog;
   workflow?: EmbeddedWorkflowConfig;
+  workflows?: EmbeddedWorkflowConfig[];
 }
 
 const READ_PERMS: FsPermission[] = ["read", "exists", "list", "stat"];
@@ -637,6 +639,13 @@ export function extractWorkflowConfig(raw: unknown): EmbeddedWorkflowConfig | un
     };
   }
 
+  if (wfObj?.catalog !== undefined) {
+    if (typeof wfObj.catalog !== "string" || !wfObj.catalog.trim()) {
+      throw new Error("workflow.catalog: must be a non-empty file path string");
+    }
+    out.catalog = wfObj.catalog.trim();
+  }
+
   if (wfObj?.model !== undefined) {
     if (typeof wfObj.model !== "string" || !wfObj.model.trim()) {
       throw new Error("workflow.model: must be a non-empty string");
@@ -659,6 +668,295 @@ export function extractWorkflowConfig(raw: unknown): EmbeddedWorkflowConfig | un
   }
 
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Extracts an ordered `[[workflows]]` array of multi-file workflow specs from a
+ * parsed TOML/JSON manifest (each entry may specify `output`, `prompt`, `catalog`,
+ * `inputs`, `model`, `max_attempts`, `temperature`).
+ */
+export function extractWorkflowsConfig(raw: unknown): EmbeddedWorkflowConfig[] | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (obj.workflows === undefined) return undefined;
+  if (!Array.isArray(obj.workflows)) {
+    throw new Error("workflows: expected an array of tables ([[workflows]])");
+  }
+  const out: EmbeddedWorkflowConfig[] = [];
+  for (let i = 0; i < obj.workflows.length; i++) {
+    const item = obj.workflows[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error(`workflows[${i}]: expected a table`);
+    }
+    const wf = extractWorkflowConfig({ workflow: item });
+    if (wf) out.push(wf);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function matchCatalogDomainPattern(hostname: string, pattern: string): boolean {
+  const host = hostname.toLowerCase();
+  const pat = pattern.toLowerCase();
+  if (pat === "*") return true;
+  if (pat.startsWith("*.")) {
+    const suffix = pat.slice(2);
+    return host === suffix || host.endsWith("." + suffix);
+  }
+  return host === pat;
+}
+
+/**
+ * Returns `true` when `cat` declares zero capabilities (pure computation only).
+ */
+export function isCatalogEmpty(cat: SignatureCatalog): boolean {
+  return (
+    Object.keys(cat.models).length === 0 &&
+    Object.keys(cat.decisions).length === 0 &&
+    Object.keys(cat.shell_profiles).length === 0 &&
+    Object.keys(cat.fs_roots).length === 0 &&
+    !cat.web.search.enabled &&
+    !cat.web.fetch.enabled &&
+    !(cat.env && cat.env.allow.length > 0) &&
+    Object.keys(cat.js_tools).length === 0 &&
+    Object.keys(cat.mcp_tools).length === 0
+  );
+}
+
+/**
+ * Deterministically merges multiple per-file / module `SignatureCatalog` objects into
+ * a single master `SignatureCatalog` (union of capabilities; conflicting definitions for
+ * the same named profile/tool throw a clear error).
+ */
+export function mergeSignatureCatalogs(catalogs: SignatureCatalog[]): SignatureCatalog {
+  const merged = createEmptyCatalog();
+  let anyWebFetch = false;
+  const fetchDomains = new Set<string>();
+  const fetchMethods = new Set<WebMethod>();
+  let fetchDenied: Set<string> | null = null;
+  let fetchBlockPrivate = true;
+  let fetchMaxRedirects = 3;
+  let fetchMaxBytes = DEFAULT_MAX_RESPONSE_BYTES;
+  let fetchTimeoutMs: number | undefined;
+  let anyEnv = false;
+  const envAllow = new Set<string>();
+
+  for (const cat of catalogs) {
+    for (const [k, v] of Object.entries(cat.models)) {
+      if (merged.models[k] && canonicalJsonStringify(merged.models[k]) !== canonicalJsonStringify(v)) {
+        throw new Error(`Conflicting definitions for model profile '${k}' across per-file catalogs`);
+      }
+      merged.models[k] = { ...v };
+    }
+    for (const [k, v] of Object.entries(cat.decisions)) {
+      if (merged.decisions[k] && canonicalJsonStringify(merged.decisions[k]) !== canonicalJsonStringify(v)) {
+        throw new Error(`Conflicting definitions for decision profile '${k}' across per-file catalogs`);
+      }
+      merged.decisions[k] = { ...v };
+    }
+    for (const [k, v] of Object.entries(cat.shell_profiles)) {
+      if (merged.shell_profiles[k] && canonicalJsonStringify(merged.shell_profiles[k]) !== canonicalJsonStringify(v)) {
+        throw new Error(`Conflicting definitions for shell profile '${k}' across per-file catalogs`);
+      }
+      merged.shell_profiles[k] = { ...v, env_allowlist: [...v.env_allowlist] };
+    }
+    for (const [root, v] of Object.entries(cat.fs_roots)) {
+      const prev = merged.fs_roots[root];
+      if (!prev) {
+        merged.fs_roots[root] = { permissions: [...v.permissions], max_file_bytes: v.max_file_bytes };
+      } else {
+        const permSet = new Set<FsPermission>([...prev.permissions, ...v.permissions]);
+        merged.fs_roots[root] = {
+          permissions: sortKeysCodePoint(permSet) as FsPermission[],
+          max_file_bytes: Math.max(prev.max_file_bytes, v.max_file_bytes),
+        };
+      }
+    }
+    if (cat.web.search.enabled) {
+      merged.web.search = {
+        enabled: true,
+        max_results_cap: merged.web.search.enabled
+          ? Math.max(merged.web.search.max_results_cap, cat.web.search.max_results_cap)
+          : cat.web.search.max_results_cap,
+      };
+    }
+    if (cat.web.fetch.enabled) {
+      anyWebFetch = true;
+      for (const d of cat.web.fetch.allowed_domains) fetchDomains.add(d);
+      for (const m of cat.web.fetch.allowed_methods) fetchMethods.add(m);
+      if (fetchDenied === null) {
+        fetchDenied = new Set(cat.web.fetch.denied_domains);
+      } else {
+        const nextDenied = new Set<string>();
+        for (const d of fetchDenied) {
+          if (cat.web.fetch.denied_domains.includes(d)) nextDenied.add(d);
+        }
+        fetchDenied = nextDenied;
+      }
+      if (!cat.web.fetch.block_private_ips) fetchBlockPrivate = false;
+      fetchMaxRedirects = Math.max(fetchMaxRedirects, cat.web.fetch.max_redirects);
+      fetchMaxBytes = Math.max(fetchMaxBytes, cat.web.fetch.max_response_bytes);
+      if (cat.web.fetch.timeout_ms !== undefined) {
+        fetchTimeoutMs =
+          fetchTimeoutMs === undefined ? cat.web.fetch.timeout_ms : Math.max(fetchTimeoutMs, cat.web.fetch.timeout_ms);
+      }
+    }
+    if (cat.env) {
+      anyEnv = true;
+      for (const k of cat.env.allow) envAllow.add(k);
+    }
+    for (const [k, v] of Object.entries(cat.js_tools)) {
+      if (merged.js_tools[k] && canonicalJsonStringify(merged.js_tools[k]) !== canonicalJsonStringify(v)) {
+        throw new Error(`Conflicting definitions for JS tool '${k}' across per-file catalogs`);
+      }
+      merged.js_tools[k] = { ...v };
+    }
+    for (const [srv, tools] of Object.entries(cat.mcp_tools)) {
+      merged.mcp_tools[srv] = merged.mcp_tools[srv] ?? {};
+      for (const [tName, v] of Object.entries(tools)) {
+        if (
+          merged.mcp_tools[srv][tName] &&
+          canonicalJsonStringify(merged.mcp_tools[srv][tName]) !== canonicalJsonStringify(v)
+        ) {
+          throw new Error(`Conflicting definitions for MCP tool '${srv}.${tName}' across per-file catalogs`);
+        }
+        merged.mcp_tools[srv][tName] = { ...v };
+      }
+    }
+  }
+
+  if (anyWebFetch) {
+    merged.web.fetch = {
+      enabled: true,
+      allowed_domains: sortKeysCodePoint(fetchDomains),
+      allowed_methods: sortKeysCodePoint(fetchMethods) as WebMethod[],
+      denied_domains: sortKeysCodePoint(fetchDenied ?? []),
+      block_private_ips: fetchBlockPrivate,
+      max_redirects: fetchMaxRedirects,
+      max_response_bytes: fetchMaxBytes,
+      ...(fetchTimeoutMs !== undefined ? { timeout_ms: fetchTimeoutMs } : {}),
+    };
+  }
+  if (anyEnv) {
+    merged.env = { allow: sortKeysCodePoint(envAllow) };
+  }
+
+  return validateSignatureCatalog(merged);
+}
+
+/**
+ * Verifies that every capability declared in `sub` (e.g. a per-file `<stem>.toml`)
+ * stays strictly within `ceiling` (the root `catalog.toml` when root defines a ceiling).
+ */
+export function validateCatalogWithinCeiling(
+  label: string,
+  sub: SignatureCatalog,
+  ceiling: SignatureCatalog
+): void {
+  const violations: string[] = [];
+
+  for (const k of Object.keys(sub.models)) {
+    if (!ceiling.models[k]) violations.push(`model '${k}' is not permitted by root catalog ceiling`);
+  }
+  for (const k of Object.keys(sub.decisions)) {
+    if (!ceiling.decisions[k]) violations.push(`decision '${k}' is not permitted by root catalog ceiling`);
+  }
+  for (const [root, cfg] of Object.entries(sub.fs_roots)) {
+    const ceilFs = ceiling.fs_roots[root];
+    if (!ceilFs) {
+      violations.push(`fs root '${root}' is not permitted by root catalog ceiling`);
+    } else {
+      const ceilPerms = new Set(ceilFs.permissions);
+      for (const p of cfg.permissions) {
+        const ok =
+          p === "walk" ? ceilPerms.has("walk") || (ceilPerms.has("list") && ceilPerms.has("stat")) : ceilPerms.has(p);
+        if (!ok) violations.push(`fs '${root}.${p}' exceeds root catalog ceiling`);
+      }
+    }
+  }
+  if (sub.web.search.enabled) {
+    if (!ceiling.web.search.enabled) {
+      violations.push("web.search is disabled by root catalog ceiling");
+    } else if (sub.web.search.max_results_cap > ceiling.web.search.max_results_cap) {
+      violations.push(
+        `web.search max_results_cap (${sub.web.search.max_results_cap}) exceeds root ceiling (${ceiling.web.search.max_results_cap})`
+      );
+    }
+  }
+  if (sub.web.fetch.enabled) {
+    if (!ceiling.web.fetch.enabled) {
+      violations.push("web.fetch is disabled by root catalog ceiling");
+    } else {
+      for (const m of sub.web.fetch.allowed_methods) {
+        if (!ceiling.web.fetch.allowed_methods.includes(m)) {
+          violations.push(`web.fetch method '${m}' exceeds root ceiling [${ceiling.web.fetch.allowed_methods.join(", ")}]`);
+        }
+      }
+      for (const dom of sub.web.fetch.allowed_domains) {
+        if (dom === "*" && !ceiling.web.fetch.allowed_domains.includes("*")) {
+          violations.push("web.fetch wildcard domain '*' exceeds root ceiling");
+          continue;
+        }
+        const testHost = dom.startsWith("*.") ? `sub.${dom.slice(2)}` : dom;
+        const ok =
+          dom === "*"
+            ? ceiling.web.fetch.allowed_domains.includes("*")
+            : ceiling.web.fetch.allowed_domains.some((pat) => matchCatalogDomainPattern(testHost, pat));
+        if (!ok) {
+          violations.push(`web.fetch domain '${dom}' exceeds root ceiling [${ceiling.web.fetch.allowed_domains.join(", ")}]`);
+        }
+      }
+      if (!sub.web.fetch.block_private_ips && ceiling.web.fetch.block_private_ips) {
+        violations.push("web.fetch block_private_ips=false violates root ceiling");
+      }
+    }
+  }
+  if (sub.env && ceiling.env) {
+    for (const k of sub.env.allow) {
+      if (!ceiling.env.allow.includes(k)) {
+        violations.push(`env '${k}' is not in root catalog [env].allow`);
+      }
+    }
+  }
+  for (const k of Object.keys(sub.shell_profiles)) {
+    if (!ceiling.shell_profiles[k]) violations.push(`shell '${k}' is not permitted by root catalog ceiling`);
+  }
+  for (const k of Object.keys(sub.js_tools)) {
+    if (!ceiling.js_tools[k]) violations.push(`tool '${k}' is not permitted by root catalog ceiling`);
+  }
+  for (const [srv, tools] of Object.entries(sub.mcp_tools)) {
+    for (const tName of Object.keys(tools)) {
+      if (!ceiling.mcp_tools[srv]?.[tName]) {
+        violations.push(`mcp '${srv}.${tName}' is not permitted by root catalog ceiling`);
+      }
+    }
+  }
+
+  if (violations.length > 0) {
+    throw new Error(
+      `Capability ceiling violation in '${label}':\n  - ${violations.join("\n  - ")}`
+    );
+  }
+}
+
+/**
+ * Summarizes all capabilities declared in a `SignatureCatalog` as compact strings.
+ */
+export function describeCatalogCapabilities(cat: SignatureCatalog): string[] {
+  const out: string[] = [];
+  for (const [k, v] of Object.entries(cat.models)) out.push(`model:${k}(${v.model})`);
+  for (const [k, v] of Object.entries(cat.decisions)) out.push(`decision:${k}(${v.model})`);
+  for (const [root, v] of Object.entries(cat.fs_roots)) out.push(`fs:${root}[${v.permissions.join(",")}]`);
+  if (cat.web.search.enabled) out.push(`web:search(cap=${cat.web.search.max_results_cap})`);
+  if (cat.web.fetch.enabled) {
+    out.push(`web:fetch([${cat.web.fetch.allowed_domains.join(",")}] ${cat.web.fetch.allowed_methods.join(",")})`);
+  }
+  if (cat.env && cat.env.allow.length > 0) out.push(`env:[${cat.env.allow.join(",")}]`);
+  for (const k of Object.keys(cat.shell_profiles)) out.push(`shell:${k}`);
+  for (const k of Object.keys(cat.js_tools)) out.push(`tool:${k}`);
+  for (const [srv, tools] of Object.entries(cat.mcp_tools)) {
+    for (const t of Object.keys(tools)) out.push(`mcp:${srv}.${t}`);
+  }
+  return sortKeysCodePoint(out);
 }
 
 export function parseCatalogToml(tomlText: string): SignatureCatalog {
@@ -687,6 +985,7 @@ export function parseWorkflowCatalogText(text: string, filePath?: string): Parse
   return {
     catalog: validateSignatureCatalog(raw),
     workflow: extractWorkflowConfig(raw),
+    workflows: extractWorkflowsConfig(raw),
   };
 }
 
@@ -695,6 +994,7 @@ export function parseWorkflowCatalogToml(tomlText: string): ParsedWorkflowCatalo
   return {
     catalog: validateSignatureCatalog(raw),
     workflow: extractWorkflowConfig(raw),
+    workflows: extractWorkflowsConfig(raw),
   };
 }
 

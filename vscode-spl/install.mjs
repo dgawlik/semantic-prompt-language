@@ -35,6 +35,9 @@ if (targets.length === 0) {
 
 const filesToCopy = [
   "package.json",
+  "extension.js",
+  "catalog-completion.js",
+  "spl-completion.js",
   "language-configuration.json",
   "README.md",
   path.join("syntaxes", "spl.tmLanguage.json"),
