@@ -1,0 +1,5 @@
+{"log":
+ [{"message":
+   ".> LEAN_PATH=.\\.\\.lake\\build\\lib PATH c:\\Users\\gawli\\.elan\\toolchains\\leanprover--lean4---v4.16.0\\bin\\lean.exe .\\.\\.\\.\\SplSoundness\\Capabilities.lean -R .\\.\\.\\. -o .\\.\\.lake\\build\\lib\\SplSoundness\\Capabilities.olean -i .\\.\\.lake\\build\\lib\\SplSoundness\\Capabilities.ilean -c .\\.\\.lake\\build\\ir\\SplSoundness\\Capabilities.c --json",
+   "level": "trace"}],
+ "depHash": "11617073651365355621"}

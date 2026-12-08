@@ -1,0 +1,6 @@
+name = "spl_soundness"
+version = "0.1.0"
+defaultTargets = ["SplSoundness"]
+
+[[lean_lib]]
+name = "SplSoundness"
