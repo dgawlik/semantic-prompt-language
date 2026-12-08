@@ -132,59 +132,214 @@ export const TYPE_SYSTEM_ROWS = [
   { spl: '"a" | "b" | RecA | RecB', runtime: "string / SplObject", notes: "String literal enums & discriminated tagged record unions (exhaustive switch)." },
 ];
 
-export const BUILTIN_GROUPS = [
+export interface BuiltinEntry {
+  sig: string;
+  pipeable?: boolean;
+  async?: boolean;
+  desc: string;
+}
+
+export interface BuiltinGroup {
+  ns: string;
+  subtitle: string;
+  items: BuiltinEntry[];
+}
+
+export const BUILTIN_GROUPS: BuiltinGroup[] = [
+  {
+    ns: "Global Builtins",
+    subtitle: "Top-level helpers available without a namespace prefix",
+    items: [
+      { sig: "len(val: Str | List | Map) -> Int", desc: "Return length of a string (Unicode code points), list (elements), or map/record (keys)." },
+      { sig: "log(...values) -> Void", desc: "Emit a diagnostic log message without recording a trace effect." },
+    ],
+  },
   {
     ns: "str.*",
-    items: "str.len, str.slice, str.split, str.join, str.trim, str.lower, str.upper, str.contains, str.starts_with, str.ends_with, str.replace, str.match (gu regex), str.fmt, str.base64_encode, str.base64_decode, str.url_encode, str.parse_int -> Int?, str.parse_float -> Float?",
+    subtitle: "Unicode code-point string standard library (all pipeable via |>)",
+    items: [
+      { sig: "str.trim(s: Str) -> Str", pipeable: true, desc: "Strip leading and trailing whitespace." },
+      { sig: "str.lower(s: Str) -> Str", pipeable: true, desc: "Convert string to lowercase." },
+      { sig: "str.upper(s: Str) -> Str", pipeable: true, desc: "Convert string to uppercase." },
+      { sig: "str.len(s: Str) -> Int", pipeable: true, desc: "Number of Unicode code points in string." },
+      { sig: "str.split(s: Str, sep: Str) -> List[Str]", pipeable: true, desc: "Split string by separator (empty sep splits into code points)." },
+      { sig: "str.join(items: List[Str], sep: Str) -> Str", pipeable: true, desc: "Join a list of strings with a separator." },
+      { sig: "str.contains(s: Str, sub: Str) -> Bool", pipeable: true, desc: "Check if string contains substring." },
+      { sig: "str.starts_with(s: Str, prefix: Str) -> Bool", pipeable: true, desc: "Check if string starts with prefix." },
+      { sig: "str.ends_with(s: Str, suffix: Str) -> Bool", pipeable: true, desc: "Check if string ends with suffix." },
+      { sig: "str.slice(s: Str, start: Int, end: Int) -> Str", pipeable: true, desc: "Slice string by Unicode code-point indices [start, end)." },
+      { sig: "str.replace(s: Str, old: Str, new: Str) -> Str", pipeable: true, desc: "Replace all occurrences of old with new." },
+      { sig: "str.match(s: Str, pattern: Str) -> List[Str]", pipeable: true, desc: "Match regular expression (gu) and return capture groups (empty list if no match; raises REGEX_ERROR on invalid regex)." },
+      { sig: "str.fmt(template: Str, ...values) -> Str", pipeable: true, desc: "Format template string with positional {} placeholders." },
+      { sig: "str.base64_encode(s: Str) -> Str", pipeable: true, desc: "Encode UTF-8 string to standard RFC 4648 Base64." },
+      { sig: "str.base64_decode(s: Str) -> Str", pipeable: true, desc: "Decode Base64 string to UTF-8 (raises recoverable ENCODING_ERROR on invalid input)." },
+      { sig: "str.url_encode(s: Str) -> Str", pipeable: true, desc: "RFC 3986 percent-encode string for URLs/query params." },
+      { sig: "str.parse_int(s: Str) -> Int?", pipeable: true, desc: "Parse decimal int64 or return null." },
+      { sig: "str.parse_float(s: Str) -> Float?", pipeable: true, desc: "Parse finite float64 (normalizing -0.0 to 0.0) or return null." },
+    ],
   },
   {
-    ns: "seq.* & list.*",
-    items: "seq.len, seq.slice, seq.concat, seq.unique, seq.map, seq.flat_map, seq.filter, seq.find, seq.reduce, seq.sort_by, seq.group_by | list.push, list.slice, list.concat, list.contains, list.sort_by(xs, \"a.b\", \"asc\"|\"desc\")",
+    ns: "seq.*",
+    subtitle: "Pipe-friendly, value-semantic sequence & list transforms (all pipeable via |>)",
+    items: [
+      { sig: "seq.map(list: List[T], (x) => U) -> List[U]", pipeable: true, desc: "Transform every element in a list." },
+      { sig: "seq.filter(list: List[T], (x) => Bool) -> List[T]", pipeable: true, desc: "Keep elements matching predicate." },
+      { sig: "seq.flat_map(list: List[T], (x) => List[U]) -> List[U]", pipeable: true, desc: "Map each element to a list and flatten one level." },
+      { sig: "seq.reduce(list: List[T], init: U, (acc, x) => U) -> U", pipeable: true, desc: "Fold a list into a single accumulated value." },
+      { sig: "seq.sort_by(list: List[T], (x) => Key) -> List[T]", pipeable: true, desc: "Stable ascending sort by key lambda (Int, Float, Str, or Bool)." },
+      { sig: "seq.group_by(list: List[T], (x) => Str) -> Map[Str, List[T]]", pipeable: true, desc: "Group elements into a canonical code-point-sorted Map[Str, List[T]] by string key." },
+      { sig: "seq.find(list: List[T], (x) => Bool) -> T?", pipeable: true, desc: "Return the first element matching predicate, or null." },
+      { sig: "seq.slice(list: List[T], start: Int, end: Int) -> List[T]", pipeable: true, desc: "Return cloned sub-list [start, end)." },
+      { sig: "seq.concat(a: List[T], b: List[T]) -> List[T]", pipeable: true, desc: "Concatenate two lists of the same element type." },
+      { sig: "seq.len(list: List[T]) -> Int", pipeable: true, desc: "Return number of elements in list." },
+      { sig: "seq.unique(list: List[T]) -> List[T]", pipeable: true, desc: "Deduplicate list preserving first-seen order via deep structural equality." },
+    ],
   },
   {
-    ns: "rec.* & map.*",
-    items: "rec.has, rec.get, rec.set, rec.del, rec.keys, rec.values, rec.entries, rec.merge | map.has, map.get, map.set, map.delete, map.keys, map.values (all keys sorted by Unicode code point)",
+    ns: "rec.*",
+    subtitle: "Immutable record & map helpers with Unicode code-point sorted keys (all pipeable via |>)",
+    items: [
+      { sig: "rec.keys(m: Map[Str, T] | Record) -> List[Str]", pipeable: true, desc: "Sorted keys of a map or record." },
+      { sig: "rec.values(m: Map[Str, T]) -> List[T]", pipeable: true, desc: "Values of a map in key-sorted order." },
+      { sig: "rec.entries(m: Map[Str, T]) -> List[{ key: Str, value: T }]", pipeable: true, desc: "List of { key, value } entries of a map in canonical key order." },
+      { sig: "rec.has(m: Map | Record, key: Str) -> Bool", pipeable: true, desc: "Check if key exists in map or record." },
+      { sig: "rec.get(m: Map[Str, T] | Record, key: Str) -> T?", pipeable: true, desc: "Safely look up key or return null." },
+      { sig: "rec.set(m: Map[Str, T], key: Str, value: T) -> Map[Str, T]", pipeable: true, desc: "Return a new map with key set to value." },
+      { sig: "rec.del(m: Map[Str, T], key: Str) -> Map[Str, T]", pipeable: true, desc: "Return a new map without key." },
+      { sig: "rec.merge(a: Map[Str, T], b: Map[Str, T]) -> Map[Str, T]", pipeable: true, desc: "Shallow-merge two maps (b overrides a)." },
+    ],
+  },
+  {
+    ns: "json.*",
+    subtitle: "Canonical JSON parsing, serialization & null stripping (all pipeable via |>)",
+    items: [
+      { sig: "json.parse(s: Str) -> Json", pipeable: true, desc: "Parse JSON string into Json (use `as MyType` to decode; raises JSON_PARSE_ERROR on invalid input)." },
+      { sig: "json.stringify(v: T) -> Str", pipeable: true, desc: "Serialize value to canonical compact JSON string with code-point sorted object keys." },
+      { sig: "json.strip_nulls(v: T) -> Json", pipeable: true, desc: "Recursively remove null fields from records/maps (ideal before HTTP POST bodies)." },
+    ],
   },
   {
     ns: "math.*",
-    items: "Overloaded Int/Float: math.abs, math.min, math.max, math.pow, math.clamp | Typed: math.abs_i/f, math.min_i/f, math.max_i/f, math.floor, math.ceil, math.round",
+    subtitle: "Checked numeric builtins (all pipeable via |>); typed aliases abs_i/f, min_i/f, max_i/f also available",
+    items: [
+      { sig: "math.abs(x: Int | Float) -> Int | Float", pipeable: true, desc: "Absolute value (abs(INT64_MIN) traps NUM_OVERFLOW)." },
+      { sig: "math.min(a: T, b: T) -> T", pipeable: true, desc: "Minimum of two matching Int or Float values." },
+      { sig: "math.max(a: T, b: T) -> T", pipeable: true, desc: "Maximum of two matching Int or Float values." },
+      { sig: "math.clamp(x: T, lo: T, hi: T) -> T", pipeable: true, desc: "Clamp numeric value into [lo, hi]." },
+      { sig: "math.floor(x: Float) -> Float", pipeable: true, desc: "Round float down to integer float." },
+      { sig: "math.ceil(x: Float) -> Float", pipeable: true, desc: "Round float up to integer float." },
+      { sig: "math.round(x: Float) -> Float", pipeable: true, desc: "Round float to nearest integer float." },
+      { sig: "math.pow(base: T, exp: T) -> T", pipeable: true, desc: "Exponentiation (base ** exp); negative Int exponent raises INVALID_ARGUMENT." },
+    ],
   },
   {
-    ns: "json.* & sys.*",
-    items: "json.parse, json.stringify (canonical sorted keys), json.strip_nulls | sys.log, sys.now_ms, sys.iso_date, sys.date_add_days(ymd, days), sys.env(key) -> Str?, await sys.sleep_ms(ms), await sys.http_req(url, opts?) | globals: len(x), log(...)",
+    ns: "sys.*",
+    subtitle: "System diagnostics, UTC time, allowlisted environment variables & async primitives",
+    items: [
+      { sig: "sys.log(...values) -> Void", desc: "Emit a structured diagnostic log (does not record a trace effect)." },
+      { sig: "sys.now_ms() -> Int", desc: "Current UTC Unix timestamp in milliseconds." },
+      { sig: "sys.iso_date() -> Str", desc: "Current UTC date/time in ISO-8601 format." },
+      { sig: "sys.date_add_days(ymd: Str, days: Int) -> Str", desc: "Add days to a calendar-validated YYYY-MM-DD date string." },
+      { sig: "sys.env(name: Str) -> Str?", desc: "Read an environment variable allowed by [env].allow, or null." },
+      { sig: "await sys.sleep_ms(ms: Int) -> Null", async: true, desc: "Asynchronously sleep for ms milliseconds (requires async fn + await)." },
+      { sig: "await sys.http_req(method, url, headers?, body?) -> WebFetchResponse", async: true, desc: "Low-level HTTP request guarded by [web.fetch] policy (requires async fn + await)." },
+    ],
+  },
+  {
+    ns: "list.*",
+    subtitle: "Legacy list helpers",
+    items: [
+      { sig: "list.push(xs: List[T], item: T) -> List[T]", desc: "Return new list with item appended." },
+      { sig: "list.slice(xs: List[T], start: Int, end: Int) -> List[T]", desc: "Return sub-list [start, end)." },
+      { sig: "list.concat(a: List[T], b: List[T]) -> List[T]", desc: "Concatenate two lists." },
+      { sig: "list.contains(xs: List[T], item: T) -> Bool", desc: "Check whether list contains item (deep structural equality)." },
+      { sig: 'list.sort_by(xs: List[R], field: Str, order: "asc" | "desc") -> List[R]', desc: "Sort list of records by dotted field path." },
+    ],
+  },
+  {
+    ns: "map.*",
+    subtitle: "Legacy map helpers",
+    items: [
+      { sig: "map.has(m: Map[Str, T], key: Str) -> Bool", desc: "Check if map has key." },
+      { sig: "map.get(m: Map[Str, T], key: Str) -> T?", desc: "Get value for key or null." },
+      { sig: "map.set(m: Map[Str, T], key: Str, val: T) -> Map[Str, T]", desc: "Return new map with key set to val." },
+      { sig: "map.delete(m: Map[Str, T], key: Str) -> Map[Str, T]", desc: "Return new map without key." },
+      { sig: "map.keys(m: Map[Str, T]) -> List[Str]", desc: "Return code-point sorted list of keys." },
+      { sig: "map.values(m: Map[Str, T]) -> List[T]", desc: "Return list of values in canonical key order." },
+    ],
   },
 ];
 
 export const EFFECT_ROWS = [
   {
-    effect: "await model.ask[T](profile, prompt, opts?)",
+    effect: "await model.ask[T](profile: Str, prompt: Str, opts?) -> T",
     gate: "[models.<profile>]",
-    desc: "Structured LLM generation via OpenAI Responses API. Enforces strict JSON Schema (additionalProperties: false) when strict_schema = true.",
+    desc: "Structured LLM generation leaf effect (opts?: { system?, context?, temperature?, max_output_tokens? }). Enforces strict JSON Schema when strict_schema = true.",
   },
   {
-    effect: "await model.decide(profile, prompt, options, opts?)",
+    effect: "await model.decide(profile: Str, prompt: Str, options: List[Str], opts?) -> Union?",
     gate: "[decisions.<profile>]",
-    desc: "Calibrated classification using max_completion_tokens + logprob softmax (with automatic fallback for reasoning models). Returns null below min_confidence.",
+    desc: "Logprobs-calibrated classification leaf effect (opts?: { min_confidence?, system?, context? }). Returns null below min_confidence.",
   },
   {
-    effect: "await fs.{read,write,append,exists,list,walk,stat}(root, path)",
-    gate: "[fs.<root>]",
-    desc: "Virtual-root filesystem access. Blocks .., backslashes, absolute paths, and symlink escapes via realpath.",
+    effect: "await web.fetch(url: Str, opts?) -> { status, body, headers, final_url, truncated }",
+    gate: "[web.fetch]",
+    desc: "SSRF-protected HTTP fetch (GET/HEAD/POST/PUT/PATCH/DELETE) with domain/method allowlists, private-IP DNS blocking, and trace header redaction.",
   },
   {
-    effect: "await web.search(query, opts?) / await web.fetch(url, opts?)",
-    gate: "[web.search] / [web.fetch]",
-    desc: "Domain/method allowlisted HTTP (GET/HEAD/POST/PUT/PATCH/DELETE), SSRF private-IP DNS blocking, custom headers with trace redaction, cross-origin redirect header stripping.",
+    effect: "await web.search(query: Str, opts?) -> List[{ title, url, snippet }]",
+    gate: "[web.search]",
+    desc: "Catalog-gated web search effect (opts?: { max_results?, domain? }).",
   },
   {
-    effect: "await shell.run(profile, args)",
+    effect: "await fs.read(root: Str, path: Str) -> Str",
+    gate: "[fs.<root>] (read)",
+    desc: "Read UTF-8 file contents from a virtual root (blocks .., backslashes, absolute paths, and symlink escapes).",
+  },
+  {
+    effect: "await fs.write(root: Str, path: Str, content: Str) -> Null",
+    gate: "[fs.<root>] (write)",
+    desc: "Atomically write UTF-8 content to a file inside a virtual root.",
+  },
+  {
+    effect: "await fs.append(root: Str, path: Str, content: Str) -> Null",
+    gate: "[fs.<root>] (append)",
+    desc: "Append UTF-8 content to a file inside a virtual root.",
+  },
+  {
+    effect: "await fs.exists(root: Str, path: Str) -> Bool",
+    gate: "[fs.<root>] (exists)",
+    desc: "Check if a relative path exists inside a virtual root.",
+  },
+  {
+    effect: "await fs.list(root: Str, dir: Str) -> List[Str]",
+    gate: "[fs.<root>] (list)",
+    desc: "List direct children of a directory (sorted by Unicode code point).",
+  },
+  {
+    effect: "await fs.walk(root: Str, dir: Str) -> List[Str]",
+    gate: "[fs.<root>] (walk)",
+    desc: "Recursively list relative file paths under a directory (also permitted when list + stat are granted).",
+  },
+  {
+    effect: "await fs.stat(root: Str, path: Str) -> { exists, is_file, is_dir, size_bytes }",
+    gate: "[fs.<root>] (stat)",
+    desc: "Return file/directory metadata inside a virtual root.",
+  },
+  {
+    effect: "await shell.run(profile: Str, args: Record) -> { exit_code, stdout, stderr, truncated }",
     gate: "[shell.<profile>]",
-    desc: "Executes pre-declared command template with shell-specific quoting for ${param}, filtered env_allowlist, timeout, and output caps.",
+    desc: "Execute a pre-approved shell command template with shell-specific quoting for ${param}, filtered env_allowlist, timeout, and output caps.",
   },
   {
-    effect: "await tool.<name>(args) / await mcp.<server>.<tool>(args)",
-    gate: "[tools.<name>] / [mcp.<server>.<tool>]",
-    desc: "Typed host JS tools and external stdio/HTTP MCP server tools. Both arguments and return payloads are schema-validated at runtime.",
+    effect: "await tool.<name>(args: Record) -> ReturnType",
+    gate: "[tools.<name>]",
+    desc: "Call a catalog-declared host JS tool; arguments and return payloads are schema-validated at compile time and runtime.",
+  },
+  {
+    effect: "await mcp.<server>.<tool>(args: Record) -> ReturnType",
+    gate: "[mcp.<server>.<tool>]",
+    desc: "Call a catalog-declared external stdio/HTTP MCP server tool; arguments and results are schema-validated at runtime.",
   },
 ];
 

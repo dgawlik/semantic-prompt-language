@@ -270,22 +270,54 @@ export default function DocsPage() {
               }
             />
 
-            <div className="grid grid-cols-1 gap-4">
+            <div className="space-y-6">
               {BUILTIN_GROUPS.map((g) => (
-                <div key={g.ns} className="border border-neutral-950 bg-white p-4">
-                  <div className="font-mono text-xs font-bold uppercase tracking-wider text-red-600">{g.ns}</div>
-                  <p className="mt-1.5 font-mono text-xs leading-relaxed text-neutral-800">{g.items}</p>
+                <div key={g.ns} className="overflow-x-auto border border-neutral-950 bg-white">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-neutral-950 bg-neutral-50 px-4 py-2.5">
+                    <div className="font-mono text-xs font-bold uppercase tracking-wider text-red-600">{g.ns}</div>
+                    <div className="text-xs text-neutral-600">{g.subtitle}</div>
+                  </div>
+                  <table className="w-full text-left text-xs sm:text-sm">
+                    <thead className="border-b border-neutral-200 bg-white font-mono text-[11px] uppercase tracking-wider text-neutral-500">
+                      <tr>
+                        <th className="px-4 py-2">Signature</th>
+                        <th className="whitespace-nowrap px-3 py-2">Mode</th>
+                        <th className="px-4 py-2">Description</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-neutral-200">
+                      {g.items.map((item) => (
+                        <tr key={item.sig} className="hover:bg-neutral-50">
+                          <td className="px-4 py-2.5 font-mono text-xs font-semibold text-neutral-950">{item.sig}</td>
+                          <td className="whitespace-nowrap px-3 py-2.5 font-mono text-[11px]">
+                            {item.async ? (
+                              <span className="border border-red-600 bg-red-50 px-1.5 py-0.5 text-red-700">await</span>
+                            ) : item.pipeable ? (
+                              <span className="border border-neutral-300 bg-neutral-100 px-1.5 py-0.5 text-neutral-700">|&gt;</span>
+                            ) : (
+                              <span className="text-neutral-400">sync</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-2.5 text-xs text-neutral-700">{item.desc}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               ))}
             </div>
 
-            <div className="mt-6 overflow-x-auto border border-neutral-950 bg-white">
+            <div className="mt-8 overflow-x-auto border border-neutral-950 bg-white">
+              <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-neutral-950 bg-neutral-950 px-4 py-2.5 text-white">
+                <div className="font-mono text-xs font-bold uppercase tracking-wider">Catalog-Gated Effects &amp; Tools</div>
+                <div className="font-mono text-[11px] text-neutral-300">Always await-ed · statically verified &amp; trace-recorded</div>
+              </div>
               <table className="w-full text-left text-xs sm:text-sm">
-                <thead className="border-b border-neutral-950 bg-neutral-950 font-mono text-[11px] uppercase tracking-wider text-white">
+                <thead className="border-b border-neutral-950 bg-neutral-100 font-mono text-[11px] uppercase tracking-wider text-neutral-700">
                   <tr>
-                    <th className="px-4 py-3">Effect Expression</th>
-                    <th className="px-4 py-3">Catalog Gate</th>
-                    <th className="px-4 py-3">Behavior &amp; Boundary</th>
+                    <th className="px-4 py-2.5">Effect / Tool Signature</th>
+                    <th className="px-4 py-2.5">Catalog Gate</th>
+                    <th className="px-4 py-2.5">Description</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-neutral-200">

@@ -241,111 +241,141 @@ From lowest to highest precedence:
 
 ## 1b. Builtins and Tools Documentation
 
-All pure builtins are implemented in `src/builtins.ts` (and higher-order `seq.*` callbacks in `src/interpreter.ts`) with exact 1:1 parity in `_spl_runtime.ts` and `_spl_runtime.py`.
+All pure builtins are implemented in `src/builtins.ts` (and higher-order `seq.*` callbacks in `src/interpreter.ts`) with exact 1:1 parity in `_spl_runtime.ts`, `_spl_runtime.py`, and the VS Code extension (`vscode-spl/spl-completion.js`). Functions marked **Pipe (`|>`)** accept the left-hand side of `|>` as their first argument (e.g. `text |> str.trim() |> str.lower()`).
 
 ### Global Builtins
 
-| Function | Signature | Notes |
+| Signature | Pipe (`|>`) | Description |
 |---|---|---|
-| `len(x)` | `(Str \| List[T] \| Map[Str, T] \| Record) -> Int` | Code-point count for `Str`, element count for `List`, key count for `Map`/Record. |
-| `log(a, ...)` | `(Any, ...) -> Void` | Side-effecting diagnostic output via `onLog` hook / `stderr`; **not** recorded as a trace effect. |
+| `len(val: Str \| List \| Map) -> Int` | No | Return length of a string (Unicode code points), list (elements), or map/record (keys). |
+| `log(...values) -> Void` | No | Emit a diagnostic log message via `onLog` hook / `stderr` without recording a trace effect. |
 
 ### `str.*` — Strings (Unicode Code-Point Semantics)
 
-| Function | Signature | Behavior |
+| Signature | Pipe (`|>`) | Description |
 |---|---|---|
-| `str.len(s)` | `(Str) -> Int` | Number of Unicode code points. |
-| `str.slice(s, start, end)` | `(Str, Int, Int) -> Str` | Code-point slice `[start, end)`. |
-| `str.split(s, sep)` | `(Str, Str) -> List[Str]` | Splits by `sep` (empty `sep` splits into code points). |
-| `str.join(xs, sep)` | `(List[Str], Str) -> Str` | Joins strings with `sep`. |
-| `str.trim(s)` / `str.lower(s)` / `str.upper(s)` | `(Str) -> Str` | Trim whitespace / lowercase / uppercase. |
-| `str.contains(s, sub)` / `str.starts_with(s, p)` / `str.ends_with(s, p)` | `(Str, Str) -> Bool` | Substring/prefix/suffix tests. |
-| `str.replace(s, from, to)` | `(Str, Str, Str) -> Str` | Replaces all occurrences of `from` with `to`. |
-| `str.match(s, pattern)` | `(Str, Str) -> List[Str]` | Global Unicode regex match (`gu`); raises catchable `REGEX_ERROR` on invalid regex. |
-| `str.fmt(tpl, ...vals)` | `(Str, ...Any) -> Str` | Positional (`{}` or `{0}`) formatting. |
-| `str.base64_encode(s)` | `(Str) -> Str` | Standard RFC 4648 Base64 encoding of UTF-8 bytes. |
-| `str.base64_decode(s)` | `(Str) -> Str` | Strict Base64 → UTF-8 decode; raises catchable `ENCODING_ERROR` on invalid input. |
-| `str.url_encode(s)` | `(Str) -> Str` | RFC 3986 percent-encoding (also escapes `! ' ( ) *`). |
-| `str.parse_int(s)` | `(Str) -> Int?` | Parses signed 64-bit decimal integer; returns `null` if invalid or out of `int64` range. |
-| `str.parse_float(s)` | `(Str) -> Float?` | Parses finite decimal/scientific float (normalizes `-0.0 → 0.0`); returns `null` if invalid. |
+| `str.trim(s: Str) -> Str` | Yes | Strip leading and trailing whitespace. |
+| `str.lower(s: Str) -> Str` | Yes | Convert string to lowercase. |
+| `str.upper(s: Str) -> Str` | Yes | Convert string to uppercase. |
+| `str.len(s: Str) -> Int` | Yes | Number of Unicode code points in string. |
+| `str.split(s: Str, sep: Str) -> List[Str]` | Yes | Split string by separator (empty `sep` splits into code points). |
+| `str.join(items: List[Str], sep: Str) -> Str` | Yes | Join a list of strings with a separator. |
+| `str.contains(s: Str, sub: Str) -> Bool` | Yes | Check if string contains substring. |
+| `str.starts_with(s: Str, prefix: Str) -> Bool` | Yes | Check if string starts with prefix. |
+| `str.ends_with(s: Str, suffix: Str) -> Bool` | Yes | Check if string ends with suffix. |
+| `str.slice(s: Str, start: Int, end: Int) -> Str` | Yes | Slice string by Unicode code-point indices `[start, end)`. |
+| `str.replace(s: Str, old: Str, new: Str) -> Str` | Yes | Replace all occurrences of `old` with `new`. |
+| `str.match(s: Str, pattern: Str) -> List[Str]` | Yes | Match regular expression (`gu`) and return capture groups (empty list if no match; raises catchable `REGEX_ERROR` on invalid regex). |
+| `str.fmt(template: Str, ...values) -> Str` | Yes | Format template string with positional `{}` / `{0}` placeholders. |
+| `str.base64_encode(s: Str) -> Str` | Yes | Encode UTF-8 string to standard RFC 4648 Base64. |
+| `str.base64_decode(s: Str) -> Str` | Yes | Decode Base64 string to UTF-8 (raises recoverable `ENCODING_ERROR` on invalid input). |
+| `str.url_encode(s: Str) -> Str` | Yes | RFC 3986 percent-encode string for URLs/query params (also escapes `! ' ( ) *`). |
+| `str.parse_int(s: Str) -> Int?` | Yes | Parse decimal `int64` or return `null` if invalid or out of range. |
+| `str.parse_float(s: Str) -> Float?` | Yes | Parse finite `float64` (normalizing `-0.0` → `0.0`) or return `null`. |
 
-### `seq.*` & `list.*` — Sequences and Lists (Pipe-Friendly, Value-Semantic)
+### `seq.*` — Sequences & Lists (Pipe-Friendly, Value-Semantic)
 
-| Function | Signature | Behavior |
+| Signature | Pipe (`|>`) | Description |
 |---|---|---|
-| `seq.len(xs)` | `(List[T]) -> Int` | Element count. |
-| `seq.slice(xs, start, end)` | `(List[T], Int, Int) -> List[T]` | Cloned sub-list; traps `INDEX_OUT_OF_BOUNDS` if out of range. |
-| `seq.concat(a, b)` | `(List[T], List[T]) -> List[T]` | Concatenates two lists (deep-cloned). |
-| `seq.unique(xs)` | `(List[T]) -> List[T]` | Deduplicates preserving first-seen order via deep structural equality. |
-| `seq.map(xs, (x) => r)` | `(List[T], (T) -> U) -> List[U]` | Maps each element via lambda. |
-| `seq.flat_map(xs, (x) => rs)` | `(List[T], (T) -> List[U]) -> List[U]` | Maps and flattens one level. |
-| `seq.filter(xs, (x) => b)` | `(List[T], (T) -> Bool) -> List[T]` | Keeps elements matching predicate. |
-| `seq.find(xs, (x) => b)` | `(List[T], (T) -> Bool) -> T?` | Returns first matching element or `null`. |
-| `seq.reduce(xs, init, (acc, x) => next)` | `(List[T], U, (U, T) -> U) -> U` | Left fold. |
-| `seq.sort_by(xs, (x) => key)` | `(List[T], (T) -> Int\|Float\|Str\|Bool) -> List[T]` | Stable ascending sort by lambda key. |
-| `seq.group_by(xs, (x) => key)` | `(List[T], (T) -> Str) -> Map[Str, List[T]]` | Groups items into a canonical code-point-sorted map. |
-| `list.push(xs, val)` | `(List[T], T) -> List[T]` | Returns a new list with `val` appended. |
-| `list.slice(xs, s, e)` / `list.concat(a, b)` / `list.contains(xs, val)` | Legacy aliases / membership | Value-semantic slice, concat, deep-equality membership. |
-| `list.sort_by(xs, "a.b", "asc"\|"desc")` | `(List[Rec], Str, "asc"\|"desc") -> List[Rec]` | Stable sort by dot-delimited record field path. |
+| `seq.map(list: List[T], (x) => U) -> List[U]` | Yes | Transform every element in a list. |
+| `seq.filter(list: List[T], (x) => Bool) -> List[T]` | Yes | Keep elements matching predicate. |
+| `seq.flat_map(list: List[T], (x) => List[U]) -> List[U]` | Yes | Map each element to a list and flatten one level. |
+| `seq.reduce(list: List[T], init: U, (acc, x) => U) -> U` | Yes | Fold a list into a single accumulated value. |
+| `seq.sort_by(list: List[T], (x) => Key) -> List[T]` | Yes | Stable ascending sort by key lambda (`Int`, `Float`, `Str`, or `Bool`). |
+| `seq.group_by(list: List[T], (x) => Str) -> Map[Str, List[T]]` | Yes | Group elements into a canonical code-point-sorted `Map[Str, List[T]]` by string key. |
+| `seq.find(list: List[T], (x) => Bool) -> T?` | Yes | Return the first element matching predicate, or `null`. |
+| `seq.slice(list: List[T], start: Int, end: Int) -> List[T]` | Yes | Return cloned sub-list `[start, end)` (traps `INDEX_OUT_OF_BOUNDS` if out of range). |
+| `seq.concat(a: List[T], b: List[T]) -> List[T]` | Yes | Concatenate two lists of the same element type. |
+| `seq.len(list: List[T]) -> Int` | Yes | Return number of elements in list. |
+| `seq.unique(list: List[T]) -> List[T]` | Yes | Deduplicate list preserving first-seen order via deep structural equality. |
 
-### `rec.*` & `map.*` — Immutable Maps & Records
+### `rec.*` — Immutable Maps & Records
 
-| Function | Signature | Behavior |
+| Signature | Pipe (`|>`) | Description |
 |---|---|---|
-| `rec.has(m, k)` / `map.has(m, k)` | `(Map[Str, V] \| Rec, Str) -> Bool` | Own-property check. |
-| `rec.get(m, k)` / `map.get(m, k)` | `(Map[Str, V], Str) -> V?` | Cloned value or `null`. |
-| `rec.set(m, k, v)` / `map.set(m, k, v)` | `(Map[Str, V], Str, V) -> Map[Str, V]` | Returns new map with `k = v` (keys sorted by code point). |
-| `rec.del(m, k)` / `map.delete(m, k)` | `(Map[Str, V], Str) -> Map[Str, V]` | Returns new map without `k`. |
-| `rec.keys(m)` / `map.keys(m)` | `(Map[Str, V] \| Rec) -> List[Str]` | Code-point sorted keys. |
-| `rec.values(m)` / `map.values(m)` | `(Map[Str, V]) -> List[V]` | Values in canonical key order. |
-| `rec.entries(m)` | `(Map[Str, V]) -> List[{ key: Str, value: V }]` | Key-value pairs in canonical key order. |
-| `rec.merge(a, b)` | `(Map[Str, V], Map[Str, V]) -> Map[Str, V]` | Shallow merge (`b` overrides `a`). |
+| `rec.keys(m: Map[Str, T] \| Record) -> List[Str]` | Yes | Code-point sorted keys of a map or record. |
+| `rec.values(m: Map[Str, T]) -> List[T]` | Yes | Values of a map in key-sorted order. |
+| `rec.entries(m: Map[Str, T]) -> List[{ key: Str, value: T }]` | Yes | List of `{ key, value }` entries of a map in canonical key order. |
+| `rec.has(m: Map \| Record, key: Str) -> Bool` | Yes | Check if own key exists in map or record. |
+| `rec.get(m: Map[Str, T] \| Record, key: Str) -> T?` | Yes | Safely look up key or return `null`. |
+| `rec.set(m: Map[Str, T], key: Str, value: T) -> Map[Str, T]` | Yes | Return a new map with `key` set to `value`. |
+| `rec.del(m: Map[Str, T], key: Str) -> Map[Str, T]` | Yes | Return a new map without `key`. |
+| `rec.merge(a: Map[Str, T], b: Map[Str, T]) -> Map[Str, T]` | Yes | Shallow-merge two maps (`b` overrides `a`). |
+
+### `json.*` — JSON Helpers
+
+| Signature | Pipe (`|>`) | Description |
+|---|---|---|
+| `json.parse(s: Str) -> Json` | Yes | Parse JSON string into `Json` (use `as MyType` to decode strictly; raises catchable `JSON_PARSE_ERROR` on invalid input). |
+| `json.stringify(v: T) -> Str` | Yes | Serialize value to canonical compact RFC 8259 JSON with code-point sorted object keys. |
+| `json.strip_nulls(v: T) -> Json` | Yes | Recursively remove `null` fields from records/maps while preserving array items (ideal before HTTP POST bodies). |
 
 ### `math.*` — Checked Numeric Builtins
 
-| Function | Signature | Notes |
+| Signature | Pipe (`|>`) | Description |
 |---|---|---|
-| `math.abs(x)` | `(Int) -> Int` or `(Float) -> Float` | Overloaded; `abs(INT64_MIN)` traps `NUM_OVERFLOW`. Also `math.abs_i`, `math.abs_f`. |
-| `math.min(a, b)` / `math.max(a, b)` | `(Int, Int) -> Int` or `(Float, Float) -> Float` | Overloaded. Also `math.min_i`, `math.max_i`, `math.min_f`, `math.max_f`. |
-| `math.floor(x)` / `math.ceil(x)` / `math.round(x)` | `(Float) -> Float` | Finite float normalized (`-0.0 → 0.0`). |
-| `math.pow(base, exp)` | `(Int, Int) -> Int` or `(Float, Float) -> Float` | Negative `Int` exponent raises `INVALID_ARGUMENT`; overflow traps `NUM_OVERFLOW`. |
-| `math.clamp(v, lo, hi)` | `(Int, Int, Int) -> Int` or `(Float, Float, Float) -> Float` | Clamps `v` into `[lo, hi]`. |
+| `math.abs(x: Int \| Float) -> Int \| Float` | Yes | Absolute value (`abs(INT64_MIN)` traps `NUM_OVERFLOW`; typed aliases `math.abs_i`, `math.abs_f`). |
+| `math.min(a: T, b: T) -> T` | Yes | Minimum of two matching `Int` or `Float` values (typed aliases `math.min_i`, `math.min_f`). |
+| `math.max(a: T, b: T) -> T` | Yes | Maximum of two matching `Int` or `Float` values (typed aliases `math.max_i`, `math.max_f`). |
+| `math.clamp(x: T, lo: T, hi: T) -> T` | Yes | Clamp matching `Int` or `Float` value into `[lo, hi]`. |
+| `math.floor(x: Float) -> Float` | Yes | Round finite float down to integer float (normalizes `-0.0` → `0.0`). |
+| `math.ceil(x: Float) -> Float` | Yes | Round finite float up to integer float (normalizes `-0.0` → `0.0`). |
+| `math.round(x: Float) -> Float` | Yes | Round finite float to nearest integer float (normalizes `-0.0` → `0.0`). |
+| `math.pow(base: T, exp: T) -> T` | Yes | Exponentiation (`base ** exp`); negative `Int` exponent raises `INVALID_ARGUMENT` and overflow traps `NUM_OVERFLOW`. |
 
-### `json.*` & `sys.*` — JSON, Time, Logging & Environment
+### `sys.*` — System, Time, Logging & Environment
 
-| Function | Signature | Behavior |
+| Signature | Async | Description |
 |---|---|---|
-| `json.parse(s)` | `(Str) -> Json` | Parses JSON; raises catchable `JSON_PARSE_ERROR` on invalid input. |
-| `json.stringify(v)` | `(Any) -> Str` | Canonical RFC 8259 JSON with code-point sorted object keys. |
-| `json.strip_nulls(v)` | `(Any) -> Json` | Recursively removes object properties whose value is `null` (preserves array items). |
-| `sys.log(a, ...)` | `(Any, ...) -> Void` | Same as `log(...)`. |
-| `sys.now_ms()` | `() -> Int` | Current Unix epoch milliseconds. |
-| `sys.iso_date()` | `() -> Str` | Current UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:mm:ss.sssZ`). |
-| `sys.date_add_days(ymd, days)` | `(Str, Int) -> Str` | Calendar-validated `YYYY-MM-DD` date addition; raises `INVALID_ARGUMENT` on invalid date. |
-| `sys.env(key)` | `(Str) -> Str?` | Reads environment variable. If `[env].allow` is configured, undeclared keys fail statically (`E_CAPABILITY_DENIED`) and at runtime (`POLICY_DENIED`). |
-| `await sys.sleep_ms(ms)` | `(Int) -> Void` | Async non-negative sleep. |
-| `await sys.http_req(url, opts?)` | `(Str, FetchOpts?) -> WebFetchResponse` | Alias to `web.fetch`, governed by the exact same `[web.fetch]` policy. |
+| `sys.log(...values) -> Void` | No | Emit a structured diagnostic log (does not record a trace effect). |
+| `sys.now_ms() -> Int` | No | Current UTC Unix timestamp in milliseconds. |
+| `sys.iso_date() -> Str` | No | Current UTC date/time in ISO-8601 format (`YYYY-MM-DDTHH:mm:ss.sssZ`). |
+| `sys.date_add_days(ymd: Str, days: Int) -> Str` | No | Add `days` to a calendar-validated `YYYY-MM-DD` date string (raises `INVALID_ARGUMENT` on invalid date). |
+| `sys.env(name: Str) -> Str?` | No | Read an environment variable allowed by `[env].allow`, or `null` (undeclared keys fail with `E_CAPABILITY_DENIED` / `POLICY_DENIED`). |
+| `await sys.sleep_ms(ms: Int) -> Null` | Yes | Asynchronously sleep for `ms` non-negative milliseconds (requires `async fn` + `await`). |
+| `await sys.http_req(method: Method, url: Str, headers?: Map[Str, Str]?, body?: Str?) -> WebFetchResponse` | Yes | Low-level HTTP request (`"GET" \| "HEAD" \| "POST" \| "PUT" \| "PATCH" \| "DELETE"`) guarded by `[web.fetch]` policy (requires `async fn` + `await`). |
 
-### Effect Namespaces (Catalog-Gated, Always `await`-ed)
+### `list.*` — Legacy List Helpers
 
-Every effect call below is checked **statically** against `catalog.toml` and **recorded** in `NormativeTrace`:
-
-| Effect | Signature | Catalog Gate |
+| Signature | Pipe (`|>`) | Description |
 |---|---|---|
-| `await model.ask[T](profile, prompt, opts?)` | `opts?: { system?: Str, context?: Json, temperature?: Float, max_output_tokens?: Int }` → `T` | `[models.<profile>]` (`T` must be strict JSON Schema if `strict_schema = true`) |
-| `await model.decide(profile, prompt, ["a", "b", ...], opts?)` | `opts?: { min_confidence?: Float, system?: Str, context?: Json }` → `("a" \| "b" \| ...)?` | `[decisions.<profile>]` (returns `null` if confidence < `min_confidence`) |
-| `await fs.read(root, path)` | `(Str, Str) -> Str` | `[fs.<root>]` (`read`) |
-| `await fs.write(root, path, content)` | `(Str, Str, Str) -> Void` | `[fs.<root>]` (`write`) |
-| `await fs.append(root, path, content)` | `(Str, Str, Str) -> Void` | `[fs.<root>]` (`append`) |
-| `await fs.exists(root, path)` | `(Str, Str) -> Bool` | `[fs.<root>]` (`exists`) |
-| `await fs.list(root, dir)` | `(Str, Str) -> List[Str]` | `[fs.<root>]` (`list`, sorted by code point) |
-| `await fs.walk(root, dir)` | `(Str, Str) -> List[Str]` | `[fs.<root>]` (`walk`, or `list` + `stat`) |
-| `await fs.stat(root, path)` | `(Str, Str) -> { exists: Bool, is_file: Bool, is_dir: Bool, size_bytes: Int }` | `[fs.<root>]` (`stat`) |
-| `await web.search(query, opts?)` | `opts?: { max_results?: Int, domain?: Str }` → `List[{ title: Str, url: Str, snippet: Str }]` | `[web.search]` |
-| `await web.fetch(url, opts?)` | `opts?: { method?: "GET"\|"HEAD"\|"POST"\|"PUT"\|"PATCH"\|"DELETE", headers?: Map[Str, Str]\|Rec\|Null, body?: Str\|Null }` → `{ status: Int, final_url: Str, headers: Map[Str, Str], body: Str, truncated: Bool }` | `[web.fetch]` |
-| `await shell.run(profile, args)` | `(Str, Rec) -> { exit_code: Int, stdout: Str, stderr: Str, truncated: Bool }` | `[shell.<profile>]` |
-| `await tool.<name>(args)` | `(ArgsRec) -> ReturnType` | `[tools.<name>]` |
-| `await mcp.<server>.<tool>(args)` | `(ArgsRec) -> ReturnType` | `[mcp.<server>.<tool>]` |
+| `list.push(xs: List[T], item: T) -> List[T]` | No | Return new list with `item` appended. |
+| `list.slice(xs: List[T], start: Int, end: Int) -> List[T]` | No | Return sub-list `[start, end)`. |
+| `list.concat(a: List[T], b: List[T]) -> List[T]` | No | Concatenate two lists. |
+| `list.contains(xs: List[T], item: T) -> Bool` | No | Check whether list contains `item` (deep structural equality). |
+| `list.sort_by(xs: List[R], field: Str, order: "asc" \| "desc") -> List[R]` | No | Stable sort list of records by dot-delimited field path. |
+
+### `map.*` — Legacy Map Helpers
+
+| Signature | Pipe (`|>`) | Description |
+|---|---|---|
+| `map.has(m: Map[Str, T], key: Str) -> Bool` | No | Check if map has `key`. |
+| `map.get(m: Map[Str, T], key: Str) -> T?` | No | Get value for `key` or `null`. |
+| `map.set(m: Map[Str, T], key: Str, val: T) -> Map[Str, T]` | No | Return new map with `key` set to `val`. |
+| `map.delete(m: Map[Str, T], key: Str) -> Map[Str, T]` | No | Return new map without `key`. |
+| `map.keys(m: Map[Str, T]) -> List[Str]` | No | Return code-point sorted list of keys. |
+| `map.values(m: Map[Str, T]) -> List[T]` | No | Return list of values in canonical key order. |
+
+### Effect & Tool Namespaces (Catalog-Gated, Always `await`-ed)
+
+Every effect and tool call below is checked **statically** against `catalog.toml` and **recorded** in `NormativeTrace`:
+
+| Signature | Catalog Gate | Description |
+|---|---|---|
+| `await model.ask[T](profile: Str, prompt: Str, opts?) -> T` | `[models.<profile>]` | Structured LLM generation leaf effect (`opts?: { system?: Str, context?: Json, temperature?: Float, max_output_tokens?: Int }`). Enforces strict JSON Schema when `strict_schema = true`. |
+| `await model.decide(profile: Str, prompt: Str, options: List[Str], opts?) -> Union?` | `[decisions.<profile>]` | Logprobs-calibrated classification leaf effect (`opts?: { min_confidence?: Float, system?: Str, context?: Json }`). Returns `null` if confidence is below `min_confidence`. |
+| `await web.fetch(url: Str, opts?) -> { status: Int, final_url: Str, headers: Map[Str, Str], body: Str, truncated: Bool }` | `[web.fetch]` | SSRF-protected HTTP fetch (`opts?: { method?: "GET"\|"HEAD"\|"POST"\|"PUT"\|"PATCH"\|"DELETE", headers?: Map[Str, Str]\|Null, body?: Str\|Null }`) with domain/method allowlists, private-IP DNS blocking, and trace header redaction. |
+| `await web.search(query: Str, opts?) -> List[{ title: Str, url: Str, snippet: Str }]` | `[web.search]` | Web search effect (`opts?: { max_results?: Int, domain?: Str }`). |
+| `await fs.read(root: Str, path: Str) -> Str` | `[fs.<root>]` (`read`) | Read UTF-8 file contents from a sandboxed virtual root. |
+| `await fs.write(root: Str, path: Str, content: Str) -> Null` | `[fs.<root>]` (`write`) | Atomically write UTF-8 content to a file inside a virtual root. |
+| `await fs.append(root: Str, path: Str, content: Str) -> Null` | `[fs.<root>]` (`append`) | Append UTF-8 content to a file inside a virtual root. |
+| `await fs.exists(root: Str, path: Str) -> Bool` | `[fs.<root>]` (`exists`) | Check if relative path exists inside a virtual root. |
+| `await fs.list(root: Str, dir: Str) -> List[Str]` | `[fs.<root>]` (`list`) | List direct children of a directory (sorted by Unicode code point). |
+| `await fs.walk(root: Str, dir: Str) -> List[Str]` | `[fs.<root>]` (`walk`, or `list` + `stat`) | Recursively list relative file paths under a directory. |
+| `await fs.stat(root: Str, path: Str) -> { exists: Bool, is_file: Bool, is_dir: Bool, size_bytes: Int }` | `[fs.<root>]` (`stat`) | Return file/directory metadata inside a virtual root. |
+| `await shell.run(profile: Str, args: Record) -> { exit_code: Int, stdout: Str, stderr: Str, truncated: Bool }` | `[shell.<profile>]` | Execute a pre-approved shell command template with typed parameter quoting, filtered `env_allowlist`, timeout, and output caps. |
+| `await tool.<name>(args: Record) -> ReturnType` | `[tools.<name>]` | Call a catalog-declared host JS tool; arguments and return payloads are schema-validated at compile time and runtime. |
+| `await mcp.<server>.<tool>(args: Record) -> ReturnType` | `[mcp.<server>.<tool>]` | Call a catalog-declared Model Context Protocol (MCP) server tool over stdio or HTTP; arguments and results are schema-validated. |
 
 ---
 
