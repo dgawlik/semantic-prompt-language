@@ -23,6 +23,9 @@ import {
   SPLIT_WORKFLOWS_TOML,
   OPENAPI_CLI,
   OPENAPI_USAGE_SPL,
+  REFACTOR_CLI,
+  REFACTOR_INVARIANTS,
+  REFACTOR_MODES,
   REPLAY_CLI,
   RUNTIME_LIMIT_ROWS,
   SHA256_ROWS,
@@ -756,6 +759,62 @@ export default function DocsPage() {
             <div className="mt-5">
               <CodeBlock code={REPLAY_CLI} language="bash" title="Recording, Crash-Recovery WAL & Strict Offline Replay" />
             </div>
+          </section>
+
+          {/* =====================================================
+              10 / SAFE REFACTORING
+              ===================================================== */}
+          <section id="refactoring" className="scroll-mt-24">
+            <SectionHeader
+              num="10"
+              eyebrow="Graph-Backed Refactoring"
+              title="Safe Function Refactoring (AI CFG + Deterministic Rename & Move)"
+              summary={
+                <>
+                  <code className="font-semibold text-neutral-950">spl refactor</code> (
+                  <code className="font-semibold text-neutral-950">src/refactor.ts</code>) combines a host-side{" "}
+                  <strong className="text-neutral-950">Symbol, Call, Type &amp; Capability Graph</strong> with plain SPL
+                  text and <code className="font-semibold text-neutral-950">fn_refactor</code> Lark CFG decoding.
+                  Mechanical refactors run deterministically with zero LLM tokens; semantic rewrites splice by AST byte
+                  span and verify signature, caller, and capability invariants in memory before writing.
+                </>
+              }
+            />
+
+            <div className="mb-5 grid grid-cols-1 gap-4 md:grid-cols-3">
+              {REFACTOR_MODES.map((m) => (
+                <div key={m.mode} className="border border-neutral-950 bg-white p-4">
+                  <div className="inline-block bg-neutral-950 px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-widest text-white">
+                    {m.mode}
+                  </div>
+                  <div className="mt-2 text-sm font-bold text-neutral-950">{m.title}</div>
+                  <p className="mt-1 text-xs leading-relaxed text-neutral-600">{m.desc}</p>
+                </div>
+              ))}
+            </div>
+
+            <div className="mb-5 overflow-x-auto border border-neutral-950 bg-white">
+              <table className="w-full text-left text-xs sm:text-sm">
+                <thead className="border-b border-neutral-950 bg-neutral-950 font-mono text-[11px] uppercase tracking-wider text-white">
+                  <tr>
+                    <th className="px-4 py-3">Invariant / Guard</th>
+                    <th className="px-4 py-3">Diagnostic / Check</th>
+                    <th className="px-4 py-3">Guarantee</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-200">
+                  {REFACTOR_INVARIANTS.map((row) => (
+                    <tr key={row.guard} className="hover:bg-neutral-50">
+                      <td className="px-4 py-3 font-mono text-xs font-bold text-neutral-950">{row.guard}</td>
+                      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-red-600">{row.code}</td>
+                      <td className="px-4 py-3 text-neutral-700">{row.desc}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <CodeBlock code={REFACTOR_CLI} language="bash" title="AI Semantic Refactor, Deterministic Rename & Sidecar-Checked Move" />
 
             <div className="mt-10 flex flex-wrap items-center justify-between gap-4 border-2 border-neutral-950 bg-neutral-50 p-6">
               <div>

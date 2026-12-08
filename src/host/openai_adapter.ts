@@ -12,6 +12,12 @@ import {
 } from "../canonical.js";
 import { CheckResult, EffectDispatchResult, checkSource } from "../interpreter.js";
 import { buildCatalogLarkGrammar } from "../lark_grammar.js";
+import {
+  AiRefactorContext,
+  PackageRefactorGraph,
+  VerifiedAiRefactorResult,
+  spliceAndVerifyAiRefactor,
+} from "../refactor.js";
 import { JsonSchema, SplCompileError, SplDiagnostic } from "../types.js";
 import { WebSearchProvider } from "./web_adapter.js";
 
@@ -690,6 +696,228 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
   throw lastError ?? new Error("Translation failed after maximum attempts");
 }
 
+export interface RefactorAiOptions {
+  graph: PackageRefactorGraph;
+  context: AiRefactorContext;
+  instruction: string;
+  client: OpenAiClientLike;
+  model: string;
+  preserveSignature?: boolean;
+  allowNewCapabilities?: boolean;
+  maxAttempts?: number;
+  temperature?: number;
+  maxOutputTokens?: number;
+  larkGrammar?: string;
+  stream?: boolean;
+  onCodeDelta?: (delta: string, accumulated: string) => void;
+  onProgress?: (event: TranslateProgressEvent) => void;
+}
+
+export interface RefactorAiResult {
+  fragment: string;
+  verified: VerifiedAiRefactorResult;
+  attempts: number;
+  diagnosticsHistory: SplDiagnostic[][];
+}
+
+/**
+ * Targeted function refactoring using plain SPL text, graph-sliced context,
+ * `fragmentMode: "fn_refactor"` Lark CFG constrained decoding, span splicing,
+ * and a bounded static compile/invariant repair loop.
+ */
+export async function refactorFunctionWithAi(opts: RefactorAiOptions): Promise<RefactorAiResult> {
+  const maxAttempts = opts.maxAttempts ?? 3;
+  const preserveSignature = opts.preserveSignature ?? true;
+  const allowNewCapabilities = opts.allowNewCapabilities ?? false;
+  const ctx = opts.context;
+
+  const grammar =
+    opts.larkGrammar ??
+    buildCatalogLarkGrammar(ctx.activeCatalog, {
+      fragmentMode: "fn_refactor",
+    });
+  const diagnosticsHistory: SplDiagnostic[][] = [];
+
+  const catalogSummary = canonicalJsonStringify({
+    models: Object.keys(ctx.activeCatalog.models),
+    decisions: Object.keys(ctx.activeCatalog.decisions),
+    shell_profiles: Object.fromEntries(
+      Object.entries(ctx.activeCatalog.shell_profiles).map(([k, v]) => [k, v.params_schema])
+    ),
+    fs_roots: ctx.activeCatalog.fs_roots,
+    web: ctx.activeCatalog.web,
+    js_tools: ctx.activeCatalog.js_tools,
+    mcp_tools: ctx.activeCatalog.mcp_tools,
+  });
+
+  const systemLines = [
+    "Refactor the target SPL v5 function according to the user's instruction and emit ONLY the refactored function (plus any optional newly-extracted private helper functions or helper `type` aliases) via the `emit_spl` tool.",
+    "",
+    "Strict Refactoring Rules:",
+    `- You MUST define '${ctx.targetFn.name}' in your output.`,
+    preserveSignature
+      ? `- You MUST preserve the exact signature, visibility (\`pub\`), and \`async\` modifier of '${ctx.targetFn.name}': \`${ctx.baselineSignature}\`.`
+      : `- Signature changes are permitted, but all package callers listed below must remain valid and typecheck.`,
+    allowNewCapabilities
+      ? `- You may use any capability declared in the Active File Catalog below.`
+      : `- You MUST NOT introduce new capabilities beyond what '${ctx.targetFn.name}' currently uses: [${ctx.baselineCapabilities.join(", ")}].`,
+    "- Do NOT emit `module`, `use`, `input`, `state`, or unrelated existing functions—only the refactored target function and any new private helpers it introduces.",
+    "- Follow SPL v5 syntax: record literals use `#{ ... }`, empty collections use `List[T]()` / `Map[Str, T]()`, logical ops are `and`/`or`/`!`, immutable value semantics (reassign results of `seq.*`/`rec.*`/`str.*`), narrow `T?` via `if x == null` / `?.` / `??`, and call effects with `await` inside `async fn`.",
+    "",
+    `Active File Catalog: ${catalogSummary}`,
+  ];
+
+  const contextSections: string[] = [];
+  if (ctx.fileHeaderLines.length > 0) {
+    contextSections.push("File Header (read-only context):\n```spl\n" + ctx.fileHeaderLines.join("\n") + "\n```");
+  }
+  if (ctx.typeDeclSources.length > 0) {
+    contextSections.push("Available Type Declarations (read-only context):\n```spl\n" + ctx.typeDeclSources.join("\n") + "\n```");
+  }
+  if (ctx.availableFnSignatures.length > 0) {
+    contextSections.push(
+      "Other Callable Functions in Scope (signatures only):\n```spl\n" +
+        ctx.availableFnSignatures.join("\n") +
+        "\n```"
+    );
+  }
+  if (ctx.callerSummaries.length > 0) {
+    contextSections.push("Known Callers in Package:\n" + ctx.callerSummaries.map((s) => `- ${s}`).join("\n"));
+  }
+  contextSections.push(
+    `Target Function to Refactor (\`${ctx.targetFile.relPath}\`):\n\`\`\`spl\n${ctx.targetFnSource}\n\`\`\``
+  );
+  contextSections.push(`Refactoring Instruction:\n${opts.instruction}`);
+
+  const messages: Array<{ role: string; content: string }> = [
+    { role: "system", content: systemLines.join("\n") },
+    { role: "user", content: contextSections.join("\n\n") },
+  ];
+
+  let lastError: SplCompileError | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    opts.onProgress?.({ type: "attempt_start", attempt, maxAttempts, model: opts.model });
+    const wantStream = Boolean(opts.stream || opts.onCodeDelta);
+    let resp: ResponseObjectLike | AsyncIterable<ResponseStreamEventLike>;
+    try {
+      resp = await opts.client.responses.create(
+        {
+          model: opts.model,
+          input: messages,
+          ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+          max_output_tokens: opts.maxOutputTokens ?? 16384,
+          store: false,
+          ...(wantStream ? { stream: true } : {}),
+          tools: [
+            {
+              type: "custom",
+              name: "emit_spl",
+              description: "Emit the refactored SPL v5 function (and optional private helpers/types) conforming to the Lark CFG.",
+              format: {
+                type: "grammar",
+                syntax: "lark",
+                definition: grammar,
+              },
+            },
+          ],
+          tool_choice: { type: "custom", name: "emit_spl" },
+        },
+        { maxRetries: 0 }
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("Invalid value: 'custom'") || msg.includes("custom")) {
+        throw new Error(
+          `Model '${opts.model}' does not support OpenAI Lark CFG custom tools (${msg}). Use a GPT-5/GPT-6 model (e.g. -m gpt-5).`
+        );
+      }
+      throw err;
+    }
+
+    let code = "";
+    if (isAsyncIterable(resp)) {
+      let sawCustomDelta = false;
+      let doneInput = "";
+      let fallbackText = "";
+      let completedResp: ResponseObjectLike | undefined;
+
+      for await (const ev of resp) {
+        if (ev.type === "response.custom_tool_call_input.delta" && typeof ev.delta === "string") {
+          sawCustomDelta = true;
+          code += ev.delta;
+          opts.onCodeDelta?.(ev.delta, code);
+          opts.onProgress?.({ type: "code_delta", attempt, delta: ev.delta });
+        } else if (ev.type === "response.custom_tool_call_input.done" && typeof ev.input === "string") {
+          doneInput = ev.input;
+        } else if (ev.type === "response.output_text.delta" && typeof ev.delta === "string") {
+          fallbackText += ev.delta;
+        } else if (ev.type === "response.completed" && ev.response) {
+          completedResp = ev.response;
+        }
+      }
+
+      if (doneInput) {
+        if (!sawCustomDelta) {
+          opts.onCodeDelta?.(doneInput, doneInput);
+          opts.onProgress?.({ type: "code_delta", attempt, delta: doneInput });
+        }
+        code = doneInput;
+      } else if (!code && fallbackText) {
+        code = fallbackText;
+        opts.onCodeDelta?.(fallbackText, fallbackText);
+        opts.onProgress?.({ type: "code_delta", attempt, delta: fallbackText });
+      } else if (!code && completedResp) {
+        code = extractLarkToolCode(completedResp);
+        if (code) {
+          opts.onCodeDelta?.(code, code);
+          opts.onProgress?.({ type: "code_delta", attempt, delta: code });
+        }
+      }
+    } else {
+      code = extractLarkToolCode(resp);
+      if (wantStream && code) {
+        opts.onCodeDelta?.(code, code);
+        opts.onProgress?.({ type: "code_delta", attempt, delta: code });
+      }
+    }
+
+    opts.onProgress?.({ type: "attempt_end", attempt, source: code });
+
+    try {
+      const verified = spliceAndVerifyAiRefactor(opts.graph, ctx, code, {
+        preserveSignature,
+        allowNewCapabilities,
+      });
+      opts.onProgress?.({
+        type: "checked",
+        attempt,
+        sha256: verified.linkedCheck.sha256,
+        capabilities: verified.afterCapabilities,
+      });
+      return { fragment: verified.fragment, verified, attempts: attempt, diagnosticsHistory };
+    } catch (err) {
+      if (err instanceof SplCompileError) {
+        lastError = err;
+        diagnosticsHistory.push(err.diagnostics);
+        opts.onProgress?.({ type: "repair", attempt, maxAttempts, diagnostics: err.diagnostics });
+        messages.push({ role: "assistant", content: code });
+        messages.push({
+          role: "user",
+          content: `Static/invariant check failed on attempt ${attempt}:\n\n${formatDiagnosticsForRepair(
+            err.diagnostics,
+            code
+          )}\n\nFix all errors above and emit the refactored function(s) via emit_spl.`,
+        });
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastError ?? new Error("Refactoring failed after maximum attempts");
+}
+
 export function formatDiagnosticsForRepair(diagnostics: SplDiagnostic[], source: string): string {
   const lines = source.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
   const blocks: string[] = [];
@@ -736,6 +964,12 @@ function repairHintForDiagnostic(d: SplDiagnostic): string | null {
       return "Strict `model.ask<T>` requires closed records, lists, primitives, or string unions (not `json` or `map<string, T>`).";
     case "E_MISSING_RETURN":
       return "Ensure every branch of a non-void function ends with `return ...;`.";
+    case "E_REFACTOR_SIGNATURE_CHANGED":
+      return "Keep the exact original `pub`, `async`, parameter types, and return type of the target function.";
+    case "E_REFACTOR_NEW_CAPABILITY":
+      return "Do not call capabilities that were not already used by the target function.";
+    case "E_REFACTOR_MISSING_TARGET":
+      return "Include the target function with its exact name in the emitted fragment.";
     default:
       return null;
   }

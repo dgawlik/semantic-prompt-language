@@ -17,6 +17,7 @@ export const DOCS_TOC: TocItem[] = [
   { id: "openapi", num: "07", label: "OpenAPI Imports" },
   { id: "mcp", num: "08", label: "MCP Integration" },
   { id: "tracing-replay", num: "09", label: "Tracing & Replay" },
+  { id: "refactoring", num: "10", label: "Safe Refactoring" },
 ];
 
 export const SRC_MODULE_MAP = [
@@ -43,6 +44,10 @@ export const SRC_MODULE_MAP = [
   {
     mod: "src/package.ts & src/linker.ts",
     role: "Manifest resolution (spl.toml / catalog.toml), buildAttenuatedCatalog, validateDependencyDeclaredCapabilities, ~/.spl/cache, sparse registry .splpkg, spl.lock, and __pkg_ AST mangling.",
+  },
+  {
+    mod: "src/refactor.ts",
+    role: "Host-side Symbol, Call, Type & Capability Graph, span-based text splicing, deterministic cross-package rename & move, and AI refactor invariant verification.",
   },
   {
     mod: "src/interpreter.ts",
@@ -574,6 +579,7 @@ export const CLI_COMMANDS = [
   { cmd: "spl audit [dir|cat.toml] [--json]", desc: "Verify manifest & AST capability attenuation and display the dependency capability tree." },
   { cmd: "spl pack [dir] [-o out.splpkg] / spl publish [dir] --registry <dir|url>", desc: "Pack deterministic SHA-256 .splpkg archive and publish to local or HTTP sparse registry." },
   { cmd: "spl build <file.spl|dir|cat.toml> --target <ts|py> [-o out_dir]", desc: "Transpile module or package + linked dependencies into standalone TypeScript or Python." },
+  { cmd: 'spl refactor <file.spl> --fn <name> "<instruction>" | rename | move [--dry-run]', desc: "AI CFG-constrained function refactor (preserving signature & capabilities by default) plus deterministic cross-package rename and sidecar-checked move." },
 ];
 
 export const OPENAPI_CLI = `# Import local OpenAPI 3.x YAML/JSON or live public URLs directly into packages/<name>/
@@ -705,3 +711,51 @@ spl run workflow.spl -c catalog.toml --wal run.wal.jsonl --trace-out trace.json 
 
 # 3. Strict offline verification (0 live calls; traps uncatchable REPLAY_DIVERGENCE on any drift)
 spl replay workflow.spl -c catalog.toml --trace trace.json --strict`;
+
+export const REFACTOR_MODES = [
+  {
+    mode: "ai · fn_refactor CFG",
+    title: "Semantic Function Refactor",
+    desc: "Graph-slices only the target fn, types, callable signatures, and callers. Constrains OpenAI output to type_decl* fn_decl+, splices at fn.span, and verifies signature + capability invariants in a repair loop.",
+  },
+  {
+    mode: "deterministic · rename",
+    title: "Cross-Package Symbol Rename",
+    desc: "Zero-LLM AST span rewrite of any fn or type across the defining file and all use self::... callers. Respects lexical shadowing, rejects name collisions, and typechecks all affected files in memory.",
+  },
+  {
+    mode: "deterministic · move",
+    title: "Capability-Checked Module Move",
+    desc: "Moves a fn into an existing or new sibling .spl module, rewrites use self::... imports, rejects private-dependency or cycle hazards, and verifies destination <stem>.toml + master catalog.toml ceiling.",
+  },
+];
+
+export const REFACTOR_INVARIANTS = [
+  {
+    guard: "--preserve-signature (default)",
+    code: "E_REFACTOR_SIGNATURE_CHANGED",
+    desc: "Prevents AI refactors from altering pub, async, parameter types, or return type unless --allow-signature-change is explicitly passed.",
+  },
+  {
+    guard: "No capability escalation (default)",
+    code: "E_REFACTOR_NEW_CAPABILITY",
+    desc: "Enforces caps(after) ⊆ caps(before) across the target fn and extracted helpers unless --allow-new-capabilities is passed (always bounded by sidecar & master ceiling).",
+  },
+  {
+    guard: "Transactional sourceOverrides",
+    code: "Caller & cycle verification",
+    desc: "Typechecks every edited file and every package caller in memory via linkAndCheckSource before writing atomically (or previewing unified diffs with --dry-run).",
+  },
+];
+
+export const REFACTOR_CLI = `# 1. AI semantic refactor (preserves signature & capabilities by default; preview unified diff)
+spl refactor src/my_fetcher.spl --fn fetch_repo "add try? fallback and extract URL helper" --dry-run
+
+# 2. Allow adding a sidecar-permitted capability during semantic refactor
+spl refactor src/my_fetcher.spl --fn fetch_repo "retry once on 5xx with sys.sleep_ms" --allow-new-capabilities
+
+# 3. Deterministic cross-package rename (updates callers and use self::...)
+spl refactor rename src/my_fetcher.spl fetch_repo get_repo
+
+# 4. Deterministic cross-module move (verifies destination sidecar .toml + master ceiling)
+spl refactor move src/my_fetcher.spl --fn format_slug --to src/urls.spl`;

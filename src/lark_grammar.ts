@@ -213,6 +213,12 @@ export interface BuildLarkGrammarOptions {
    * locking `use <pkg>::{ ... };` declarations at decode time.
    */
   importedModules?: Record<string, string[]>;
+  /**
+   * When `"fn_refactor"`, constrains output strictly to optional helper `type` declarations
+   * followed by one or more `fn` declarations (preventing edits to `module`, `use`, `input`,
+   * `state`, or top-level statements during targeted function refactoring).
+   */
+  fragmentMode?: "fn_refactor";
 }
 
 /**
@@ -407,8 +413,15 @@ export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): strin
   const hasExplicitImports = Boolean(opts.importedModules && Object.keys(opts.importedModules).length > 0);
   const allowUseInModule = !opts.moduleOnly || hasExplicitImports;
 
-  const programHeaderSection = opts.moduleOnly
-    ? `program: module_decl ${allowUseInModule ? "use_decl* " : ""}module_header_decl* fn_decl+
+  const programHeaderSection =
+    opts.fragmentMode === "fn_refactor"
+      ? `program: type_decl* (fn_decl | main_fn_decl)+
+
+type_decl: "pub"? "type" TYPE_IDENT "=" type_expr ";"
+fn_decl: "pub"? "async"? "fn" IDENT "(" param_list? ")" "->" type_expr block
+main_fn_decl: "async"? "fn" "main" "(" ")" "->" type_expr block`
+      : opts.moduleOnly
+        ? `program: module_decl ${allowUseInModule ? "use_decl* " : ""}module_header_decl* fn_decl+
 
 module_decl: "module" IDENT ";"
 ${allowUseInModule ? useRuleSection + "\n" : ""}module_header_decl: type_decl | state_decl
@@ -416,7 +429,7 @@ ${allowUseInModule ? useRuleSection + "\n" : ""}module_header_decl: type_decl | 
 type_decl: "pub"? "type" TYPE_IDENT "=" type_expr ";"
 state_decl: "state" IDENT ":" type_expr "=" expr ";"
 fn_decl: "pub"? "async"? "fn" IDENT "(" param_list? ")" "->" type_expr block`
-    : `program: module_decl use_decl* header_decl* fn_decl+
+        : `program: module_decl use_decl* header_decl* fn_decl+
        | use_decl* header_decl* (fn_decl* main_fn_decl | stmt+)
 
 module_decl: "module" IDENT ";"
@@ -558,11 +571,16 @@ TEMPLATE_TAIL: /\\}(([^\`\\\\$]|\\\\[\`\\\\$nrt]|\\\\u\\{[0-9a-fA-F]{1,6}\\})|\\
  */
 export function buildCatalogLarkGrammar(
   catalog: SignatureCatalog,
-  opts: { moduleOnly?: boolean; importedModules?: Record<string, string[]> } = {}
+  opts: {
+    moduleOnly?: boolean;
+    importedModules?: Record<string, string[]>;
+    fragmentMode?: "fn_refactor";
+  } = {}
 ): string {
   return buildSplV5LarkGrammar({
     catalog,
     moduleOnly: opts.moduleOnly ?? true,
     importedModules: opts.importedModules,
+    fragmentMode: opts.fragmentMode,
   });
 }

@@ -880,13 +880,16 @@ export type TypeAst =
 export interface UseDecl {
   kind: "use_decl";
   modulePath: string[];
+  modulePathSpans?: Span[];
   items?: string[];
+  itemSpans?: Span[];
   span: Span;
 }
 
 export interface TypeDecl {
   kind: "type_decl";
   name: string;
+  nameSpan?: Span;
   isPub?: boolean;
   typeAst: TypeAst;
   span: Span;
@@ -917,6 +920,7 @@ export interface FnParam {
 export interface FnDecl {
   kind: "fn_decl";
   name: string;
+  nameSpan?: Span;
   isPub?: boolean;
   isAsync?: boolean;
   params: FnParam[];

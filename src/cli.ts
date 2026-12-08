@@ -9,6 +9,7 @@ import {
   DependencyGrant,
   DependencySpec,
   EmbeddedWorkflowConfig,
+  FileRefactorEdit,
   FsPermission,
   HostRuntime,
   JsToolHandler,
@@ -24,6 +25,7 @@ import {
   WebMethod,
   auditAndLinkProject,
   auditProjectDependencies,
+  buildPackageRefactorGraph,
   buildSplTarget,
   canonicalJsonParse,
   canonicalJsonStringify,
@@ -42,13 +44,17 @@ import {
   importPackageToDependencies,
   isCatalogEmpty,
   linkAndCheckSource,
+  moveFunctionInPackage,
   packSplPackage,
   parseCatalogText,
   parseLockfile,
   parseOpenApiDocument,
   parsePackageManifestText,
+  prepareAiRefactorContext,
   publishSplPackage,
+  refactorFunctionWithAi,
   removeDependencyFromToml,
+  renameSymbolInPackage,
   resolveManifestEntry,
   runProgram,
   serializeLockfile,
@@ -221,6 +227,7 @@ function printMainHelp(): void {
       `  ${c.cyan("pack")}       Bundle a package into a deterministic content-addressed .splpkg archive`,
       `  ${c.cyan("publish")}    Publish a .splpkg archive to a local or HTTP sparse registry`,
       `  ${c.cyan("build")}      Transpile an SPL file or package to TypeScript (--target ts) or Python (--target py)`,
+      `  ${c.cyan("refactor")}   Refactor existing functions (AI CFG-constrained rewrite, deterministic rename & move)`,
       "",
       c.bold("QUICK EXAMPLES"),
       `  ${c.dim("# 1. Translate directly from a self-contained catalog.toml (prompt + inputs + output embedded)")}`,
@@ -262,6 +269,36 @@ function printCommandHelp(cmd: string): void {
       c.bold("EXAMPLES"),
       "  spl translate examples/recipe/catalog.toml",
       "  spl translate workflow.txt -c catalog.toml -m gpt-5 -o workflow.spl",
+    ],
+    refactor: [
+      `${c.bold("spl refactor")} <file.spl> --fn <name> "<instruction>" [options]`,
+      `${c.bold("spl refactor rename")} <file.spl> <old_name> <new_name> [options]`,
+      `${c.bold("spl refactor move")} <src.spl> --fn <name> --to <dst.spl> [options]`,
+      "",
+      "Refactor existing SPL functions safely using a host-side Symbol/Call/Capability Graph:",
+      "  • AI mode: slices minimal graph context, emits plain SPL via fn_refactor Lark CFG,",
+      "    splices by AST span, and verifies typechecking + signature + capability invariants.",
+      "  • rename: deterministically renames a fn or type and updates all callers & `use self::...`.",
+      "  • move: deterministically moves a fn to a sibling module, rewrites imports, and verifies sidecar/ceiling capabilities.",
+      "",
+      c.bold("OPTIONS"),
+      "  -f, --fn <name>              Target function name (AI mode & move)",
+      "      --to <dst.spl>           Destination module file (move)",
+      "  -c, --catalog <file>         Master manifest / catalog TOML (auto-discovered walking up)",
+      "  -m, --model <id>             OpenAI model ID for AI refactor (default: $SPL_MODEL, catalog default, or gpt-5)",
+      "      --allow-signature-change Allow AI refactor to change target fn signature (default: preserve)",
+      "      --allow-new-capabilities Allow AI refactor to use capabilities not previously used by target fn",
+      "      --max-attempts <n>       Max compile/invariant repair attempts (default: 3)",
+      "      --temperature <n>        Explicit temperature for AI refactor",
+      "      --no-stream              Disable live streaming of refactored SPL code",
+      "      --dry-run                Preview unified diff & capability report without modifying files",
+      "      --json                   Print machine-readable refactor summary JSON",
+      "  -q, --quiet                  Suppress progress output on stderr",
+      "",
+      c.bold("EXAMPLES"),
+      '  spl refactor src/my_fetcher.spl --fn fetch_repo "add try? fallback and trim output"',
+      "  spl refactor rename src/my_fetcher.spl fetch_repo get_repo --dry-run",
+      "  spl refactor move src/my_fetcher.spl --fn parse_url --to src/urls.spl",
     ],
     run: [
       `${c.bold("spl run")} [app_dir|spl.toml|module.spl|prose.txt|-] [catalog.toml] [options]`,
@@ -3418,6 +3455,297 @@ async function cmdBuild(rawArgs: string[]): Promise<void> {
   }
 }
 
+function colorizeUnifiedDiff(diff: string): string {
+  if (!diff) return "";
+  return diff
+    .split("\n")
+    .map((line) => {
+      if (line.startsWith("+++") || line.startsWith("---")) return c.bold(line);
+      if (line.startsWith("@@")) return c.cyan(line);
+      if (line.startsWith("+")) return c.green(line);
+      if (line.startsWith("-")) return c.red(line);
+      return c.dim(line);
+    })
+    .join("\n");
+}
+
+function writeRefactorEditsAtomically(edits: FileRefactorEdit[]): void {
+  for (const e of edits) {
+    fs.mkdirSync(path.dirname(e.absPath), { recursive: true });
+    const tmpPath = `${e.absPath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmpPath, e.after, "utf8");
+    fs.renameSync(tmpPath, e.absPath);
+  }
+}
+
+async function cmdRefactor(args: string[]): Promise<void> {
+  if (args.length === 0 || args[0] === "-h" || args[0] === "--help") {
+    printCommandHelp("refactor");
+    return;
+  }
+
+  const first = args[0];
+  const isSubcmd = first === "rename" || first === "move";
+  const subcmd: "ai" | "rename" | "move" = isSubcmd ? first : "ai";
+  const subArgs = isSubcmd ? args.slice(1) : args;
+
+  const parsed = parseFlags(subArgs, [
+    { name: "fn", short: "f", takesValue: true },
+    { name: "to", takesValue: true },
+    { name: "catalog", short: "c", aliases: ["manifest"], takesValue: true },
+    { name: "model", short: "m", takesValue: true },
+    { name: "preserve-signature", takesValue: false },
+    { name: "allow-signature-change", takesValue: false },
+    { name: "allow-new-capabilities", takesValue: false },
+    { name: "max-attempts", takesValue: true },
+    { name: "temperature", takesValue: true },
+    { name: "no-stream", takesValue: false },
+    { name: "dry-run", takesValue: false },
+    { name: "json", takesValue: false },
+    { name: "quiet", short: "q", takesValue: false },
+    { name: "help", short: "h", takesValue: false },
+  ]);
+
+  if (parsed.bools.help) {
+    printCommandHelp("refactor");
+    return;
+  }
+
+  const quiet = Boolean(parsed.bools.quiet);
+  const dryRun = Boolean(parsed.bools["dry-run"]);
+  const jsonMode = Boolean(parsed.bools.json);
+
+  const fileArg = parsed.positionals[0];
+  if (!fileArg) {
+    throw new Error(
+      subcmd === "rename"
+        ? "Usage: spl refactor rename <file.spl> <old_name> <new_name> [--dry-run]"
+        : subcmd === "move"
+          ? "Usage: spl refactor move <src.spl> --fn <name> --to <dst.spl> [--dry-run]"
+          : 'Usage: spl refactor <file.spl> --fn <name> "<instruction>" [--dry-run]'
+    );
+  }
+  const absFile = path.resolve(fileArg);
+  if (!fs.existsSync(absFile)) {
+    throw new Error(`SPL file '${fileArg}' not found`);
+  }
+
+  // Resolve master manifest / catalog walking up from the target file
+  const resolved = resolveCatalog(parsed.values.catalog, quiet, absFile);
+  const manifestPathUsed = resolved.pathUsed;
+  const projDir = manifestPathUsed ? path.dirname(path.resolve(manifestPathUsed)) : path.dirname(absFile);
+  const effectiveManifest: PackageManifest = resolved.manifest ?? {
+    exports: { modules: [] },
+    dependencies: {},
+    catalog: resolved.catalog,
+  };
+  const projectAudit = await auditProjectDependencies(projDir, effectiveManifest, {
+    existingLock: loadExistingLockfile(projDir),
+  });
+  const graph = buildPackageRefactorGraph({
+    projectDir: projDir,
+    manifest: effectiveManifest,
+    manifestPath: manifestPathUsed,
+    audit: projectAudit,
+    directDeps: projectAudit.directDeps,
+    extraFiles: [absFile],
+  });
+
+  if (subcmd === "rename") {
+    const oldName = parsed.positionals[1];
+    const newName = parsed.positionals[2];
+    if (!oldName || !newName) {
+      throw new Error("Usage: spl refactor rename <file.spl> <old_name> <new_name> [--dry-run]");
+    }
+    const result = renameSymbolInPackage(graph, absFile, oldName, newName);
+    if (!dryRun) {
+      writeRefactorEditsAtomically(result.edits);
+    }
+    if (jsonMode) {
+      process.stdout.write(
+        JSON.stringify(
+          {
+            mode: "rename",
+            kind: result.kind,
+            oldName: result.oldName,
+            newName: result.newName,
+            dryRun,
+            files: result.edits.map((e) => ({ path: e.relPath, diff: e.diff })),
+          },
+          null,
+          2
+        ) + "\n"
+      );
+      return;
+    }
+    console.log(
+      `${c.green("✓")} ${dryRun ? "[dry-run] Would rename" : "Renamed"} ${result.kind} ${c.cyan(result.oldName)} -> ${c.cyan(result.newName)} (${result.edits.length} file${result.edits.length === 1 ? "" : "s"})`
+    );
+    for (const e of result.edits) {
+      if (e.diff) console.log("\n" + colorizeUnifiedDiff(e.diff));
+    }
+    return;
+  }
+
+  if (subcmd === "move") {
+    const fnName = parsed.values.fn ?? parsed.positionals[1];
+    const dstArg = parsed.values.to ?? parsed.positionals[2];
+    if (!fnName || !dstArg) {
+      throw new Error("Usage: spl refactor move <src.spl> --fn <name> --to <dst.spl> [--dry-run]");
+    }
+    const absDst = path.resolve(dstArg);
+    const result = moveFunctionInPackage(graph, absFile, fnName, absDst);
+    if (!dryRun) {
+      writeRefactorEditsAtomically(result.edits);
+    }
+    if (jsonMode) {
+      process.stdout.write(
+        JSON.stringify(
+          {
+            mode: "move",
+            fnName: result.fnName,
+            from: result.fromRelPath,
+            to: result.toRelPath,
+            usedCapabilities: result.usedCapabilities,
+            dryRun,
+            files: result.edits.map((e) => ({ path: e.relPath, created: Boolean(e.created), diff: e.diff })),
+          },
+          null,
+          2
+        ) + "\n"
+      );
+      return;
+    }
+    console.log(
+      `${c.green("✓")} ${dryRun ? "[dry-run] Would move" : "Moved"} fn ${c.cyan(result.fnName)} (${result.fromRelPath} -> ${result.toRelPath}, ${result.edits.length} file${result.edits.length === 1 ? "" : "s"})`
+    );
+    if (result.usedCapabilities.length > 0) {
+      console.log(`  Capabilities verified: ${c.dim(result.usedCapabilities.join(", "))}`);
+    }
+    for (const e of result.edits) {
+      if (e.diff) console.log("\n" + colorizeUnifiedDiff(e.diff));
+    }
+    return;
+  }
+
+  // AI semantic refactoring: `spl refactor <file.spl> --fn <name> "<instruction>"`
+  const fnName = parsed.values.fn;
+  const instruction = parsed.positionals.slice(1).join(" ").trim();
+  if (!fnName || !instruction) {
+    throw new Error('Usage: spl refactor <file.spl> --fn <name> "<instruction>" [--dry-run]');
+  }
+
+  const preserveSignature = !parsed.bools["allow-signature-change"];
+  const allowNewCapabilities = Boolean(parsed.bools["allow-new-capabilities"]);
+  const maxAttempts = parsed.values["max-attempts"] !== undefined ? Number(parsed.values["max-attempts"]) : 3;
+  const temperature =
+    parsed.values.temperature !== undefined ? Number(parsed.values.temperature) : undefined;
+  const model =
+    parsed.values.model ??
+    process.env.SPL_MODEL ??
+    resolved.catalog.models.default?.model ??
+    "gpt-5";
+
+  // Pre-build context & verify baseline compiles BEFORE checking OPENAI_API_KEY
+  const ctx = prepareAiRefactorContext(graph, absFile, fnName);
+
+  if (!process.env.OPENAI_API_KEY) {
+    throw new Error(
+      `OPENAI_API_KEY is not set.\n  PowerShell: $env:OPENAI_API_KEY="sk-..."\n  bash/zsh:   export OPENAI_API_KEY="sk-..."`
+    );
+  }
+
+  const client = createOfficialOpenAiClient();
+  const streamEnabled = !quiet && !parsed.bools["no-stream"];
+  let printer: StreamingSplPrinter | null = null;
+
+  const result = await refactorFunctionWithAi({
+    graph,
+    context: ctx,
+    instruction,
+    client,
+    model,
+    preserveSignature,
+    allowNewCapabilities,
+    maxAttempts,
+    temperature,
+    stream: streamEnabled,
+    onProgress: (ev) => {
+      if (quiet) return;
+      if (ev.type === "attempt_start") {
+        console.error(
+          c.dim(
+            `[attempt ${ev.attempt}/${ev.maxAttempts}] Refactoring ${ctx.targetFile.relPath}::${fnName} with ${ev.model} (fn_refactor Lark CFG)...`,
+            true
+          )
+        );
+        if (streamEnabled) {
+          printer = new StreamingSplPrinter((chunk) => process.stderr.write(chunk), {
+            useColor: useColorStderr,
+            isTty: Boolean(process.stderr.isTTY),
+            title: `${ctx.targetFile.relPath}::${fnName}`,
+          });
+        }
+      } else if (ev.type === "code_delta") {
+        printer?.push(ev.delta);
+      } else if (ev.type === "attempt_end") {
+        printer?.finish();
+        printer = null;
+      } else if (ev.type === "repair") {
+        console.error(
+          c.yellow(
+            `  Static/invariant check failed (${ev.diagnostics.length} issue${ev.diagnostics.length === 1 ? "" : "s"}); repairing (${ev.attempt}/${ev.maxAttempts})...`,
+            true
+          )
+        );
+      }
+    },
+  });
+
+  if (!dryRun) {
+    writeRefactorEditsAtomically([result.verified.edit]);
+  }
+
+  if (jsonMode) {
+    process.stdout.write(
+      JSON.stringify(
+        {
+          mode: "ai",
+          file: result.verified.edit.relPath,
+          fnName,
+          attempts: result.attempts,
+          dryRun,
+          beforeSignature: result.verified.beforeSignature,
+          afterSignature: result.verified.afterSignature,
+          beforeCapabilities: result.verified.beforeCapabilities,
+          afterCapabilities: result.verified.afterCapabilities,
+          addedCapabilities: result.verified.addedCapabilities,
+          removedCapabilities: result.verified.removedCapabilities,
+          diff: result.verified.edit.diff,
+        },
+        null,
+        2
+      ) + "\n"
+    );
+    return;
+  }
+
+  console.log(
+    `${c.green("✓")} ${dryRun ? "[dry-run] Would refactor" : "Refactored"} ${c.cyan(`${result.verified.edit.relPath}::${fnName}`)} in ${result.attempts} attempt${result.attempts === 1 ? "" : "s"}`
+  );
+  const capSummary =
+    result.verified.addedCapabilities.length === 0 && result.verified.removedCapabilities.length === 0
+      ? "unchanged"
+      : [
+          ...result.verified.addedCapabilities.map((x) => `+${x}`),
+          ...result.verified.removedCapabilities.map((x) => `-${x}`),
+        ].join(", ");
+  console.log(`  Capabilities: ${c.dim(capSummary)}`);
+  if (result.verified.edit.diff) {
+    console.log("\n" + colorizeUnifiedDiff(result.verified.edit.diff));
+  }
+}
+
 // --- Entry Point ---
 
 async function main(): Promise<void> {
@@ -3471,6 +3799,8 @@ async function main(): Promise<void> {
       return cmdPublish(rest);
     case "build":
       return cmdBuild(rest);
+    case "refactor":
+      return cmdRefactor(rest);
     default: {
       const known = [
         "init",
@@ -3489,6 +3819,7 @@ async function main(): Promise<void> {
         "pack",
         "publish",
         "build",
+        "refactor",
       ];
       const closest = known.map((k) => ({ k, d: levenshtein(cmd, k) })).sort((a, b) => a.d - b.d)[0];
       const hint = closest && closest.d <= 3 ? ` Did you mean '${closest.k}'?` : "";

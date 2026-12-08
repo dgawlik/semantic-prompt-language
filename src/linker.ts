@@ -1277,7 +1277,8 @@ function loadReachableSelfModules(
   rootCatalog: SignatureCatalog,
   audit: ProjectAuditResult,
   allowedDepNames: Set<string>,
-  entryFilePath?: string
+  entryFilePath?: string,
+  sourceOverrides?: Map<string, string>
 ): {
   selfSubmodules: Map<string, AuditedPackageModule>;
   siblings: AuditedSiblingInfo[];
@@ -1298,6 +1299,25 @@ function loadReachableSelfModules(
   }
 
   const candidates = indexCandidateSiblingFiles(projectDir, manifest, entryFilePath);
+  const absEntry = entryFilePath ? path.resolve(entryFilePath) : undefined;
+  const absProjectDir = path.resolve(projectDir);
+  if (sourceOverrides) {
+    const existingAbs = new Set(candidates.map((c) => path.resolve(c.absPath)));
+    for (const ovPath of sourceOverrides.keys()) {
+      const absOv = path.resolve(ovPath);
+      if (absOv === absEntry || existingAbs.has(absOv) || !absOv.endsWith(".spl")) continue;
+      existingAbs.add(absOv);
+      candidates.push({
+        absPath: absOv,
+        relPath: path.relative(absProjectDir, absOv).replace(/\\/g, "/"),
+        stem: path.basename(absOv, ".spl"),
+      });
+    }
+  }
+  const readSiblingSource = (absPath: string): string => {
+    const ov = sourceOverrides?.get(path.resolve(absPath));
+    return ov !== undefined ? ov : fs.readFileSync(absPath, "utf8");
+  };
   const byStem = new Map<string, CandidateSiblingFile>();
   for (const c of candidates) {
     if (!byStem.has(c.stem)) byStem.set(c.stem, c);
@@ -1312,7 +1332,7 @@ function loadReachableSelfModules(
       scannedDeclaredMods = true;
       for (const c of candidates) {
         try {
-          const text = fs.readFileSync(c.absPath, "utf8");
+          const text = readSiblingSource(c.absPath);
           const m = /^\s*module\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/m.exec(text);
           if (m && !byDeclaredMod.has(m[1])) {
             byDeclaredMod.set(m[1], c);
@@ -1343,7 +1363,7 @@ function loadReachableSelfModules(
     if (!cand) continue; // Let resolveUseDeclsIntoAst emit E_UNKNOWN_MODULE with exact span
     if (discoveredByAbs.has(cand.absPath)) continue;
 
-    const rawSource = normalizeSplSource(fs.readFileSync(cand.absPath, "utf8"));
+    const rawSource = normalizeSplSource(readSiblingSource(cand.absPath));
     let rawAst: ProgramAst;
     try {
       rawAst = parse(rawSource);
@@ -1538,6 +1558,8 @@ export interface LinkAndCheckOptions {
   manifestPath?: string;
   /** Optional explicit per-file sidecar TOML path for the entry file (overrides stem matching). */
   entryCatalogPath?: string;
+  /** Optional in-memory source overrides keyed by absolute path (used for transactional multi-file refactors). */
+  sourceOverrides?: Map<string, string>;
 }
 
 /**
@@ -1592,7 +1614,8 @@ export function linkAndCheckSource(
       hostCatalog,
       audit,
       allowedDeps,
-      opts.entryFilePath
+      opts.entryFilePath,
+      opts.sourceOverrides
     );
     selfSubmodules = loaded.selfSubmodules;
     siblings = loaded.siblings;

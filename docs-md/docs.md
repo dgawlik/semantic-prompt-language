@@ -20,6 +20,7 @@
 - [7. OpenAPI Imports](#7-openapi-imports)
 - [8. MCP Integration with Example](#8-mcp-integration-with-example)
 - [9. Tracing and Replay](#9-tracing-and-replay)
+- [10. Safe Refactoring (`spl refactor`)](#10-safe-refactoring-spl-refactor)
 
 ---
 
@@ -797,6 +798,7 @@ All CLI commands live in `src/cli.ts`. When `-c` is omitted, manifests are auto-
 | `spl pack [dir] [-o out.splpkg]` | Creates a deterministic, gzipped, SHA-256-verified `.splpkg` archive. |
 | `spl publish [dir] --registry <dir\|url>` | Packs and publishes `.splpkg` to a local or HTTP sparse registry (or `$SPL_REGISTRY`). |
 | `spl build <file.spl\|dir\|cat.toml> --target <ts\|py> [-o out_dir] [--registry dir\|url]` | Transpiles an `.spl` file or package + linked dependencies to TypeScript or Python. |
+| `spl refactor <file.spl> --fn <name> "<instruction>" [--dry-run] [--allow-signature-change] [--allow-new-capabilities] [--json]` | Refactors an existing function using graph-sliced context, `fn_refactor` Lark CFG decoding, byte-span splicing, and signature/capability invariant checks. Also supports deterministic `spl refactor rename <file> <old> <new>` and `spl refactor move <src> --fn <name> --to <dst>`. |
 
 **Exit Codes:** `0` = success, `1` = compile/CLI/audit error, `2` = runtime VM trap (`trace.result.status === "trap"`).
 
@@ -1005,4 +1007,50 @@ spl run workflow.spl -c catalog.toml --wal run.wal.jsonl --trace-out trace.json 
 
 # 3. Verify byte-identical execution completely offline (0 API keys or network required):
 spl replay workflow.spl -c catalog.toml --trace trace.json --strict
+```
+
+---
+
+## 10. Safe Refactoring (`spl refactor`)
+
+SPL v5 supports both **AI-driven semantic refactoring** and **100% deterministic compiler refactoring** via `src/refactor.ts` and `refactorFunctionWithAi` in `src/host/openai_adapter.ts`. Rather than serializing raw ASTs to the LLM, SPL pairs **plain SPL text + narrowed Lark CFG decoding** for semantic edits with a **host-side Symbol, Call, Type & Capability Graph** for context slicing, mechanical edits, and invariant verification.
+
+### 10.1 Host Program Graph (`buildPackageRefactorGraph`)
+
+Before modifying any file, SPL indexes the package's `.spl` modules and sidecar `<stem>.toml` catalogs into a coarse graph:
+
+- **Nodes:** files, `fn` declarations (with exact byte `Span` including leading `pub`, `nameSpan`, and per-function `CheckedFunction.capabilities`), and `type` declarations.
+- **Edges:** intra-file and `use self::...` call sites, transitive type references, `use` imports (with exact `itemSpans`), and per-function capability requirements.
+- **Transactional In-Memory Verification:** Multi-file edits are verified via `linkAndCheckSource(..., { sourceOverrides })` across every modified file and importing caller **before** writing a single byte to disk (and without modifying disk under `--dry-run`).
+
+### 10.2 AI Semantic Refactoring (`spl refactor <file.spl> --fn <name> "<instruction>"`)
+
+1. **Graph-Sliced Context (`prepareAiRefactorContext`):** Sends the LLM only the target function's plain SPL source, read-only file headers (`module`, `use`, `input`, `state`), relevant `type` declarations, callable function signatures (not bodies), and known package callers.
+2. **Scoped Lark CFG (`fragmentMode: "fn_refactor"`):** Restricts the grammar start rule to `type_decl* (fn_decl | main_fn_decl)+`—preventing the model from emitting `module`, `use`, `input`, `state`, or rewriting unrelated functions while still allowing it to extract private helper functions and helper `type` aliases.
+3. **Byte-Exact Span Splicing:** Splices the generated fragment directly at `[fn.span.offset, fn.span.endOffset]`, preserving all surrounding comments, imports, and sibling functions byte-for-byte.
+4. **Static Invariant Repair Loop (`spliceAndVerifyAiRefactor`):** Every candidate is type-checked across the target file and all package callers, enforcing:
+   - **Signature preservation (default):** Rejects `pub`, `async`, parameter, or return type drift with `E_REFACTOR_SIGNATURE_CHANGED` (override with `--allow-signature-change`).
+   - **No capability escalation (default):** Rejects any newly introduced capability not previously used by the target function with `E_REFACTOR_NEW_CAPABILITY` (override with `--allow-new-capabilities`; always bounded by the file's `<stem>.toml` sidecar and master `catalog.toml` ceiling).
+
+### 10.3 Deterministic Compiler Refactors (`rename` & `move`)
+
+| Command | Zero-LLM Behavior & Guarantees |
+|---|---|
+| `spl refactor rename <file.spl> <old> <new> [--dry-run] [--json]` | Scope-aware AST identifier-span rewrite of any `fn` or `type` across `<file.spl>` and every package file importing it via `use self::...`. Ignores shadowed local variables, blocks name collisions/reserved words, and verifies every affected file compiles before committing. |
+| `spl refactor move <src.spl> --fn <name> --to <dst.spl> [--dry-run] [--json]` | Moves `<name>` to an existing or newly created sibling module `<dst.spl>`, promotes to `pub` if `<src.spl>` still calls it, propagates required `use` imports, rewrites `use self::<src>::...` → `use self::<dst>::...` across all callers, rejects private-dependency or circular-import hazards, and verifies that `<dst>`'s sidecar `.toml` and master `catalog.toml` ceiling cover every capability used by `<name>`. |
+
+### 10.4 CLI Examples
+
+```bash
+# 1. AI semantic refactor (preserves signature & capabilities by default; preview with --dry-run)
+spl refactor src/my_fetcher.spl --fn fetch_repo "add try? fallback and extract URL normalization helper" --dry-run
+
+# 2. Allow adding a sidecar-permitted capability during refactor
+spl refactor src/my_fetcher.spl --fn fetch_repo "log status and retry once on 5xx" --allow-new-capabilities
+
+# 3. Deterministic cross-package rename (updates callers and `use self::...`)
+spl refactor rename src/my_fetcher.spl fetch_repo get_repo
+
+# 4. Deterministic cross-module move (checks destination sidecar .toml + master ceiling)
+spl refactor move src/my_fetcher.spl --fn format_slug --to src/urls.spl
 ```

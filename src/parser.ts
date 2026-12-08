@@ -181,13 +181,13 @@ class Parser {
       } else if (this.isKw("use")) {
         uses.push(this.parseUseDecl());
       } else if (this.isKw("pub")) {
-        this.advance();
+        const pubSpan = this.advance().span;
         if (this.isKw("type")) {
-          types.push(this.parseTypeDecl(true));
+          types.push(this.parseTypeDecl(true, pubSpan));
         } else if (this.isKw("async") && this.isKw("fn", 1)) {
-          functions.push(this.parseFnDecl(true, true));
+          functions.push(this.parseFnDecl(true, true, pubSpan));
         } else if (this.isKw("fn")) {
-          functions.push(this.parseFnDecl(false, true));
+          functions.push(this.parseFnDecl(false, true, pubSpan));
         } else {
           this.fail(
             "E_PARSE_EXPECTED",
@@ -244,17 +244,23 @@ class Parser {
 
   private parseUseDecl(): UseDecl {
     const start = this.expectKw("use").span;
-    const modulePath: string[] = [this.expectIdent().value];
+    const firstMod = this.expectIdent();
+    const modulePath: string[] = [firstMod.value];
+    const modulePathSpans: Span[] = [firstMod.span];
     let items: string[] | undefined;
+    let itemSpans: Span[] | undefined;
 
     while (this.isPunct("::")) {
       this.advance(); // '::'
       if (this.isPunct("{")) {
         this.advance(); // '{'
         items = [];
+        itemSpans = [];
         if (!this.isPunct("}")) {
           while (true) {
-            items.push(this.expectIdent().value);
+            const it = this.expectIdent();
+            items.push(it.value);
+            itemSpans.push(it.span);
             if (this.isPunct(",")) {
               this.advance();
               if (this.isPunct("}")) break;
@@ -266,26 +272,31 @@ class Parser {
         this.expectPunct("}");
         break;
       } else {
-        modulePath.push(this.expectIdent().value);
+        const seg = this.expectIdent();
+        modulePath.push(seg.value);
+        modulePathSpans.push(seg.span);
       }
     }
 
     // `use pkg::symbol;` -> modulePath = ["pkg"], items = ["symbol"]
     if (!items && modulePath.length >= 2) {
       items = [modulePath.pop()!];
+      itemSpans = [modulePathSpans.pop()!];
     }
 
     const end = this.expectPunct(";").span;
     return {
       kind: "use_decl",
       modulePath,
-      ...(items ? { items } : {}),
+      modulePathSpans,
+      ...(items ? { items, itemSpans } : {}),
       span: this.mergeSpan(start, end),
     };
   }
 
-  private parseTypeDecl(isPub = false): TypeDecl {
-    const start = this.expectKw("type").span;
+  private parseTypeDecl(isPub = false, pubSpan?: Span): TypeDecl {
+    const typeKwSpan = this.expectKw("type").span;
+    const start = pubSpan ?? typeKwSpan;
     const nameTok = this.expectIdent();
     this.expectPunct("=");
     const typeAst = this.parseTypeExpr();
@@ -293,6 +304,7 @@ class Parser {
     return {
       kind: "type_decl",
       name: nameTok.value,
+      nameSpan: nameTok.span,
       ...(isPub ? { isPub: true } : {}),
       typeAst,
       span: this.mergeSpan(start, end),
@@ -324,8 +336,9 @@ class Parser {
     return { kind: "state_decl", name: nameTok.value, typeAst, initExpr, span: this.mergeSpan(start, end) };
   }
 
-  private parseFnDecl(isAsync = false, isPub = false): FnDecl {
-    const start = isAsync ? this.expectKw("async").span : this.peek().span;
+  private parseFnDecl(isAsync = false, isPub = false, pubSpan?: Span): FnDecl {
+    const kwStart = isAsync ? this.expectKw("async").span : this.peek().span;
+    const start = pubSpan ?? kwStart;
     this.expectKw("fn");
     const nameTok = this.expectIdent();
     this.expectPunct("(");
@@ -351,6 +364,7 @@ class Parser {
     return {
       kind: "fn_decl",
       name: nameTok.value,
+      nameSpan: nameTok.span,
       ...(isPub ? { isPub: true } : {}),
       ...(isAsync ? { isAsync: true } : {}),
       params,
