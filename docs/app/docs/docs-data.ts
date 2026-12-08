@@ -566,6 +566,7 @@ res = asyncio.run(evaluate({"id": "ord_1", "amount_cents": 5000}))`;
 export const CLI_COMMANDS = [
   { cmd: "spl init [dir] [--lib [-n pkg]] [--force]", desc: "Scaffold starter catalog.toml (gpt-6-luna default), or reusable library package (spl.toml + src/<pkg>.spl) with --lib." },
   { cmd: "spl translate [file|-] [-c cat.toml] [-m model] [--max-attempts 3] [-o out.spl]", desc: "Translate prose/TOML into verified .spl via catalog- & dependency-locked Lark CFG." },
+  { cmd: 'spl create <out.spl> "<prompt>" [--allow-model p] [--fs root=read] [--web-fetch-domain d] [--inherit-catalog] [--save-toml]', desc: "Alias: spl gen. Create a new verified .spl module purely from the CLI (pure by default; capability flags checked against parent catalog.toml ceiling and saved to <stem>.toml)." },
   { cmd: "spl inspect <file.spl> [-c cat.toml] [--json]", desc: "Print source_sha256, catalog_sha256, lock_sha256, capabilities, inputs, state, and functions." },
   { cmd: "spl check <file.spl|-> [-c cat.toml]", desc: "Parse, link dependencies, audit capabilities, and statically type-check without running." },
   { cmd: "spl run <file.spl|cat.toml|prose.txt> [cat.toml] [--fn name] [--arg k=v|@file] [--mcp-config f] [--wal f] [--trace-out f]", desc: "Interpret .spl in Node.js (opens interactive function picker when --fn is omitted)." },

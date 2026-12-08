@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import {
   CheckResult,
   CheckedFunction,
+  CliCapabilityFlags,
   DependencyGrant,
   DependencySpec,
   EmbeddedWorkflowConfig,
@@ -25,6 +26,7 @@ import {
   WebMethod,
   auditAndLinkProject,
   auditProjectDependencies,
+  buildCatalogFromCliFlags,
   buildPackageRefactorGraph,
   buildSplTarget,
   canonicalJsonParse,
@@ -35,12 +37,14 @@ import {
   collectSiblingImportsForTranslate,
   createEmptyCatalog,
   createOfficialOpenAiClient,
+  createSplFileWithAi,
   describeCatalogCapabilities,
   findManifestInDir,
   findSidecarCatalogForSpl,
   formatAuditTree,
   formatMasterCapabilitiesSummary,
   generateSplPackageFromOpenApi,
+  hasAnyCliCapabilityFlags,
   importPackageToDependencies,
   isCatalogEmpty,
   linkAndCheckSource,
@@ -210,6 +214,7 @@ function printMainHelp(): void {
       "",
       c.bold("COMMANDS"),
       `  ${c.cyan("translate")}  Translate a workflow .toml (or prose .txt / -) into verified .spl source`,
+      `  ${c.cyan("create")}     Create a new verified .spl module directly from a CLI prompt (alias: gen)`,
       `  ${c.cyan("run")}        Run an app package (via [entry] in spl.toml), or directly interpret a .spl / .toml / prose file`,
       `  ${c.cyan("replay")}     Strictly verify a trace offline (--strict) or recover from a WAL`,
       `  ${c.cyan("inspect")}    Audit source SHA-256, catalog digest, capabilities, inputs, state, and functions`,
@@ -269,6 +274,46 @@ function printCommandHelp(cmd: string): void {
       c.bold("EXAMPLES"),
       "  spl translate examples/recipe/catalog.toml",
       "  spl translate workflow.txt -c catalog.toml -m gpt-6-luna -o workflow.spl",
+    ],
+    create: [
+      `${c.bold("spl create")} <out.spl> "<prompt>" [options]`,
+      `${c.bold("spl gen")}    <out.spl> "<prompt>" [options]`,
+      "",
+      "Create a brand-new verified SPL v5 module purely from the CLI — no hand-authored .toml or .txt required.",
+      "Defaults to a pure module (0 capabilities) unless capability flags, an existing <stem>.toml sidecar, or --inherit-catalog is provided.",
+      "All requested capabilities are validated against the parent catalog.toml ceiling before calling the LLM.",
+      "",
+      c.bold("OPTIONS"),
+      "  -p, --prompt <text|->         Inline prompt (or '-' for stdin; alternative to positional prompt)",
+      "  -c, --catalog <file>          Parent master catalog.toml / spl.toml (auto-discovered walking up)",
+      "  -m, --model <id>              Translator OpenAI model ID (default: $SPL_MODEL, catalog default, or gpt-6-luna)",
+      "      --allow-model <p>[=id]    Grant model.ask profile to generated code (repeatable)",
+      "      --decision <p>[=id]       Grant model.decide profile to generated code (repeatable)",
+      "      --fs <root>[=read|rw|..]  Grant virtual FS root permission (repeatable, e.g. --fs workspace=read)",
+      "      --web-search              Grant web.search capability",
+      "      --web-fetch               Grant web.fetch (inherits parent domains/methods)",
+      "      --web-fetch-domain <dom>  Grant web.fetch domain (repeatable or comma-separated)",
+      "      --web-fetch-method <M>    Grant web.fetch HTTP method (repeatable or comma-separated; default GET)",
+      "      --env <VAR>               Grant environment variable access (repeatable or comma-separated)",
+      "      --shell <profile>         Grant shell profile declared in parent catalog.toml (repeatable)",
+      "      --tool <name>             Grant host JS tool declared in parent catalog.toml (repeatable)",
+      "      --mcp <server>.<tool>     Grant MCP tool declared in parent catalog.toml (repeatable)",
+      "      --inherit-catalog         Allow all capabilities from parent catalog.toml (no sidecar written)",
+      "      --save-toml               Save <stem>.toml sidecar including [workflow].prompt",
+      "      --no-sidecar              Do not write a <stem>.toml sidecar even when capability flags are passed",
+      "      --lib                     Export functions with 'pub' (auto-enabled inside library packages)",
+      "      --force                   Overwrite existing <out.spl> file",
+      "      --dry-run                 Generate and verify without writing files to disk",
+      "      --max-attempts <n>        Max compile-repair attempts (default: 3)",
+      "      --temperature <n>         Explicit translator temperature",
+      "      --no-stream               Disable live colorized streaming",
+      "      --json                    Print machine-readable summary JSON",
+      "  -q, --quiet                   Suppress progress output on stderr",
+      "",
+      c.bold("EXAMPLES"),
+      '  spl create src/primes.spl "Generate list of primes up to given number"',
+      '  spl create src/fetcher.spl "Fetch GitHub repo metadata" --web-fetch-domain api.github.com',
+      '  spl gen src/summary.spl "Summarize file" --allow-model default --fs workspace=read --save-toml',
     ],
     refactor: [
       `${c.bold("spl refactor")} <file.spl> --fn <name> "<instruction>" [options]`,
@@ -3746,6 +3791,243 @@ async function cmdRefactor(args: string[]): Promise<void> {
   }
 }
 
+async function cmdCreate(args: string[]): Promise<void> {
+  if (args.length === 0 || args[0] === "-h" || args[0] === "--help") {
+    printCommandHelp("create");
+    return;
+  }
+
+  const parsed = parseFlags(args, [
+    { name: "prompt", short: "p", takesValue: true },
+    { name: "catalog", short: "c", aliases: ["manifest"], takesValue: true },
+    { name: "model", short: "m", takesValue: true },
+    { name: "allow-model", takesValue: true, multi: true },
+    { name: "decision", takesValue: true, multi: true },
+    { name: "fs", takesValue: true, multi: true },
+    { name: "web-search", takesValue: false },
+    { name: "web-fetch", takesValue: false },
+    { name: "web-fetch-domain", takesValue: true, multi: true },
+    { name: "web-fetch-method", takesValue: true, multi: true },
+    { name: "env", takesValue: true, multi: true },
+    { name: "shell", takesValue: true, multi: true },
+    { name: "tool", takesValue: true, multi: true },
+    { name: "mcp", takesValue: true, multi: true },
+    { name: "inherit-catalog", takesValue: false },
+    { name: "save-toml", takesValue: false },
+    { name: "no-sidecar", takesValue: false },
+    { name: "lib", takesValue: false },
+    { name: "force", takesValue: false },
+    { name: "dry-run", takesValue: false },
+    { name: "max-attempts", takesValue: true },
+    { name: "temperature", takesValue: true },
+    { name: "no-stream", takesValue: false },
+    { name: "json", takesValue: false },
+    { name: "quiet", short: "q", takesValue: false },
+    { name: "help", short: "h", takesValue: false },
+  ]);
+
+  if (parsed.bools.help) {
+    printCommandHelp("create");
+    return;
+  }
+
+  const quiet = Boolean(parsed.bools.quiet);
+  const dryRun = Boolean(parsed.bools["dry-run"]);
+  const jsonMode = Boolean(parsed.bools.json);
+  const force = Boolean(parsed.bools.force);
+
+  const rawOut = parsed.positionals[0];
+  if (!rawOut) {
+    throw new Error('Usage: spl create <out.spl> "<prompt>" [options]');
+  }
+  const outPath = rawOut.endsWith(".spl") ? rawOut : `${rawOut}.spl`;
+  const absOut = path.resolve(outPath);
+
+  if (fs.existsSync(absOut) && !force) {
+    throw new Error(
+      `File '${outPath}' already exists. Pass --force to overwrite, or use 'spl refactor' to modify an existing function.`
+    );
+  }
+
+  let promptText = parsed.values.prompt ?? parsed.positionals.slice(1).join(" ").trim();
+  if (promptText === "-") {
+    promptText = fs.readFileSync(0, "utf8").trim();
+  }
+  if (!promptText) {
+    throw new Error('Missing prompt. Usage: spl create <out.spl> "<prompt>" [options]');
+  }
+
+  // Discover parent master manifest / catalog walking up from outPath's directory (or cwd)
+  const searchStart = fs.existsSync(path.dirname(absOut)) ? path.dirname(absOut) : process.cwd();
+  const nearest = parsed.values.catalog ? undefined : findNearestManifest(searchStart);
+  let catalog = createEmptyCatalog();
+  let manifest: PackageManifest | undefined;
+  let manifestPathUsed: string | undefined;
+
+  if (parsed.values.catalog) {
+    const res = resolveCatalog(parsed.values.catalog, quiet, absOut);
+    catalog = res.catalog;
+    manifest = res.manifest;
+    manifestPathUsed = res.pathUsed;
+  } else if (nearest) {
+    if (!quiet) console.error(c.dim(`Using manifest: ${formatDisplayPath(nearest)}`, true));
+    manifest = parsePackageManifestText(fs.readFileSync(nearest, "utf8"), nearest);
+    catalog = manifest.catalog;
+    manifestPathUsed = nearest;
+  }
+
+  const projDir = manifestPathUsed ? path.dirname(path.resolve(manifestPathUsed)) : path.dirname(absOut);
+  const effectiveManifest: PackageManifest = manifest ?? {
+    exports: { modules: [] },
+    dependencies: {},
+    catalog,
+  };
+
+  const capFlags: CliCapabilityFlags = {
+    models: parsed.multi["allow-model"],
+    decisions: parsed.multi.decision,
+    fs: parsed.multi.fs,
+    webSearch: Boolean(parsed.bools["web-search"]),
+    webFetch: Boolean(parsed.bools["web-fetch"]),
+    webFetchDomains: parsed.multi["web-fetch-domain"],
+    webFetchMethods: parsed.multi["web-fetch-method"],
+    env: parsed.multi.env,
+    shells: parsed.multi.shell,
+    tools: parsed.multi.tool,
+    mcps: parsed.multi.mcp,
+  };
+
+  const model = resolveTranslatorModel(parsed.values.model, catalog);
+  const maxAttempts = parsed.values["max-attempts"] !== undefined ? Number(parsed.values["max-attempts"]) : 3;
+  const temperature = parsed.values.temperature !== undefined ? Number(parsed.values.temperature) : undefined;
+
+  // Pre-validate CLI capability flags against master ceiling BEFORE checking OPENAI_API_KEY
+  if (hasAnyCliCapabilityFlags(capFlags)) {
+    buildCatalogFromCliFlags(capFlags, catalog, model);
+  } else {
+    const existingSidecar = findSidecarCatalogForSpl(absOut, manifestPathUsed);
+    if (existingSidecar && fs.existsSync(existingSidecar)) {
+      const subCat = parseCatalogText(fs.readFileSync(existingSidecar, "utf8"), existingSidecar);
+      if (!isCatalogEmpty(catalog)) {
+        validateCatalogWithinCeiling(formatDisplayPath(existingSidecar), subCat, catalog);
+      }
+    }
+  }
+
+  if (!process.env.OPENAI_API_KEY) {
+    throw new Error(
+      `OPENAI_API_KEY is not set.\n  PowerShell: $env:OPENAI_API_KEY="sk-..."\n  bash/zsh:   export OPENAI_API_KEY="sk-..."`
+    );
+  }
+
+  const projectAudit = await auditProjectDependencies(projDir, effectiveManifest, {
+    existingLock: loadExistingLockfile(projDir),
+  });
+
+  if (!quiet) {
+    if (hasAnyCliCapabilityFlags(capFlags)) {
+      const capsDesc = describeCatalogCapabilities(buildCatalogFromCliFlags(capFlags, catalog, model));
+      console.error(c.dim(`Capabilities: ${capsDesc.join(", ")}`, true));
+    } else if (parsed.bools["inherit-catalog"]) {
+      const capsDesc = describeCatalogCapabilities(catalog);
+      console.error(c.dim(`Capabilities (inherited): ${capsDesc.length > 0 ? capsDesc.join(", ") : "pure"}`, true));
+    } else {
+      const existingSidecar = findSidecarCatalogForSpl(absOut, manifestPathUsed);
+      if (existingSidecar && fs.existsSync(existingSidecar)) {
+        console.error(c.dim(`Using sidecar catalog: ${formatDisplayPath(existingSidecar)}`, true));
+      } else {
+        console.error(
+          c.dim(
+            `Capabilities: pure (pass --web-fetch-domain, --fs, --allow-model, or --inherit-catalog to grant effects)`,
+            true
+          )
+        );
+      }
+    }
+  }
+
+  const client = createOfficialOpenAiClient();
+  const enableStream = !quiet && !parsed.bools["no-stream"];
+  let printer: StreamingSplPrinter | null = null;
+
+  const result = await createSplFileWithAi({
+    outPath: absOut,
+    prompt: promptText,
+    projectDir: projDir,
+    manifest: effectiveManifest,
+    manifestPath: manifestPathUsed,
+    audit: projectAudit,
+    directDeps: projectAudit.directDeps,
+    client,
+    model,
+    capabilityFlags: capFlags,
+    inheritCatalog: Boolean(parsed.bools["inherit-catalog"]),
+    saveToml: Boolean(parsed.bools["save-toml"]),
+    noSidecar: Boolean(parsed.bools["no-sidecar"]),
+    force,
+    dryRun,
+    isLibrary: parsed.bools.lib ? true : undefined,
+    maxAttempts,
+    temperature,
+    stream: enableStream,
+    onProgress: quiet
+      ? undefined
+      : (ev) => {
+          if (ev.type === "attempt_start") {
+            console.error(
+              c.dim(
+                `→ Creating ${formatDisplayPath(absOut)} with ${ev.model} (attempt ${ev.attempt}/${ev.maxAttempts})...`,
+                true
+              )
+            );
+            if (enableStream) {
+              printer = new StreamingSplPrinter((chunk) => process.stderr.write(chunk), {
+                useColor: useColorStderr,
+                isTty: Boolean(process.stderr.isTTY),
+                title: `SPL v5 · ${formatDisplayPath(absOut)} · attempt ${ev.attempt}/${ev.maxAttempts} (${ev.model})`,
+              });
+            }
+          } else if (ev.type === "code_delta") {
+            printer?.push(ev.delta);
+          } else if (ev.type === "attempt_end") {
+            printer?.finish();
+            printer = null;
+          } else if (ev.type === "repair") {
+            const codes = ev.diagnostics.map((d) => `${d.code}: ${d.message}`).join("; ");
+            console.error(c.yellow(`  ↻ Attempt ${ev.attempt} failed static checks (${codes}) — repairing...`, true));
+          }
+        },
+  });
+
+  if (jsonMode) {
+    process.stdout.write(
+      JSON.stringify(
+        {
+          out: formatDisplayPath(result.outPath),
+          ...(result.sidecarPath ? { sidecar: formatDisplayPath(result.sidecarPath), sidecarWritten: result.sidecarWritten } : {}),
+          dryRun,
+          attempts: result.translateResult.attempts,
+          source_sha256: result.translateResult.checked.sha256,
+          capabilities: result.translateResult.checked.capabilities,
+          ...(dryRun ? { source: result.source } : {}),
+        },
+        null,
+        2
+      ) + "\n"
+    );
+    return;
+  }
+
+  console.log(
+    `${c.green("✓")} ${dryRun ? "[dry-run] Would create" : "Created"} ${c.cyan(formatDisplayPath(result.outPath))} in ${result.translateResult.attempts} attempt(s) (caps: ${result.translateResult.checked.capabilities.join(", ") || "pure"})`
+  );
+  if (result.sidecarPath) {
+    console.log(
+      `  ${c.dim("•")} ${dryRun ? "Would write sidecar:" : "Sidecar:"} ${c.cyan(formatDisplayPath(result.sidecarPath))}`
+    );
+  }
+}
+
 // --- Entry Point ---
 
 async function main(): Promise<void> {
@@ -3772,6 +4054,9 @@ async function main(): Promise<void> {
       return cmdCheck(rest);
     case "translate":
       return cmdTranslate(rest);
+    case "create":
+    case "gen":
+      return cmdCreate(rest);
     case "run":
       return cmdRun(rest);
     case "replay":
@@ -3807,6 +4092,8 @@ async function main(): Promise<void> {
         "inspect",
         "check",
         "translate",
+        "create",
+        "gen",
         "run",
         "replay",
         "import",

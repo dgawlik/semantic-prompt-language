@@ -1,0 +1,21 @@
+module prime_generation;
+
+pub fn primes_up_to(limit: Int) -> List[Int] {
+  let mut primes: List[Int] = [];
+  if limit < 2 {
+    return primes;
+  }
+  for candidate in 2 ..= limit {
+    let mut is_prime = true;
+    for divisor in 2 .. candidate {
+      if candidate % divisor == 0 {
+        is_prime = false;
+        break;
+      }
+    }
+    if is_prime {
+      primes = seq.concat(primes, [candidate]);
+    }
+  }
+  return primes;
+}

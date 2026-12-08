@@ -1,0 +1,10 @@
+
+
+[workflow]
+prompt = """
+Generate list of primes up to given number
+"""
+
+[models]
+default = "gpt-6-luna"
+

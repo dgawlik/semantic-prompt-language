@@ -11,6 +11,7 @@ export * from "./interpreter.js";
 export * from "./package.js";
 export * from "./linker.js";
 export * from "./refactor.js";
+export * from "./create.js";
 export * from "./openapi.js";
 export * from "./transpile.js";
 export * from "./cli_highlight.js";

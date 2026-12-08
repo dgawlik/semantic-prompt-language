@@ -1,0 +1,12 @@
+module sort;
+
+pub fn quicksort(values: List[Int]) -> List[Int] {
+  if seq.len(values) == 0 {
+    return values;
+  }
+  let pivot = values[0];
+  let rest = seq.slice(values, 1, seq.len(values));
+  let lower = seq.filter(rest, (value) => value <= pivot);
+  let upper = seq.filter(rest, (value) => value > pivot);
+  return seq.concat(seq.concat(quicksort(lower), [pivot]), quicksort(upper));
+}
