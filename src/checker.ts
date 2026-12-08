@@ -591,6 +591,8 @@ class Checker {
       const modScope = this.createModuleScope();
       const fnScope = new Scope(modScope);
       this.currentLocalTypes = [];
+      this.currentFnIsAsync = true;
+      this.inAwaitExpr = false;
       this.loopDepth = 0;
 
       // Infer unified return type from top-level return statements
@@ -629,6 +631,7 @@ class Checker {
 
       return {
         name: "main",
+        isAsync: true,
         params: [],
         retType,
         body,

@@ -1,0 +1,9 @@
+[package]
+name = "package_to_import"
+version = "0.1.0"
+kind = "lib"
+spl_version = "5"
+description = "Reusable SPL v5 library package"
+
+[exports]
+modules = ["src/package_to_import.spl"]

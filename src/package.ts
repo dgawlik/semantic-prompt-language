@@ -8,9 +8,15 @@ import {
   FsPermission,
   SignatureCatalog,
   WebMethod,
+  computeCatalogSha256,
   createEmptyCatalog,
+  describeCatalogCapabilities,
   extractWorkflowConfig,
   extractWorkflowsConfig,
+  isCatalogEmpty,
+  mergeSignatureCatalogs,
+  parseCatalogText,
+  validateCatalogWithinCeiling,
   validateSignatureCatalog,
 } from "./catalog.js";
 import { canonicalJsonStringify, escapeJsonString, sha256Hex, sortKeysCodePoint } from "./canonical.js";
@@ -103,9 +109,23 @@ export interface LockPackageEntry {
   version: string;
   source: string;
   sha256: string;
+  capabilities_sha256?: string;
   capabilities: string[];
   dependencies: string[];
 }
+
+export interface VendoredPackageReceipt {
+  name: string;
+  version: string;
+  source: string;
+  source_sha256: string;
+  capabilities_sha256: string;
+  declared_capabilities: string[];
+  imported_at: string;
+}
+
+export const VENDOR_RECEIPT_FILENAME = ".spl-import.json";
+export const DEPENDENCIES_DIR_NAME = "dependencies";
 
 export interface SplLockfile {
   lock_version: 1;
@@ -118,6 +138,7 @@ export interface ResolvedPackage {
   source: string;
   dir: string;
   sha256: string;
+  capabilitiesSha256: string;
   manifest: PackageManifest;
   moduleFiles: PackageModuleFile[];
   attenuatedCatalog: SignatureCatalog;
@@ -811,6 +832,9 @@ export function serializeLockfile(lock: SplLockfile): string {
     lines.push(`version = ${escapeJsonString(p.version)}`);
     lines.push(`source = ${escapeJsonString(p.source)}`);
     lines.push(`sha256 = ${escapeJsonString(p.sha256)}`);
+    if (p.capabilities_sha256) {
+      lines.push(`capabilities_sha256 = ${escapeJsonString(p.capabilities_sha256)}`);
+    }
     lines.push(`capabilities = [${sortKeysCodePoint(p.capabilities).map(escapeJsonString).join(", ")}]`);
     lines.push(`dependencies = [${sortKeysCodePoint(p.dependencies).map(escapeJsonString).join(", ")}]`);
     lines.push("");
@@ -826,6 +850,9 @@ export function parseLockfile(tomlText: string): SplLockfile {
     version: String(p.version ?? "0.0.0"),
     source: String(p.source ?? ""),
     sha256: String(p.sha256 ?? ""),
+    ...(typeof p.capabilities_sha256 === "string" && p.capabilities_sha256
+      ? { capabilities_sha256: p.capabilities_sha256 }
+      : {}),
     capabilities: Array.isArray(p.capabilities) ? p.capabilities.map(String) : [],
     dependencies: Array.isArray(p.dependencies) ? p.dependencies.map(String) : [],
   }));
@@ -1083,16 +1110,129 @@ export interface ResolveDependenciesOptions {
   strictLock?: boolean;
 }
 
+function computeDependencyEffectiveCatalog(
+  pkgDir: string,
+  depManifest: PackageManifest,
+  depManifestPath: string
+): SignatureCatalog {
+  const catalogs: SignatureCatalog[] = [depManifest.catalog];
+  for (const mod of discoverPackageModuleFiles(pkgDir, depManifest, depManifestPath)) {
+    if (mod.sidecarCatalogPath) {
+      catalogs.push(parseCatalogText(fs.readFileSync(mod.sidecarCatalogPath, "utf8"), mod.sidecarCatalogPath));
+    }
+  }
+  return catalogs.length === 1 ? catalogs[0] : mergeSignatureCatalogs(catalogs);
+}
+
+export function buildGrantFromCatalog(depCatalog: SignatureCatalog): DependencyGrant {
+  const grant: DependencyGrant = {};
+  if (Object.keys(depCatalog.models).length > 0) {
+    grant.models = {};
+    for (const k of Object.keys(depCatalog.models)) grant.models[k] = k;
+  }
+  if (Object.keys(depCatalog.decisions).length > 0) {
+    grant.decisions = {};
+    for (const k of Object.keys(depCatalog.decisions)) grant.decisions[k] = k;
+  }
+  if (Object.keys(depCatalog.fs_roots).length > 0) {
+    grant.fs = {};
+    for (const [root, cfg] of Object.entries(depCatalog.fs_roots)) {
+      grant.fs[root] = { hostRoot: root, permissions: [...cfg.permissions] };
+    }
+  }
+  if (depCatalog.web.search.enabled || depCatalog.web.fetch.enabled) {
+    grant.web = {};
+    if (depCatalog.web.search.enabled) {
+      grant.web.search = depCatalog.web.search.max_results_cap;
+    }
+    if (depCatalog.web.fetch.enabled) {
+      grant.web.fetch = {
+        domains: [...depCatalog.web.fetch.allowed_domains],
+        methods: [...depCatalog.web.fetch.allowed_methods],
+      };
+    }
+  }
+  if (depCatalog.env && depCatalog.env.allow.length > 0) {
+    grant.env = [...depCatalog.env.allow];
+  }
+  if (Object.keys(depCatalog.shell_profiles).length > 0) {
+    grant.shell = {};
+    for (const k of Object.keys(depCatalog.shell_profiles)) grant.shell[k] = k;
+  }
+  if (Object.keys(depCatalog.js_tools).length > 0) {
+    grant.tools = Object.keys(depCatalog.js_tools);
+  }
+  if (Object.keys(depCatalog.mcp_tools).length > 0) {
+    grant.mcp = {};
+    for (const [srv, tools] of Object.entries(depCatalog.mcp_tools)) {
+      const names = Object.keys(tools);
+      if (names.length > 0) grant.mcp[srv] = names;
+    }
+  }
+  return grant;
+}
+
+function hasAnyGrant(grant?: DependencyGrant): boolean {
+  if (!grant) return false;
+  return Boolean(
+    (grant.models && Object.keys(grant.models).length > 0) ||
+      (grant.decisions && Object.keys(grant.decisions).length > 0) ||
+      (grant.fs && Object.keys(grant.fs).length > 0) ||
+      grant.web?.search ||
+      grant.web?.fetch ||
+      (grant.env && grant.env.length > 0) ||
+      (grant.shell && Object.keys(grant.shell).length > 0) ||
+      (grant.tools && grant.tools.length > 0) ||
+      (grant.mcp && Object.keys(grant.mcp).length > 0)
+  );
+}
+
+export function readVendoredReceipt(pkgDir: string): VendoredPackageReceipt | undefined {
+  const receiptPath = path.join(pkgDir, VENDOR_RECEIPT_FILENAME);
+  if (!fs.existsSync(receiptPath) || !fs.statSync(receiptPath).isFile()) return undefined;
+  return JSON.parse(fs.readFileSync(receiptPath, "utf8")) as VendoredPackageReceipt;
+}
+
 /**
- * Recursively resolves all dependencies declared in `rootManifest`, enforces capability
- * attenuation against `rootManifest.catalog`, computes deterministic package hashes,
- * and returns the resolved dependency map plus a canonical `SplLockfile`.
+ * Auto-discovers vendored packages located under `<projectDir>/dependencies/<pkg>/`.
+ */
+export function discoverVendoredDependencies(projectDir: string): DependencySpec[] {
+  const depsRoot = path.join(path.resolve(projectDir), DEPENDENCIES_DIR_NAME);
+  if (!fs.existsSync(depsRoot) || !fs.statSync(depsRoot).isDirectory()) {
+    return [];
+  }
+  const out: DependencySpec[] = [];
+  for (const entry of sortKeysCodePoint(fs.readdirSync(depsRoot))) {
+    const depDir = path.join(depsRoot, entry);
+    if (!fs.statSync(depDir).isDirectory()) continue;
+    const manifestPath = findManifestInDir(depDir);
+    if (!manifestPath) continue;
+    const manifest = parsePackageManifestText(fs.readFileSync(manifestPath, "utf8"), manifestPath);
+    const depName = manifest.package?.name ?? entry;
+    out.push({
+      name: depName,
+      path: `./${DEPENDENCIES_DIR_NAME}/${entry}`,
+    });
+  }
+  return out;
+}
+
+/**
+ * Recursively resolves all dependencies declared in `rootManifest` AND auto-discovered
+ * from `<projectDir>/dependencies/`, enforces source/capabilities SHA-256 integrity
+ * and capability attenuation against `rootManifest.catalog`, and returns the resolved
+ * dependency map plus a canonical `SplLockfile`.
  */
 export async function resolveDependencies(
   projectDir: string,
   rootManifest: PackageManifest,
   opts: ResolveDependenciesOptions = {}
-): Promise<{ resolved: Map<string, ResolvedPackage>; lock: SplLockfile; lockSha256: string }> {
+): Promise<{
+  resolved: Map<string, ResolvedPackage>;
+  lock: SplLockfile;
+  lockSha256: string;
+  directDeps: string[];
+}> {
   const cacheDir = opts.cacheDir ?? getDefaultSplCacheDir();
   const lockMap = new Map<string, LockPackageEntry>(
     (opts.existingLock?.packages ?? []).map((p) => [p.name, p])
@@ -1113,7 +1253,6 @@ export async function resolveDependencies(
     }
     visiting.add(spec.name);
 
-    const attenuated = buildAttenuatedCatalog(spec.name, parentCatalog, spec.grant);
     const locked = opts.strictLock ? lockMap.get(spec.name) : undefined;
 
     let pkgDir: string;
@@ -1136,21 +1275,59 @@ export async function resolveDependencies(
 
     const depManifestPath = findManifestInDir(pkgDir);
     if (!depManifestPath) {
-      throw new Error(`Dependency '${spec.name}' at '${pkgDir}' is missing spl.toml`);
+      throw new Error(`Dependency '${spec.name}' at '${pkgDir}' is missing catalog.toml / spl.toml`);
     }
     const depManifest = parsePackageManifestText(fs.readFileSync(depManifestPath, "utf8"), depManifestPath);
-    validateDependencyDeclaredCapabilities(spec.name, depManifest.catalog, attenuated.catalog, spec.grant);
+    const depEffectiveCatalog = computeDependencyEffectiveCatalog(pkgDir, depManifest, depManifestPath);
     const files = collectPackageFiles(pkgDir, depManifestPath, depManifest);
     const pkgSha = computePackageContentSha256(files);
+    const capabilitiesSha = computeCatalogSha256(depEffectiveCatalog);
+
+    // Verify vendored receipt (`.spl-import.json`) integrity whenever present!
+    const receipt = readVendoredReceipt(pkgDir);
+    if (receipt) {
+      if (receipt.source_sha256 !== pkgSha) {
+        throw new Error(
+          `Integrity mismatch for vendored dependency '${spec.name}': source_sha256 expected ${receipt.source_sha256}, found ${pkgSha} (re-run 'spl import' to update)`
+        );
+      }
+      if (receipt.capabilities_sha256 !== capabilitiesSha) {
+        throw new Error(
+          `Capability integrity mismatch for vendored dependency '${spec.name}': capabilities_sha256 expected ${receipt.capabilities_sha256}, found ${capabilitiesSha} (re-run 'spl import' to review & approve)`
+        );
+      }
+    }
+
     if (locked && locked.sha256 && locked.sha256 !== pkgSha) {
       throw new Error(
         `Lockfile integrity mismatch for '${spec.name}': lock has ${locked.sha256}, found ${pkgSha}`
       );
     }
+    if (locked && locked.capabilities_sha256 && locked.capabilities_sha256 !== capabilitiesSha) {
+      throw new Error(
+        `Lockfile capabilities_sha256 mismatch for '${spec.name}': lock has ${locked.capabilities_sha256}, found ${capabilitiesSha}`
+      );
+    }
 
-    const moduleFiles = discoverPackageModuleFiles(pkgDir, depManifest);
+    // Effective grant: explicit `[dependencies.<name>.grant]` wins; otherwise a verified vendored receipt
+    // may approve its declared capabilities strictly within `parentCatalog` ceiling.
+    const effectiveGrant: DependencyGrant | undefined = hasAnyGrant(spec.grant)
+      ? spec.grant
+      : receipt && !isCatalogEmpty(depEffectiveCatalog)
+        ? buildGrantFromCatalog(depEffectiveCatalog)
+        : spec.grant;
+
+    const attenuated = buildAttenuatedCatalog(spec.name, parentCatalog, effectiveGrant);
+    validateDependencyDeclaredCapabilities(spec.name, depEffectiveCatalog, attenuated.catalog, effectiveGrant);
+
+    const moduleFiles = discoverPackageModuleFiles(pkgDir, depManifest, depManifestPath);
+    const subSpecs = new Map<string, DependencySpec>();
+    for (const s of Object.values(depManifest.dependencies)) subSpecs.set(s.name, s);
+    for (const v of discoverVendoredDependencies(pkgDir)) {
+      if (!subSpecs.has(v.name)) subSpecs.set(v.name, v);
+    }
     const subDepNames: string[] = [];
-    for (const subSpec of Object.values(depManifest.dependencies)) {
+    for (const subSpec of subSpecs.values()) {
       subDepNames.push(subSpec.name);
       // Transitive dependencies can NEVER exceed their parent's attenuated catalog!
       await resolveOne(subSpec, pkgDir, attenuated.catalog);
@@ -1159,9 +1336,10 @@ export async function resolveDependencies(
     const pkgEntry: ResolvedPackage = {
       name: spec.name,
       version: depManifest.package?.version ?? spec.version ?? "0.0.0",
-      source: sourceLabel,
+      source: receipt?.source ?? sourceLabel,
       dir: pkgDir,
       sha256: pkgSha,
+      capabilitiesSha256: capabilitiesSha,
       manifest: depManifest,
       moduleFiles,
       attenuatedCatalog: attenuated.catalog,
@@ -1174,7 +1352,17 @@ export async function resolveDependencies(
     return pkgEntry;
   }
 
+  const rootSpecs = new Map<string, DependencySpec>();
   for (const spec of Object.values(rootManifest.dependencies)) {
+    rootSpecs.set(spec.name, spec);
+  }
+  for (const vendored of discoverVendoredDependencies(projectDir)) {
+    if (!rootSpecs.has(vendored.name)) {
+      rootSpecs.set(vendored.name, vendored);
+    }
+  }
+
+  for (const spec of rootSpecs.values()) {
     await resolveOne(spec, projectDir, rootManifest.catalog);
   }
 
@@ -1185,12 +1373,179 @@ export async function resolveDependencies(
       version: p.version,
       source: p.source,
       sha256: p.sha256,
+      capabilities_sha256: p.capabilitiesSha256,
       capabilities: [],
       dependencies: p.dependencies,
     }));
 
   const lock: SplLockfile = { lock_version: 1, packages: lockPackages };
-  return { resolved, lock, lockSha256: computeLockSha256(lock) };
+  return {
+    resolved,
+    lock,
+    lockSha256: computeLockSha256(lock),
+    directDeps: sortKeysCodePoint(Array.from(rootSpecs.keys())),
+  };
+}
+
+export interface ImportPackageOptions {
+  /** Override package directory name under `dependencies/`. */
+  name?: string;
+  /** Optional Git ref options when importing from `--git`. */
+  git?: string;
+  tag?: string;
+  rev?: string;
+  branch?: string;
+  /** Optional expected `source_sha256` to enforce on import. */
+  expectedSourceSha256?: string;
+  /** Optional expected `capabilities_sha256` to enforce on import. */
+  expectedCapabilitiesSha256?: string;
+  cacheDir?: string;
+}
+
+export interface ImportPackageResult {
+  name: string;
+  version: string;
+  source: string;
+  destDir: string;
+  sourceSha256: string;
+  capabilitiesSha256: string;
+  declaredCapabilities: string[];
+  filesCopied: string[];
+}
+
+/**
+ * Imports an SPL library package from a local directory, `.splpkg` archive, or Git URL
+ * into `<projectDir>/dependencies/<name>/`, validating capabilities against `rootManifest.catalog`
+ * and writing a pinned `.spl-import.json` receipt containing `source_sha256` and `capabilities_sha256`.
+ */
+export function importPackageToDependencies(
+  sourceTarget: string | undefined,
+  projectDir: string,
+  rootManifest: PackageManifest,
+  opts: ImportPackageOptions = {}
+): ImportPackageResult {
+  const absProjectDir = path.resolve(projectDir);
+  let srcDir: string;
+  let sourceLabel: string;
+  let cleanupTmp: string | undefined;
+
+  try {
+    if (opts.git) {
+      const cacheDir = opts.cacheDir ?? getDefaultSplCacheDir();
+      const fetched = fetchGitRepoToCache(
+        {
+          name: opts.name ?? path.basename(opts.git, ".git"),
+          git: opts.git,
+          tag: opts.tag,
+          rev: opts.rev,
+          branch: opts.branch,
+        },
+        cacheDir
+      );
+      srcDir = fetched.dir;
+      sourceLabel = fetched.source;
+    } else if (sourceTarget && sourceTarget.toLowerCase().endsWith(".splpkg")) {
+      const absArchive = path.resolve(sourceTarget);
+      if (!fs.existsSync(absArchive)) {
+        throw new Error(`Package archive not found: '${sourceTarget}'`);
+      }
+      cleanupTmp = fs.mkdtempSync(path.join(os.tmpdir(), "spl-import-pkg-"));
+      unpackSplPackage(fs.readFileSync(absArchive), cleanupTmp, opts.expectedSourceSha256);
+      srcDir = cleanupTmp;
+      sourceLabel = `archive:${path.basename(absArchive)}`;
+    } else if (sourceTarget) {
+      const absSrc = path.resolve(sourceTarget);
+      if (!fs.existsSync(absSrc) || !fs.statSync(absSrc).isDirectory()) {
+        throw new Error(`SPL package directory not found: '${sourceTarget}'`);
+      }
+      srcDir = absSrc;
+      const rel = path.relative(absProjectDir, absSrc).replace(/\\/g, "/");
+      sourceLabel = `vendor:${rel}`;
+    } else {
+      throw new Error("Expected a package directory, .splpkg archive, or --git <url>");
+    }
+
+    const srcManifestPath = findManifestInDir(srcDir);
+    if (!srcManifestPath) {
+      throw new Error(`Source package '${srcDir}' is missing catalog.toml / spl.toml`);
+    }
+    const srcManifest = parsePackageManifestText(fs.readFileSync(srcManifestPath, "utf8"), srcManifestPath);
+    const pkgName = opts.name ?? srcManifest.package?.name ?? path.basename(srcDir);
+    const version = srcManifest.package?.version ?? "0.1.0";
+
+    const files = collectPackageFiles(srcDir, srcManifestPath, srcManifest);
+    const sourceSha256 = computePackageContentSha256(files);
+    const depEffectiveCatalog = computeDependencyEffectiveCatalog(srcDir, srcManifest, srcManifestPath);
+    const capabilitiesSha256 = computeCatalogSha256(depEffectiveCatalog);
+    const declaredCapabilities = describeCatalogCapabilities(depEffectiveCatalog);
+
+    if (opts.expectedSourceSha256 && opts.expectedSourceSha256 !== sourceSha256) {
+      throw new Error(
+        `Source SHA-256 verification failed for '${pkgName}': expected ${opts.expectedSourceSha256}, got ${sourceSha256}`
+      );
+    }
+    if (opts.expectedCapabilitiesSha256 && opts.expectedCapabilitiesSha256 !== capabilitiesSha256) {
+      throw new Error(
+        `Capabilities SHA-256 verification failed for '${pkgName}': expected ${opts.expectedCapabilitiesSha256}, got ${capabilitiesSha256}`
+      );
+    }
+
+    // Enforce host master ceiling before copying into dependencies/!
+    if (!isCatalogEmpty(depEffectiveCatalog)) {
+      validateCatalogWithinCeiling(
+        `imported package '${pkgName}' (${path.basename(srcManifestPath)})`,
+        depEffectiveCatalog,
+        rootManifest.catalog
+      );
+    }
+
+    const destDir = path.join(absProjectDir, DEPENDENCIES_DIR_NAME, pkgName);
+    if (path.resolve(destDir) === path.resolve(srcDir)) {
+      throw new Error(`Source package is already inside '${destDir}'`);
+    }
+
+    // Cleanly replace destination folder with the verified files + receipt
+    fs.rmSync(destDir, { recursive: true, force: true });
+    fs.mkdirSync(destDir, { recursive: true });
+
+    const filesCopied: string[] = [];
+    for (const [relPath, content] of Object.entries(files)) {
+      const dst = path.join(destDir, relPath);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.writeFileSync(dst, content, "utf8");
+      filesCopied.push(relPath);
+    }
+
+    const receipt: VendoredPackageReceipt = {
+      name: pkgName,
+      version,
+      source: sourceLabel,
+      source_sha256: sourceSha256,
+      capabilities_sha256: capabilitiesSha256,
+      declared_capabilities: declaredCapabilities,
+      imported_at: new Date().toISOString(),
+    };
+    fs.writeFileSync(
+      path.join(destDir, VENDOR_RECEIPT_FILENAME),
+      JSON.stringify(receipt, null, 2) + "\n",
+      "utf8"
+    );
+
+    return {
+      name: pkgName,
+      version,
+      source: sourceLabel,
+      destDir,
+      sourceSha256,
+      capabilitiesSha256,
+      declaredCapabilities,
+      filesCopied: sortKeysCodePoint(filesCopied),
+    };
+  } finally {
+    if (cleanupTmp) {
+      fs.rmSync(cleanupTmp, { recursive: true, force: true });
+    }
+  }
 }
 
 /**

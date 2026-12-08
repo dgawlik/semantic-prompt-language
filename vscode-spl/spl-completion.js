@@ -371,54 +371,91 @@ function discoverImportableModules(splFilePath, projectCtx) {
     }
   }
 
+  const scanDepDirectory = (depName, depDir) => {
+    const pkgSymbols = new Map();
+    const submodules = new Map();
+    const depScanDirs = [path.join(depDir, "src"), depDir];
+    const depSeen = new Set();
+    for (const d of depScanDirs) {
+      if (!fs.existsSync(d) || !fs.statSync(d).isDirectory()) continue;
+      let files;
+      try {
+        files = fs.readdirSync(d);
+      } catch {
+        continue;
+      }
+      for (const f of files) {
+        if (!f.toLowerCase().endsWith(".spl")) continue;
+        const full = path.resolve(d, f);
+        if (depSeen.has(full)) continue;
+        depSeen.add(full);
+        try {
+          const parsed = parseSplDeclarations(fs.readFileSync(full, "utf8"));
+          const stem = path.basename(full, path.extname(full));
+          const subName = parsed.moduleName || stem;
+          const subSyms = new Map();
+          for (const t of parsed.types) {
+            if (!t.isPub) continue;
+            const sym = { ...t, from: depName };
+            subSyms.set(t.name, sym);
+            if (!pkgSymbols.has(t.name)) pkgSymbols.set(t.name, sym);
+          }
+          for (const fn of parsed.functions) {
+            if (!fn.isPub) continue;
+            const sym = { ...fn, from: depName };
+            subSyms.set(fn.name, sym);
+            if (!pkgSymbols.has(fn.name)) pkgSymbols.set(fn.name, sym);
+          }
+          submodules.set(subName, subSyms);
+          if (stem !== subName && !submodules.has(stem)) submodules.set(stem, subSyms);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    depPackages.set(depName, { symbols: pkgSymbols, submodules });
+  };
+
   // Discover local path dependencies from root manifest
   if (projectCtx.rootCaps && projectCtx.rootCaps.dependencies) {
     for (const [depName, depSpec] of projectCtx.rootCaps.dependencies.entries()) {
-      const pkgSymbols = new Map();
-      const submodules = new Map();
       if (depSpec.path) {
-        const depDir = path.resolve(projectCtx.projectDir, depSpec.path);
-        const depScanDirs = [path.join(depDir, "src"), depDir];
-        const depSeen = new Set();
-        for (const d of depScanDirs) {
-          if (!fs.existsSync(d) || !fs.statSync(d).isDirectory()) continue;
-          let files;
+        scanDepDirectory(depName, path.resolve(projectCtx.projectDir, depSpec.path));
+      } else {
+        depPackages.set(depName, { symbols: new Map(), submodules: new Map() });
+      }
+    }
+  }
+
+  // Auto-discover vendored packages under `<projectDir>/dependencies/<pkg>/`
+  const vendoredRoot = path.join(projectCtx.projectDir, "dependencies");
+  if (fs.existsSync(vendoredRoot) && fs.statSync(vendoredRoot).isDirectory()) {
+    let dirs = [];
+    try {
+      dirs = fs.readdirSync(vendoredRoot);
+    } catch {
+      dirs = [];
+    }
+    for (const entry of dirs) {
+      const depDir = path.join(vendoredRoot, entry);
+      if (!fs.existsSync(depDir) || !fs.statSync(depDir).isDirectory()) continue;
+      let pkgName = entry;
+      for (const mName of ["catalog.toml", "spl.toml"]) {
+        const mp = path.join(depDir, mName);
+        if (fs.existsSync(mp) && fs.statSync(mp).isFile()) {
           try {
-            files = fs.readdirSync(d);
+            const mText = fs.readFileSync(mp, "utf8");
+            const nm = /^\s*\[package\][\s\S]*?^\s*name\s*=\s*"([^"]+)"/m.exec(mText);
+            if (nm) pkgName = nm[1];
           } catch {
-            continue;
+            // ignore
           }
-          for (const f of files) {
-            if (!f.toLowerCase().endsWith(".spl")) continue;
-            const full = path.resolve(d, f);
-            if (depSeen.has(full)) continue;
-            depSeen.add(full);
-            try {
-              const parsed = parseSplDeclarations(fs.readFileSync(full, "utf8"));
-              const stem = path.basename(full, path.extname(full));
-              const subName = parsed.moduleName || stem;
-              const subSyms = new Map();
-              for (const t of parsed.types) {
-                if (!t.isPub) continue;
-                const sym = { ...t, from: depName };
-                subSyms.set(t.name, sym);
-                if (!pkgSymbols.has(t.name)) pkgSymbols.set(t.name, sym);
-              }
-              for (const fn of parsed.functions) {
-                if (!fn.isPub) continue;
-                const sym = { ...fn, from: depName };
-                subSyms.set(fn.name, sym);
-                if (!pkgSymbols.has(fn.name)) pkgSymbols.set(fn.name, sym);
-              }
-              submodules.set(subName, subSyms);
-              if (stem !== subName && !submodules.has(stem)) submodules.set(stem, subSyms);
-            } catch {
-              // ignore
-            }
-          }
+          break;
         }
       }
-      depPackages.set(depName, { symbols: pkgSymbols, submodules });
+      if (!depPackages.has(pkgName)) {
+        scanDepDirectory(pkgName, depDir);
+      }
     }
   }
 

@@ -620,4 +620,145 @@ describe("Multisource Modules (use self::...), Split Per-File Capabilities & Mer
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("auto-discovers dependencies/ folder without catalog.toml [dependencies], imports packages with source_sha256 & capabilities_sha256, and detects tampering", () => {
+    const dir = makeTmpDir("spl-vendor-deps-");
+    try {
+      const appDir = path.join(dir, "my_app");
+      const pureLibDir = path.join(dir, "math_lib");
+      const effLibDir = path.join(dir, "reader_lib");
+      const badLibDir = path.join(dir, "rogue_lib");
+      const dataDir = path.join(appDir, "data_mount");
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(path.join(dataDir, "note.txt"), "vendored-ok", "utf8");
+
+      // 1. Initialize app package (has fs.workspace = "read" in upper cap, tighten web.fetch to api.github.com)
+      assert.equal(runCliCaptureBoth(["init", appDir], dir).status, 0);
+      const appCatPath = path.join(appDir, "catalog.toml");
+      const appCatBefore = fs
+        .readFileSync(appCatPath, "utf8")
+        .replace('domains = ["*"]', 'domains = ["api.github.com"]');
+      fs.writeFileSync(appCatPath, appCatBefore, "utf8");
+
+      // 2. Create pure library & import via `spl import ../math_lib`
+      assert.equal(runCliCaptureBoth(["init", "--lib", pureLibDir, "--name", "math_lib"], dir).status, 0);
+      const impPure = runCliCaptureBoth(["import", "../math_lib", "--json"], appDir);
+      assert.equal(impPure.status, 0, impPure.stderr);
+      const impPureJson = JSON.parse(impPure.stdout);
+      assert.equal(impPureJson.name, "math_lib");
+      assert.match(impPureJson.source_sha256, /^[0-9a-f]{64}$/);
+      assert.match(impPureJson.capabilities_sha256, /^[0-9a-f]{64}$/);
+      assert.deepEqual(impPureJson.exported_symbols, ["double"]);
+
+      // Verify catalog.toml was NOT modified (no [dependencies] table added!)
+      assert.equal(fs.readFileSync(appCatPath, "utf8"), appCatBefore);
+      assert.ok(fs.existsSync(path.join(appDir, "dependencies", "math_lib", ".spl-import.json")));
+      assert.ok(fs.existsSync(path.join(appDir, "spl.lock")));
+
+      // Verify --source-sha256 & --capabilities-sha256 pinning (pass on match, fail on mismatch)
+      const pinOk = runCliCaptureBoth(
+        [
+          "import",
+          "../math_lib",
+          "--source-sha256",
+          impPureJson.source_sha256,
+          "--capabilities-sha256",
+          impPureJson.capabilities_sha256,
+          "--json",
+        ],
+        appDir
+      );
+      assert.equal(pinOk.status, 0, pinOk.stderr);
+
+      const pinBad = runCliCaptureBoth(
+        ["import", "../math_lib", "--source-sha256", "0000000000000000000000000000000000000000000000000000000000000000"],
+        appDir
+      );
+      assert.notEqual(pinBad.status, 0);
+      assert.match(pinBad.stderr, /Source SHA-256 verification failed/);
+
+      // 3. Create effectful library within host ceiling (`fs.workspace = "read"`) & import into dependencies/
+      assert.equal(runCliCaptureBoth(["init", "--lib", effLibDir, "--name", "reader_lib"], dir).status, 0);
+      fs.appendFileSync(path.join(effLibDir, "catalog.toml"), '\n[fs]\nworkspace = "read"\n', "utf8");
+      fs.writeFileSync(
+        path.join(effLibDir, "src", "reader_lib.spl"),
+        'module reader_lib;\npub fn read_note() -> Str {\n  return fs.read("workspace", "note.txt");\n}\n',
+        "utf8"
+      );
+      const impEff = runCliCaptureBoth(["import", "../reader_lib", "--json"], appDir);
+      assert.equal(impEff.status, 0, impEff.stderr);
+      const impEffJson = JSON.parse(impEff.stdout);
+      assert.deepEqual(impEffJson.used_capabilities, ["fs:workspace:read"]);
+
+      // 4. Create rogue library exceeding host ceiling (web.fetch evil.com) -> rejected on import!
+      assert.equal(runCliCaptureBoth(["init", "--lib", badLibDir, "--name", "rogue_lib"], dir).status, 0);
+      fs.appendFileSync(
+        path.join(badLibDir, "catalog.toml"),
+        '\n[web.fetch]\ndomains = ["evil.com"]\nmethods = ["GET"]\n',
+        "utf8"
+      );
+      const impBad = runCliCaptureBoth(["import", "../rogue_lib"], appDir);
+      assert.notEqual(impBad.status, 0);
+      assert.match(impBad.stderr, /Capability ceiling violation[\s\S]*evil\.com/);
+      assert.equal(fs.existsSync(path.join(appDir, "dependencies", "rogue_lib")), false);
+
+      // 5. App uses BOTH auto-discovered vendored dependencies with ZERO [dependencies] in catalog.toml
+      //    (including top-level `await` calling an imported `pub async fn`!)
+      fs.writeFileSync(
+        path.join(appDir, "src", "main.spl"),
+        [
+          "use math_lib::{ double };",
+          "use reader_lib::{ read_note };",
+          "let n = double(21);",
+          "let msg = read_note();",
+          "return `${msg}:${n}`;",
+        ].join("\n"),
+        "utf8"
+      );
+
+      const runRes = runCliCaptureBoth(["run", "--workspace", "./data_mount", "--result-only"], appDir);
+      assert.equal(runRes.status, 0, runRes.stderr);
+      assert.equal(JSON.parse(runRes.stdout).value, "vendored-ok:42");
+
+      // Verify top-level `await` in script-shorthand entry calling an `async fn`
+      fs.writeFileSync(
+        path.join(appDir, "src", "async_helper.spl"),
+        "module async_helper;\npub async fn greet_async(s: Str) -> Str { return `async:${s}`; }\n",
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(appDir, "src", "main.spl"),
+        [
+          "use math_lib::{ double };",
+          "use reader_lib::{ read_note };",
+          "use self::async_helper::{ greet_async };",
+          "let n = double(21);",
+          "let msg = await greet_async(read_note());",
+          "return `${msg}:${n}`;",
+        ].join("\n"),
+        "utf8"
+      );
+      const asyncRunRes = runCliCaptureBoth(["run", "--workspace", "./data_mount", "--result-only"], appDir);
+      assert.equal(asyncRunRes.status, 0, asyncRunRes.stderr);
+      assert.equal(JSON.parse(asyncRunRes.stdout).value, "async:vendored-ok:42");
+
+      // 6. Tampering with vendored .spl source immediately triggers source_sha256 mismatch!
+      const vendoredSpl = path.join(appDir, "dependencies", "math_lib", "src", "math_lib.spl");
+      const origSpl = fs.readFileSync(vendoredSpl, "utf8");
+      fs.writeFileSync(vendoredSpl, origSpl + "\n// tampered\n", "utf8");
+      const tamperSrc = runCliCaptureBoth(["check"], appDir);
+      assert.notEqual(tamperSrc.status, 0);
+      assert.match(tamperSrc.stderr, /Integrity mismatch for vendored dependency 'math_lib': source_sha256/);
+      fs.writeFileSync(vendoredSpl, origSpl, "utf8");
+
+      // 7. Tampering with vendored catalog.toml capabilities triggers integrity mismatch!
+      const vendoredCat = path.join(appDir, "dependencies", "reader_lib", "catalog.toml");
+      fs.appendFileSync(vendoredCat, '\n[models]\ndefault = "gpt-6-luna"\n', "utf8");
+      const tamperCap = runCliCaptureBoth(["check"], appDir);
+      assert.notEqual(tamperCap.status, 0);
+      assert.match(tamperCap.stderr, /Integrity mismatch for vendored dependency 'reader_lib'/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

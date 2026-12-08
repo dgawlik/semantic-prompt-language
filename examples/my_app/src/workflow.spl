@@ -1,5 +1,8 @@
 
 use self::github_repo::{ fetch_repo };
+use package_to_import::{ double };
 
+
+sys.log(double(42));
 
 return await fetch_repo("dgawlik/semantic-prompt-language");

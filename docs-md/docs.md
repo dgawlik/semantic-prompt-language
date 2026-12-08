@@ -446,18 +446,34 @@ Both `spl.toml` and `catalog.toml` use the exact same manifest parser (`parsePac
 
 ```text
 my_app/
-├── spl.toml                  # [package] kind = "app" + [entry] + master capability ceiling + [dependencies]
-├── spl.lock                  # Canonical lockfile with SHA-256 digests
+├── catalog.toml              # [package] kind = "app" + [entry] + master capability ceiling
+├── spl.lock                  # Canonical lockfile with source sha256 + capabilities_sha256
 ├── src/
 │   ├── main.spl              # App entry point ([entry].file)
 │   ├── fetcher.spl           # Sibling module (imported via `use self::fetcher::{ ... }`)
 │   └── fetcher.toml          # Optional per-file capability sidecar
-└── packages/
+└── dependencies/             # Auto-discovered vendored dependencies (no [dependencies] table needed!)
     └── math_pkg/
-        ├── spl.toml          # [package] kind = "lib" + [exports]
+        ├── catalog.toml      # [package] kind = "lib" + [exports]
+        ├── .spl-import.json  # Pinned source_sha256 + capabilities_sha256 receipt
         └── src/
             └── math_pkg.spl  # pub fn / pub type definitions
 ```
+
+**Importing a package into `dependencies/`:**
+```bash
+# Copies the package into ./dependencies/<name>/, checks capabilities against your
+# catalog.toml upper cap, and pins source_sha256 + capabilities_sha256 (zero edits to catalog.toml!):
+spl import ../package_to_import
+
+# Optional hash pinning in CI / reproducible builds:
+spl import ../package_to_import --source-sha256 <sha256> --capabilities-sha256 <sha256>
+
+# Also supports .splpkg archives and --git <url> (--tag / --rev / --branch):
+spl import ./math_pkg-0.1.0.splpkg
+spl import --git https://github.com/org/math_pkg.git --tag v0.1.0
+```
+Every subsequent `spl check`, `spl run`, `spl audit`, and `spl build` auto-discovers `dependencies/<name>/`, re-verifies both `source_sha256` and `capabilities_sha256` against `.spl-import.json` / `spl.lock`, and rejects any post-import tampering.
 
 **Library package (`packages/math_pkg/spl.toml`):**
 ```toml

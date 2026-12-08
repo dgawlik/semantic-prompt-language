@@ -39,6 +39,7 @@ import {
   formatAuditTree,
   formatMasterCapabilitiesSummary,
   generateSplPackageFromOpenApi,
+  importPackageToDependencies,
   isCatalogEmpty,
   linkAndCheckSource,
   packSplPackage,
@@ -210,7 +211,7 @@ function printMainHelp(): void {
       `  ${c.cyan("init")}       Scaffold a new SPL app package (default) or library package (--lib)`,
       "",
       c.bold("PACKAGE & BUILD COMMANDS"),
-      `  ${c.cyan("import")}     Generate a typed SPL package from an OpenAPI 3.0 YAML/JSON spec and wire into catalog`,
+      `  ${c.cyan("import")}     Import an SPL package into ./dependencies/ (with source & capabilities SHA-256) or an OpenAPI spec`,
       `  ${c.cyan("add")}        Add a dependency (--path, --git, or registry version) to spl.toml & lock`,
       `  ${c.cyan("grant")}      Grant attenuated host capabilities to a dependency and verify audit`,
       `  ${c.cyan("remove")}     Remove a dependency from spl.toml and update spl.lock`,
@@ -353,20 +354,29 @@ function printCommandHelp(cmd: string): void {
       "      --force                Overwrite existing files if present",
     ],
     import: [
-      `${c.bold("spl import")} <openapi.yml|openapi.json|url> [options]`,
+      `${c.bold("spl import")} <pkg-dir|pkg.splpkg|--git url | openapi.yml|openapi.json|url> [options]`,
       "",
-      "Generate a statically verified SPL v5 package (types + async web.fetch client functions) from an OpenAPI 3.0 specification and register it in the project catalog.",
+      "Import an SPL package into ./dependencies/<name>/ (auto-discovered without editing catalog.toml), verifying capabilities against the host ceiling and pinning source_sha256 + capabilities_sha256.",
+      "Also supports generating a typed SPL package from an OpenAPI 3.0 YAML/JSON specification.",
       "",
       c.bold("OPTIONS"),
-      "  -n, --name <pkg>           SPL package & module name (default: sanitized OpenAPI info.title)",
-      "  -o, --out <dir>            Output package directory (default: ./packages/<pkg>)",
-      "      --base-url <url>       Override default server base URL from the OpenAPI spec",
-      "  -c, --catalog <file>       Target spl.toml / catalog.toml to wire dependency + web.fetch grant into",
-      "      --no-add               Generate the SPL package without modifying the project catalog",
-      "      --json                 Print machine-readable summary JSON",
-      "  -q, --quiet                Suppress status output",
+      "  -n, --name <pkg>                 Override imported package name",
+      "      --git <url>                  Import an SPL package from a Git repository",
+      "      --tag <tag>                  Git tag to pin",
+      "      --rev <commit>               Git commit SHA to pin",
+      "      --branch <branch>            Git branch to track",
+      "      --source-sha256 <hash>       Verify expected source_sha256 before copying into dependencies/",
+      "      --capabilities-sha256 <hash> Verify expected capabilities_sha256 before copying into dependencies/",
+      "  -c, --catalog <file>             Host catalog.toml (auto-discovered walking up from cwd)",
+      "  -o, --out <dir>                  Output directory (OpenAPI mode only; default: ./packages/<pkg>)",
+      "      --base-url <url>             Override OpenAPI default server base URL",
+      "      --no-add                     OpenAPI mode: generate without modifying catalog.toml",
+      "      --json                       Print machine-readable summary JSON",
+      "  -q, --quiet                      Suppress status output",
       "",
-      c.bold("EXAMPLE"),
+      c.bold("EXAMPLES"),
+      "  spl import ../package_to_import",
+      "  spl import ./math_lib-0.1.0.splpkg --source-sha256 <sha256> --capabilities-sha256 <sha256>",
       "  spl import ./sabre-flightsearch-v1.yml --name sabre_flight_search",
     ],
     add: [
@@ -583,7 +593,7 @@ async function checkSourceWithManifest(
       entryFilePath: realEntryPath,
       manifestPath,
     });
-    const hasDeps = Object.keys(effectiveManifest.dependencies).length > 0;
+    const hasDeps = linked.audit.directDeps.length > 0;
     return {
       checkedRes: linked,
       effectiveCatalog: linked.mergedCatalog,
@@ -1636,7 +1646,7 @@ async function cmdTranslate(rawArgs: string[]): Promise<void> {
   const projectAudit = await auditProjectDependencies(projDir, effectiveManifest, {
     existingLock: loadExistingLockfile(projDir),
   });
-  const directDeps = Object.keys(effectiveManifest.dependencies);
+  const directDeps = projectAudit.directDeps;
 
   const resolveStepCatalog = (stepOutPath?: string, explicitCat?: string): SignatureCatalog => {
     const rootIsEmpty = isCatalogEmpty(catalog);
@@ -2548,18 +2558,108 @@ async function cmdImport(rawArgs: string[]): Promise<void> {
     { name: "out", short: "o", takesValue: true },
     { name: "base-url", aliases: ["baseUrl"], takesValue: true },
     { name: "catalog", short: "c", aliases: ["manifest"], takesValue: true },
+    { name: "git", takesValue: true },
+    { name: "tag", takesValue: true },
+    { name: "rev", takesValue: true },
+    { name: "branch", takesValue: true },
+    { name: "source-sha256", aliases: ["verify-source-sha", "source-hash"], takesValue: true },
+    { name: "capabilities-sha256", aliases: ["verify-caps-sha", "caps-hash"], takesValue: true },
     { name: "no-add", takesValue: false },
     { name: "json", takesValue: false },
     { name: "quiet", short: "q", takesValue: false },
     { name: "help", short: "h", takesValue: false },
   ]);
-  if (parsed.bools.help || parsed.positionals.length === 0) {
+  if (parsed.bools.help || (parsed.positionals.length === 0 && !parsed.values.git)) {
     printCommandHelp("import");
     if (!parsed.bools.help) process.exitCode = 1;
     return;
   }
 
   const specArg = parsed.positionals[0];
+  const isLocalDir =
+    Boolean(specArg) &&
+    !/^https?:\/\//i.test(specArg) &&
+    fs.existsSync(path.resolve(specArg)) &&
+    fs.statSync(path.resolve(specArg)).isDirectory();
+  const isSplArchive = Boolean(specArg) && specArg.toLowerCase().endsWith(".splpkg");
+  const isSplPackageImport = Boolean(parsed.values.git) || isLocalDir || isSplArchive;
+
+  if (isSplPackageImport) {
+    const { manifestPath, projectDir } = resolveManifestForPkgCmd(parsed.values.catalog, ".");
+    const manifest = parsePackageManifestText(fs.readFileSync(manifestPath, "utf8"), manifestPath);
+    const imported = importPackageToDependencies(specArg, projectDir, manifest, {
+      name: parsed.values.name,
+      git: parsed.values.git,
+      tag: parsed.values.tag,
+      rev: parsed.values.rev,
+      branch: parsed.values.branch,
+      expectedSourceSha256: parsed.values["source-sha256"],
+      expectedCapabilitiesSha256: parsed.values["capabilities-sha256"],
+    });
+
+    // Statically audit the newly vendored package; roll back destDir if compilation/audit fails
+    let audit: Awaited<ReturnType<typeof auditProjectDependencies>>;
+    try {
+      audit = await auditProjectDependencies(projectDir, manifest);
+    } catch (err) {
+      fs.rmSync(imported.destDir, { recursive: true, force: true });
+      throw err;
+    }
+
+    const lockPath = path.join(projectDir, "spl.lock");
+    fs.writeFileSync(lockPath, serializeLockfile(audit.lock), "utf8");
+    const auditedPkg = audit.audited.get(imported.name);
+    const usedCapabilities = auditedPkg?.capabilities ?? [];
+    const exportedSymbols = audit.importedModules[imported.name] ?? [];
+
+    if (parsed.bools.json || !process.stdout.isTTY) {
+      process.stdout.write(
+        JSON.stringify(
+          {
+            name: imported.name,
+            version: imported.version,
+            source: imported.source,
+            dest: formatDisplayPath(imported.destDir),
+            source_sha256: imported.sourceSha256,
+            capabilities_sha256: imported.capabilitiesSha256,
+            declared_capabilities: imported.declaredCapabilities,
+            used_capabilities: usedCapabilities,
+            exported_symbols: exportedSymbols,
+            files: imported.filesCopied,
+            lock_sha256: audit.lockSha256,
+          },
+          null,
+          2
+        ) + "\n"
+      );
+      return;
+    }
+
+    if (!parsed.bools.quiet) {
+      console.log(
+        `${c.green("✓")} Imported ${c.cyan(imported.name)} ${c.dim(`v${imported.version}`)} -> ${c.cyan(formatDisplayPath(imported.destDir))}`
+      );
+      console.log(`  source_sha256       : ${c.cyan(imported.sourceSha256)}`);
+      console.log(`  capabilities_sha256 : ${c.cyan(imported.capabilitiesSha256)}`);
+      console.log(
+        `  capabilities        : ${
+          usedCapabilities.length > 0
+            ? c.yellow(`[${usedCapabilities.join(", ")}]`)
+            : imported.declaredCapabilities.length > 0
+              ? c.yellow(`[${imported.declaredCapabilities.join(", ")}]`)
+              : c.dim("[pure — 0 capabilities]")
+        }`
+      );
+      if (exportedSymbols.length > 0) {
+        console.log(
+          c.dim(`  Use in SPL          : use ${imported.name}::{ ${exportedSymbols.join(", ")} };`)
+        );
+      }
+      console.log(c.dim(`  lock_sha256         : ${audit.lockSha256}`));
+    }
+    return;
+  }
+
   let specText: string;
   if (/^https?:\/\//i.test(specArg)) {
     const resp = await fetch(specArg, { headers: { Accept: "application/yaml, application/json, text/yaml, */*" } });
@@ -3147,7 +3247,7 @@ async function cmdAudit(rawArgs: string[]): Promise<void> {
       entrySrc,
       manifest.catalog,
       audit,
-      Object.keys(manifest.dependencies),
+      audit.directDeps,
       {
         projectDir,
         rootManifest: manifest,
@@ -3349,6 +3449,8 @@ async function main(): Promise<void> {
     case "replay":
       return cmdReplay(rest);
     case "import":
+    case "import-pkg":
+    case "vendor":
     case "import-openapi":
       return cmdImport(rest);
     case "add":

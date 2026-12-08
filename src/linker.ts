@@ -110,6 +110,7 @@ export interface AuditTreeNode {
   version: string;
   source: string;
   sha256: string;
+  capabilitiesSha256?: string;
   pure: boolean;
   capabilities: string[];
   remaps: ProfileRemap;
@@ -120,6 +121,7 @@ export interface ProjectAuditResult {
   resolved: Map<string, ResolvedPackage>;
   audited: Map<string, AuditedPackage>;
   auditTree: AuditTreeNode[];
+  directDeps: string[];
   lock: SplLockfile;
   lockSha256: string;
   importedModules: Record<string, string[]>;
@@ -892,7 +894,7 @@ export async function auditProjectDependencies(
   rootManifest: PackageManifest,
   opts: ResolveDependenciesOptions = {}
 ): Promise<ProjectAuditResult> {
-  const { resolved, lock } = await resolveDependencies(projectDir, rootManifest, opts);
+  const { resolved, lock, directDeps } = await resolveDependencies(projectDir, rootManifest, opts);
   const audited = new Map<string, AuditedPackage>();
 
   function auditPackage(pkgName: string): AuditedPackage {
@@ -1049,7 +1051,7 @@ export async function auditProjectDependencies(
     return entry;
   }
 
-  for (const depName of Object.keys(rootManifest.dependencies)) {
+  for (const depName of directDeps) {
     auditPackage(depName);
   }
 
@@ -1069,6 +1071,7 @@ export async function auditProjectDependencies(
       version: a.pkg.version,
       source: a.pkg.source,
       sha256: a.pkg.sha256,
+      capabilitiesSha256: a.pkg.capabilitiesSha256,
       pure: a.pure,
       capabilities: [...a.capabilities],
       remaps: a.pkg.remap,
@@ -1076,7 +1079,6 @@ export async function auditProjectDependencies(
     };
   }
 
-  const directDeps = sortKeysCodePoint(Object.keys(rootManifest.dependencies));
   const auditTree = directDeps.map(buildTreeNode);
 
   // Collect catalog-locked importable module symbols & signatures for `spl translate`
@@ -1107,6 +1109,7 @@ export async function auditProjectDependencies(
     resolved,
     audited,
     auditTree,
+    directDeps,
     lock,
     lockSha256,
     importedModules,
@@ -1721,7 +1724,7 @@ export async function auditAndLinkProject(
     rootSource,
     rootManifest.catalog,
     audit,
-    Object.keys(rootManifest.dependencies),
+    audit.directDeps,
     {
       projectDir,
       rootManifest,

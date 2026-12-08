@@ -343,6 +343,23 @@ describe("VS Code Extension — catalog.toml / spl.toml / Sidecar Capability Com
         { filePath: workflowPath }
       );
       assert.ok(impHover && impHover.includes("async fn fetch_repo(repo: Str) -> Str") && impHover.includes("self::fetcher"));
+
+      // 8. Auto-discovered vendored package under `dependencies/` (not listed in spl.toml [dependencies])
+      fs.mkdirSync(path.join(dir, "dependencies", "vendored_util", "src"), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, "dependencies", "vendored_util", "catalog.toml"),
+        '[package]\nname = "vendored_util"\nversion = "0.1.0"\nkind = "lib"\n',
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(dir, "dependencies", "vendored_util", "src", "vendored_util.spl"),
+        "module vendored_util;\npub fn shout(s: Str) -> Str { return str.upper(s); }\n",
+        "utf8"
+      );
+      const useWithVendor = splCompletionMod.getSplCompletions("use ", 0, 4, { filePath: workflowPath });
+      assert.ok(useWithVendor.some((i) => i.label === "vendored_util"));
+      const useVendorSyms = splCompletionMod.getSplCompletions("use vendored_util::{ ", 0, 21, { filePath: workflowPath });
+      assert.ok(useVendorSyms.some((i) => i.label === "shout"));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
