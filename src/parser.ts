@@ -294,10 +294,32 @@ class Parser {
     };
   }
 
+  private parseTypeParamList(): string[] | undefined {
+    const useBrackets = this.isPunct("[");
+    const useAngles = !useBrackets && this.isPunct("<");
+    if (!useBrackets && !useAngles) return undefined;
+    this.advance(); // '[' or '<'
+    const params: string[] = [];
+    while (true) {
+      const tp = this.expectIdent();
+      params.push(tp.value);
+      if (this.isPunct(",")) {
+        this.advance();
+        if ((useBrackets && this.isPunct("]")) || (useAngles && this.isPunct(">"))) break;
+        continue;
+      }
+      break;
+    }
+    if (useBrackets) this.expectPunct("]");
+    else this.expectTypeCloseAngle();
+    return params;
+  }
+
   private parseTypeDecl(isPub = false, pubSpan?: Span): TypeDecl {
     const typeKwSpan = this.expectKw("type").span;
     const start = pubSpan ?? typeKwSpan;
     const nameTok = this.expectIdent();
+    const typeParams = this.parseTypeParamList();
     this.expectPunct("=");
     const typeAst = this.parseTypeExpr();
     const end = this.isPunct(";") ? this.advance().span : typeAst.span;
@@ -305,6 +327,7 @@ class Parser {
       kind: "type_decl",
       name: nameTok.value,
       nameSpan: nameTok.span,
+      ...(typeParams ? { typeParams } : {}),
       ...(isPub ? { isPub: true } : {}),
       typeAst,
       span: this.mergeSpan(start, end),
@@ -341,6 +364,7 @@ class Parser {
     const start = pubSpan ?? kwStart;
     this.expectKw("fn");
     const nameTok = this.expectIdent();
+    const typeParams = this.parseTypeParamList();
     this.expectPunct("(");
     const params: FnParam[] = [];
     if (!this.isPunct(")")) {
@@ -365,6 +389,7 @@ class Parser {
       kind: "fn_decl",
       name: nameTok.value,
       nameSpan: nameTok.span,
+      ...(typeParams ? { typeParams } : {}),
       ...(isPub ? { isPub: true } : {}),
       ...(isAsync ? { isAsync: true } : {}),
       params,
@@ -477,6 +502,22 @@ class Parser {
       }
       if (!KEYWORDS.has(t.value)) {
         this.advance();
+        if (this.isPunct("[") || this.isPunct("<")) {
+          const useBrackets = this.isPunct("[");
+          this.advance(); // '[' or '<'
+          const typeArgs: TypeAst[] = [];
+          while (true) {
+            typeArgs.push(this.parseTypeExpr());
+            if (this.isPunct(",")) {
+              this.advance();
+              if ((useBrackets && this.isPunct("]")) || (!useBrackets && this.isPunct(">"))) break;
+              continue;
+            }
+            break;
+          }
+          const end = useBrackets ? this.expectPunct("]").span : this.expectTypeCloseAngle().span;
+          return { kind: "t_named", name: t.value, typeArgs, span: this.mergeSpan(t.span, end) };
+        }
         return { kind: "t_named", name: t.value, span: t.span };
       }
     }
@@ -725,6 +766,7 @@ class Parser {
       left = {
         kind: "call",
         callee: rhs.callee,
+        ...(rhs.typeArgs ? { typeArgs: rhs.typeArgs } : {}),
         args: [left, ...rhs.args],
         span: this.mergeSpan(left.span, rhs.span),
       };
@@ -860,6 +902,27 @@ class Parser {
           optional: true,
           span: this.mergeSpan(expr.span, prop.span),
         };
+      } else if (this.isPunct("[") && expr.kind === "var_ref" && this.isGenericCallAhead()) {
+        this.advance(); // '['
+        const typeArgs: TypeAst[] = [];
+        while (true) {
+          typeArgs.push(this.parseTypeExpr());
+          if (this.isPunct(",")) {
+            this.advance();
+            if (this.isPunct("]")) break;
+            continue;
+          }
+          break;
+        }
+        this.expectPunct("]");
+        const { args, endSpan } = this.parseCallArgs();
+        expr = {
+          kind: "call",
+          callee: expr,
+          typeArgs,
+          args,
+          span: this.mergeSpan(expr.span, endSpan),
+        };
       } else if (this.isPunct("[")) {
         this.advance();
         const idx = this.parseExpr();
@@ -895,6 +958,24 @@ class Parser {
       }
     }
     return expr;
+  }
+
+  private isGenericCallAhead(): boolean {
+    if (!this.isPunct("[")) return false;
+    let depth = 0;
+    let i = 0;
+    while (true) {
+      const tok = this.peek(i);
+      if (tok.kind === "EOF") return false;
+      if (tok.kind === "PUNCT" && tok.value === "[") depth++;
+      else if (tok.kind === "PUNCT" && tok.value === "]") {
+        depth--;
+        if (depth === 0) {
+          return this.isPunct("(", i + 1);
+        }
+      }
+      i++;
+    }
   }
 
   private parseCallArgs(): { args: Expr[]; endSpan: Span } {

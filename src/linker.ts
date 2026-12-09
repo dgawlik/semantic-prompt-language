@@ -57,7 +57,9 @@ function formatTypeAstForPrompt(t: TypeAst): string {
         case "Error": return "Error";
       }
     case "t_named":
-      return t.name;
+      return t.typeArgs && t.typeArgs.length > 0
+        ? `${t.name}[${t.typeArgs.map(formatTypeAstForPrompt).join(", ")}]`
+        : t.name;
     case "t_str_lit":
       return JSON.stringify(t.value);
     case "t_list":
@@ -177,27 +179,39 @@ function stemName(relPath: string): string {
   return base.replace(/\.spl$/i, "");
 }
 
-function rewriteTypeAst(t: TypeAst, typeMap: Map<string, string>): TypeAst {
+function rewriteTypeAst(
+  t: TypeAst,
+  typeMap: Map<string, string>,
+  boundTypeParams?: Set<string>
+): TypeAst {
   switch (t.kind) {
     case "t_prim":
     case "t_str_lit":
       return t;
     case "t_named": {
-      const mapped = typeMap.get(t.name);
-      return mapped ? { ...t, name: mapped } : t;
+      const mapped = boundTypeParams?.has(t.name) ? undefined : typeMap.get(t.name);
+      const typeArgs = t.typeArgs
+        ? t.typeArgs.map((a) => rewriteTypeAst(a, typeMap, boundTypeParams))
+        : undefined;
+      if (!mapped && !typeArgs) return t;
+      return {
+        ...t,
+        ...(mapped ? { name: mapped } : {}),
+        ...(typeArgs ? { typeArgs } : {}),
+      };
     }
     case "t_list":
-      return { ...t, elem: rewriteTypeAst(t.elem, typeMap) };
+      return { ...t, elem: rewriteTypeAst(t.elem, typeMap, boundTypeParams) };
     case "t_map":
-      return { ...t, value: rewriteTypeAst(t.value, typeMap) };
+      return { ...t, value: rewriteTypeAst(t.value, typeMap, boundTypeParams) };
     case "t_nullable":
-      return { ...t, inner: rewriteTypeAst(t.inner, typeMap) };
+      return { ...t, inner: rewriteTypeAst(t.inner, typeMap, boundTypeParams) };
     case "t_union":
-      return { ...t, members: t.members.map((m) => rewriteTypeAst(m, typeMap)) };
+      return { ...t, members: t.members.map((m) => rewriteTypeAst(m, typeMap, boundTypeParams)) };
     case "t_record":
       return {
         ...t,
-        fields: t.fields.map((f) => ({ ...f, type: rewriteTypeAst(f.type, typeMap) })),
+        fields: t.fields.map((f) => ({ ...f, type: rewriteTypeAst(f.type, typeMap, boundTypeParams) })),
       };
   }
 }
@@ -207,6 +221,7 @@ interface RewriteEnv {
   fnMap: Map<string, string>;
   stateMap: Map<string, string>;
   remap?: ProfileRemap;
+  boundTypeParams?: Set<string>;
 }
 
 function rewriteProfileLiteral(expr: Expr | undefined, map: Record<string, string> | undefined): Expr | undefined {
@@ -235,9 +250,9 @@ function rewriteExpr(expr: Expr, env: RewriteEnv, bound: Set<string>): Expr {
     case "list_lit":
       return { ...expr, items: expr.items.map((it) => rewriteExpr(it, env, bound)) };
     case "typed_empty_list":
-      return { ...expr, elemTypeAst: rewriteTypeAst(expr.elemTypeAst, env.typeMap) };
+      return { ...expr, elemTypeAst: rewriteTypeAst(expr.elemTypeAst, env.typeMap, env.boundTypeParams) };
     case "typed_empty_map":
-      return { ...expr, valueTypeAst: rewriteTypeAst(expr.valueTypeAst, env.typeMap) };
+      return { ...expr, valueTypeAst: rewriteTypeAst(expr.valueTypeAst, env.typeMap, env.boundTypeParams) };
     case "record_lit":
       return {
         ...expr,
@@ -275,7 +290,7 @@ function rewriteExpr(expr: Expr, env: RewriteEnv, bound: Set<string>): Expr {
       const nextBound = new Set(bound);
       const params = expr.params.map((p) => {
         nextBound.add(p.name);
-        return p.typeAst ? { ...p, typeAst: rewriteTypeAst(p.typeAst, env.typeMap) } : p;
+        return p.typeAst ? { ...p, typeAst: rewriteTypeAst(p.typeAst, env.typeMap, env.boundTypeParams) } : p;
       });
       return { ...expr, params, body: rewriteExpr(expr.body, env, nextBound) };
     }
@@ -283,7 +298,7 @@ function rewriteExpr(expr: Expr, env: RewriteEnv, bound: Set<string>): Expr {
       return {
         ...expr,
         expr: rewriteExpr(expr.expr, env, bound),
-        targetTypeAst: rewriteTypeAst(expr.targetTypeAst, env.typeMap),
+        targetTypeAst: rewriteTypeAst(expr.targetTypeAst, env.typeMap, env.boundTypeParams),
       };
     case "try_opt":
       return { ...expr, expr: rewriteExpr(expr.expr, env, bound) };
@@ -298,14 +313,17 @@ function rewriteExpr(expr: Expr, env: RewriteEnv, bound: Set<string>): Expr {
     case "call": {
       const callee = rewriteExpr(expr.callee, env, bound);
       const args = expr.args.map((a) => rewriteExpr(a, env, bound));
-      return { ...expr, callee, args };
+      const typeArgs = expr.typeArgs
+        ? expr.typeArgs.map((a) => rewriteTypeAst(a, env.typeMap, env.boundTypeParams))
+        : undefined;
+      return { ...expr, callee, args, ...(typeArgs ? { typeArgs } : {}) };
     }
     case "eff_ask": {
       const args = expr.args.map((a, i) => {
         const rw = rewriteExpr(a, env, bound);
         return i === 0 ? (rewriteProfileLiteral(rw, env.remap?.models) ?? rw) : rw;
       });
-      return { ...expr, typeAst: rewriteTypeAst(expr.typeAst, env.typeMap), args };
+      return { ...expr, typeAst: rewriteTypeAst(expr.typeAst, env.typeMap, env.boundTypeParams), args };
     }
     case "eff_decide": {
       const args = expr.args.map((a, i) => {
@@ -363,7 +381,7 @@ function rewriteStmt(stmt: Stmt, env: RewriteEnv, bound: Set<string>): Stmt {
   switch (stmt.kind) {
     case "let": {
       const init = rewriteExpr(stmt.init, env, bound);
-      const typeAst = stmt.typeAst ? rewriteTypeAst(stmt.typeAst, env.typeMap) : undefined;
+      const typeAst = stmt.typeAst ? rewriteTypeAst(stmt.typeAst, env.typeMap, env.boundTypeParams) : undefined;
       bound.add(stmt.name);
       return { ...stmt, typeAst, init };
     }
@@ -426,11 +444,14 @@ function rewriteProgramAst(
   env: RewriteEnv,
   renameDeclarations: boolean
 ): ProgramAst {
-  const types: TypeDecl[] = ast.types.map((td) => ({
-    ...td,
-    name: renameDeclarations ? (env.typeMap.get(td.name) ?? td.name) : td.name,
-    typeAst: rewriteTypeAst(td.typeAst, env.typeMap),
-  }));
+  const types: TypeDecl[] = ast.types.map((td) => {
+    const boundTp = td.typeParams?.length ? new Set(td.typeParams) : undefined;
+    return {
+      ...td,
+      name: renameDeclarations ? (env.typeMap.get(td.name) ?? td.name) : td.name,
+      typeAst: rewriteTypeAst(td.typeAst, env.typeMap, boundTp),
+    };
+  });
 
   const inputs = ast.inputs.map((inp) => ({
     ...inp,
@@ -446,17 +467,19 @@ function rewriteProgramAst(
   }));
 
   const functions: FnDecl[] = ast.functions.map((fn) => {
+    const boundTp = fn.typeParams?.length ? new Set(fn.typeParams) : undefined;
+    const fnEnv: RewriteEnv = boundTp ? { ...env, boundTypeParams: boundTp } : env;
     const paramBound = new Set<string>(inputs.map((i) => i.name));
     const params = fn.params.map((p) => {
       paramBound.add(p.name);
-      return { ...p, typeAst: rewriteTypeAst(p.typeAst, env.typeMap) };
+      return { ...p, typeAst: rewriteTypeAst(p.typeAst, env.typeMap, boundTp) };
     });
     return {
       ...fn,
       name: renameDeclarations ? (env.fnMap.get(fn.name) ?? fn.name) : fn.name,
       params,
-      retTypeAst: rewriteTypeAst(fn.retTypeAst, env.typeMap),
-      body: rewriteBlock(fn.body, env, paramBound),
+      retTypeAst: rewriteTypeAst(fn.retTypeAst, env.typeMap, boundTp),
+      body: rewriteBlock(fn.body, fnEnv, paramBound),
     };
   });
 
@@ -976,12 +999,13 @@ export async function auditProjectDependencies(
       }
 
       for (const td of rawAst.types) {
+        const tpSuffix = td.typeParams?.length ? `[${td.typeParams.join(", ")}]` : "";
         const info: ExportedSymbolInfo = {
           kind: "type",
           name: td.name,
           mangledName: typeMap.get(td.name)!,
           isPub: Boolean(td.isPub),
-          signature: `pub type ${td.name} = ${formatTypeAstForPrompt(td.typeAst)}`,
+          signature: `pub type ${td.name}${tpSuffix} = ${formatTypeAstForPrompt(td.typeAst)}`,
           pkgName: pkg.name,
           moduleName: modName,
           moduleIndex: i,
@@ -994,11 +1018,14 @@ export async function auditProjectDependencies(
 
       for (const fn of rawAst.functions) {
         const cfn = checkedFnMap.get(fn.name);
+        const tpSuffix = fn.typeParams?.length ? `[${fn.typeParams.join(", ")}]` : "";
         const sig = cfn
           ? `${cfn.isAsync ? "async " : ""}fn ${fn.name}(${cfn.params
               .map((p) => `${p.name}: ${canonicalTypeString(p.type)}`)
               .join(", ")}) -> ${canonicalTypeString(cfn.retType)}`
-          : undefined;
+          : `${fn.isAsync ? "async " : ""}fn ${fn.name}${tpSuffix}(${fn.params
+              .map((p) => `${p.name}: ${formatTypeAstForPrompt(p.typeAst)}`)
+              .join(", ")}) -> ${formatTypeAstForPrompt(fn.retTypeAst)}`;
         const info: ExportedSymbolInfo = {
           kind: "fn",
           name: fn.name,
@@ -1456,11 +1483,13 @@ function loadReachableSelfModules(
       throw err;
     }
 
-    // Collect capabilities used specifically by this sibling's own functions
+    // Collect capabilities used specifically by this sibling's own functions (including monomorphized instances)
     const ownFnNames = new Set(item.rawAst.functions.map((f) => f.name));
     const ownCapSet = new Set<string>();
     for (const cfn of checked.functions) {
-      if (ownFnNames.has(cfn.name)) {
+      const monoIdx = cfn.name.indexOf("__mono__");
+      const baseName = monoIdx === -1 ? cfn.name : cfn.name.slice(0, monoIdx);
+      if (ownFnNames.has(cfn.name) || ownFnNames.has(baseName)) {
         for (const cap of cfn.capabilities ?? []) ownCapSet.add(cap);
       }
     }
@@ -1488,12 +1517,13 @@ function loadReachableSelfModules(
     const modSymbols = new Map<string, ExportedSymbolInfo>();
 
     for (const td of item.rawAst.types) {
+      const tpSuffix = td.typeParams?.length ? `[${td.typeParams.join(", ")}]` : "";
       modSymbols.set(td.name, {
         kind: "type",
         name: td.name,
         mangledName: typeMap.get(td.name)!,
         isPub: Boolean(td.isPub),
-        signature: `pub type ${td.name} = ${formatTypeAstForPrompt(td.typeAst)}`,
+        signature: `pub type ${td.name}${tpSuffix} = ${formatTypeAstForPrompt(td.typeAst)}`,
         pkgName: "self",
         moduleName: item.modName,
         moduleIndex: i,
@@ -1502,11 +1532,14 @@ function loadReachableSelfModules(
 
     for (const fn of item.rawAst.functions) {
       const cfn = checkedFnMap.get(fn.name);
+      const tpSuffix = fn.typeParams?.length ? `[${fn.typeParams.join(", ")}]` : "";
       const sig = cfn
         ? `${cfn.isAsync ? "async " : ""}fn ${fn.name}(${cfn.params
             .map((p) => `${p.name}: ${canonicalTypeString(p.type)}`)
             .join(", ")}) -> ${canonicalTypeString(cfn.retType)}`
-        : undefined;
+        : `${fn.isAsync ? "async " : ""}fn ${fn.name}${tpSuffix}(${fn.params
+            .map((p) => `${p.name}: ${formatTypeAstForPrompt(p.typeAst)}`)
+            .join(", ")}) -> ${formatTypeAstForPrompt(fn.retTypeAst)}`;
       modSymbols.set(fn.name, {
         kind: "fn",
         name: fn.name,
@@ -1632,12 +1665,14 @@ export function linkAndCheckSource(
     fnCatalogs.size > 0 ? { fnCatalogs } : undefined
   );
 
-  // Compute entry file's own statically used capabilities
+  // Compute entry file's own statically used capabilities (including monomorphized instances)
   const entryOwnFnNames = new Set(rawAst.functions.map((f) => f.name));
   if (rawAst.topStmts.length > 0) entryOwnFnNames.add("main");
   const entryOwnCapSet = new Set<string>();
   for (const cfn of checked.functions) {
-    if (entryOwnFnNames.has(cfn.name)) {
+    const monoIdx = cfn.name.indexOf("__mono__");
+    const baseName = monoIdx === -1 ? cfn.name : cfn.name.slice(0, monoIdx);
+    if (entryOwnFnNames.has(cfn.name) || entryOwnFnNames.has(baseName)) {
       for (const cap of cfn.capabilities ?? []) entryOwnCapSet.add(cap);
     }
   }

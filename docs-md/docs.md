@@ -144,10 +144,37 @@ pub async fn evaluate(order: Order) -> { route: Route, total_cents: Int } {
 | `{ a: Int, b?: Str }` | Closed record type. Optional fields (`b?: T`) may be omitted in literals and read as `T?`. | `SplObject` |
 | `"a" \| "b" \| "c"` | Closed string literal union (enum) | `string` |
 | `RecA \| RecB` | **Discriminated tagged record union** (requires a shared string-literal discriminator field whose values are disjoint across variants) | `SplObject` |
+| `TypeName[T, U]` | **Rank-1 generic type alias** (instantiated structurally; non-recursive, lowers cleanly to JSON Schema) | Structural concrete type |
 
 > **No implicit numeric coercion:** `Int` and `Float` never coerce implicitly (`1 + 1.5` is a compile error). Convert explicitly with `x as Float` or `y as Int`.
 >
-> **Non-recursive type aliases:** Recursive `type` cycles are rejected statically (`E_RECURSIVE_TYPE`) so every type lowers cleanly to finite JSON Schema.
+> **Non-recursive type aliases:** Recursive `type` cycles (including generic aliases) are rejected statically (`E_RECURSIVE_TYPE`) so every instantiated type lowers cleanly to finite JSON Schema.
+
+#### Rank-1 Generic Types & Functions (Monomorphized)
+
+SPL supports rank-1 generic type aliases and generic functions using `[T, U]` syntax. Generic functions are monomorphized at compile time per concrete type instantiation, preserving strict static checking, capability tracking, and zero-overhead runtime dispatch. Type arguments are inferred from call arguments, pipes, and expected return types, or passed explicitly via `fn_name[T](...)`:
+
+```spl
+pub type ApiResult[T] = { ok: Bool, data?: T };
+pub type Pair[A, B]   = { first: A, second: B };
+
+pub fn first[T](xs: List[T]) -> T? {
+  if len(xs) == 0 { return null; }
+  return xs[0];
+}
+
+pub fn unwrap_or[T](val: T?, fallback: T) -> T {
+  if val != null { return val; }
+  return fallback;
+}
+
+pub fn demo() -> Pair[Int, Str] {
+  let n = first[Int]([10, 20]) ?? 0;              // explicit type argument
+  let s = (["a", "b"] |> first()) ?? "empty";     // inferred through pipe
+  let r = json.parse(raw) as ApiResult[Str];      // generic alias in JSON decode cast
+  return #{ first: n, second: unwrap_or(r.data, s) };
+}
+```
 
 #### Optional Record Fields & Tagged Unions
 
@@ -207,15 +234,21 @@ From lowest to highest precedence:
 
 ### 1.5 Control Flow, Nullability Narrowing & Error Handling
 
-- **Conditionals & Flow-Sensitive Narrowing:**
+- **Conditionals & Flow-Sensitive Narrowing (Field-Path & Mutable-Safe):**
+  Nullability (`!= null` / `== null`) and tagged-union discriminator (`== "Tag"` / `switch`) narrowing work on both local variables and arbitrarily nested dotted field paths (such as `resp.data.user` or `resp.loc.locationType`), including `let mut` bindings. Any mutation to a narrowed path or its prefix (directly or inside branches, loops, `switch`, or `try/catch`) automatically invalidates affected narrowings:
   ```spl
-  if user != null and user.active {
-    // `user` is narrowed to non-null on the RHS of `and` and inside this block
+  if resp.data != null and resp.data.user != null {
+    // Both `resp.data` and `resp.data.user` are narrowed to non-null here
+    return resp.data.user.name;
   }
-  if payload == null or !ok {
-    return "error";
+  if resp.data == null or resp.data.user == null {
+    return "anon";
   }
-  // `payload` is automatically narrowed to non-null after the early-return guard!
+  // Both paths remain narrowed after the early-return guard!
+  switch resp.loc.locationType {
+    case "Airport": { return resp.loc.iata; }
+    case "City":    { return resp.loc.country; }
+  }
   ```
 - **Loops:**
   - `for item in items { ... }` (over `List[T]`)

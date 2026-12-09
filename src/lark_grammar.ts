@@ -418,8 +418,10 @@ export function buildSplV5LarkGrammar(opts: BuildLarkGrammarOptions = {}): strin
     opts.fragmentMode === "fn_refactor"
       ? `program: type_decl* (fn_decl | main_fn_decl)+
 
-type_decl: "pub"? "type" type_ident "=" type_expr ";"
-fn_decl: "pub"? "async"? "fn" ident "(" param_list? ")" "->" type_expr block
+type_param_list: "[" type_ident ("," type_ident)* "]"
+type_arg_list: "[" type_expr ("," type_expr)* "]"
+type_decl: "pub"? "type" type_ident type_param_list? "=" type_expr ";"
+fn_decl: "pub"? "async"? "fn" ident type_param_list? "(" param_list? ")" "->" type_expr block
 main_fn_decl: "async"? "fn" "main" "(" ")" "->" type_expr block`
       : opts.moduleOnly
         ? `program: module_decl ${allowUseInModule ? "use_decl* " : ""}module_header_decl* fn_decl+
@@ -427,9 +429,11 @@ main_fn_decl: "async"? "fn" "main" "(" ")" "->" type_expr block`
 module_decl: "module" ident ";"
 ${allowUseInModule ? useRuleSection + "\n" : ""}module_header_decl: type_decl | state_decl
 
-type_decl: "pub"? "type" type_ident "=" type_expr ";"
+type_param_list: "[" type_ident ("," type_ident)* "]"
+type_arg_list: "[" type_expr ("," type_expr)* "]"
+type_decl: "pub"? "type" type_ident type_param_list? "=" type_expr ";"
 state_decl: "state" ident ":" type_expr "=" expr ";"
-fn_decl: "pub"? "async"? "fn" ident "(" param_list? ")" "->" type_expr block`
+fn_decl: "pub"? "async"? "fn" ident type_param_list? "(" param_list? ")" "->" type_expr block`
         : `program: module_decl use_decl* header_decl* fn_decl+
        | use_decl* header_decl* (fn_decl* main_fn_decl | stmt+)
 
@@ -437,10 +441,12 @@ module_decl: "module" ident ";"
 ${useRuleSection}
 header_decl: type_decl | input_decl | state_decl
 
-type_decl: "pub"? "type" type_ident "=" type_expr ";"
+type_param_list: "[" type_ident ("," type_ident)* "]"
+type_arg_list: "[" type_expr ("," type_expr)* "]"
+type_decl: "pub"? "type" type_ident type_param_list? "=" type_expr ";"
 input_decl: "input" ident ":" type_expr ("=" expr)? ";"
 state_decl: "state" ident ":" type_expr "=" expr ";"
-fn_decl: "pub"? "async"? "fn" ident "(" param_list? ")" "->" type_expr block
+fn_decl: "pub"? "async"? "fn" ident type_param_list? "(" param_list? ")" "->" type_expr block
 main_fn_decl: "async"? "fn" "main" "(" ")" "->" type_expr block`;
 
   const strictTypeSection = needsStrictTypeRules
@@ -448,7 +454,7 @@ main_fn_decl: "async"? "fn" "main" "(" ")" "->" type_expr block`;
 strict_base_type: "Null" | "Bool" | "Int" | "Float" | "Str"
                 | "List" "[" strict_type_expr "]"
                 | "{" strict_field_type_list? "}"
-                | type_ident
+                | type_ident type_arg_list?
 strict_field_type_list: strict_field_type ("," strict_field_type)* ","?
 strict_field_type: field_ident ":" strict_type_expr
 
@@ -466,13 +472,13 @@ type_expr: str_union_type | union_or_nullable_type
 str_union_type: str_lit ("|" str_lit)+ "?"?
 union_or_nullable_type: record_or_named_type ("|" record_or_named_type)+ "?"?
                       | nullable_type
-record_or_named_type: "{" field_type_list? "}" | type_ident
+record_or_named_type: "{" field_type_list? "}" | type_ident type_arg_list?
 nullable_type: base_type "?"?
 base_type: "Null" | "Bool" | "Int" | "Float" | "Str" | "Json" | "Void" | "Error"
          | "List" "[" type_expr "]"
          | "Map" "[" "Str" "," type_expr "]"
          | "{" field_type_list? "}"
-         | type_ident
+         | type_ident type_arg_list?
 field_type_list: field_type ("," field_type)* ","?
 field_type: field_ident "?"? ":" field_value_type
 field_value_type: str_lit ("|" str_lit)* "?"? | union_or_nullable_type
@@ -522,7 +528,7 @@ ${primaryEffectLine}       | builtin_call
        | ident
        | "(" expr ")"
 
-fn_call: ident "(" arg_list? ")"
+fn_call: ident type_arg_list? "(" arg_list? ")"
 typed_empty_ctor: "List" "[" type_expr "]" "(" ")"
                 | "Map" "[" ("Str" ",")? type_expr "]" "(" ")"
 

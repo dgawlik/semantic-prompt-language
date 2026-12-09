@@ -8,10 +8,12 @@ use_decl: "use" ident ("::" ident)? "::" ("{" use_sym ("," use_sym)* ","? "}" | 
 use_sym: ident | type_ident
 header_decl: type_decl | input_decl | state_decl
 
-type_decl: "pub"? "type" type_ident "=" type_expr ";"
+type_param_list: "[" type_ident ("," type_ident)* "]"
+type_arg_list: "[" type_expr ("," type_expr)* "]"
+type_decl: "pub"? "type" type_ident type_param_list? "=" type_expr ";"
 input_decl: "input" ident ":" type_expr ("=" expr)? ";"
 state_decl: "state" ident ":" type_expr "=" expr ";"
-fn_decl: "pub"? "async"? "fn" ident "(" param_list? ")" "->" type_expr block
+fn_decl: "pub"? "async"? "fn" ident type_param_list? "(" param_list? ")" "->" type_expr block
 main_fn_decl: "async"? "fn" "main" "(" ")" "->" type_expr block
 
 param_list: param ("," param)*
@@ -21,13 +23,13 @@ type_expr: str_union_type | union_or_nullable_type
 str_union_type: str_lit ("|" str_lit)+ "?"?
 union_or_nullable_type: record_or_named_type ("|" record_or_named_type)+ "?"?
                       | nullable_type
-record_or_named_type: "{" field_type_list? "}" | type_ident
+record_or_named_type: "{" field_type_list? "}" | type_ident type_arg_list?
 nullable_type: base_type "?"?
 base_type: "Null" | "Bool" | "Int" | "Float" | "Str" | "Json" | "Void" | "Error"
          | "List" "[" type_expr "]"
          | "Map" "[" "Str" "," type_expr "]"
          | "{" field_type_list? "}"
-         | type_ident
+         | type_ident type_arg_list?
 field_type_list: field_type ("," field_type)* ","?
 field_type: field_ident "?"? ":" field_value_type
 field_value_type: str_lit ("|" str_lit)* "?"? | union_or_nullable_type
@@ -36,7 +38,7 @@ strict_type_expr: str_union_type | strict_base_type "?"?
 strict_base_type: "Null" | "Bool" | "Int" | "Float" | "Str"
                 | "List" "[" strict_type_expr "]"
                 | "{" strict_field_type_list? "}"
-                | type_ident
+                | type_ident type_arg_list?
 strict_field_type_list: strict_field_type ("," strict_field_type)* ","?
 strict_field_type: field_ident ":" strict_type_expr
 
@@ -86,7 +88,7 @@ primary: literal
        | ident
        | "(" expr ")"
 
-fn_call: ident "(" arg_list? ")"
+fn_call: ident type_arg_list? "(" arg_list? ")"
 typed_empty_ctor: "List" "[" type_expr "]" "(" ")"
                 | "Map" "[" ("Str" ",")? type_expr "]" "(" ")"
 

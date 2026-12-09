@@ -30,6 +30,7 @@ import {
   T_STRING,
   T_VOID,
   TypeAst,
+  TypeDecl,
   makeList,
   makeMap,
   makeNullable,
@@ -66,7 +67,12 @@ export const SPL_PY_RUNTIME_FILENAME = "_spl_runtime.py";
 
 const BUILTIN_NAMESPACES = new Set(["seq", "rec", "str", "list", "map", "json", "math", "sys"]);
 
-function resolveTypeAstToSplType(t: TypeAst, aliases: Map<string, TypeAst>, seen = new Set<string>()): SplType {
+function resolveTypeAstToSplType(
+  t: TypeAst,
+  aliases: Map<string, TypeDecl>,
+  seen = new Set<string>(),
+  typeParamBindings?: Map<string, SplType>
+): SplType {
   switch (t.kind) {
     case "t_prim":
       switch (t.name) {
@@ -89,28 +95,38 @@ function resolveTypeAstToSplType(t: TypeAst, aliases: Map<string, TypeAst>, seen
       }
       return T_JSON;
     case "t_named": {
-      const target = aliases.get(t.name);
-      if (!target || seen.has(t.name)) return T_JSON;
+      if (!t.typeArgs?.length && typeParamBindings?.has(t.name)) {
+        return typeParamBindings.get(t.name)!;
+      }
+      const decl = aliases.get(t.name);
+      if (!decl || seen.has(t.name)) return T_JSON;
       const next = new Set(seen);
       next.add(t.name);
-      return resolveTypeAstToSplType(target, aliases, next);
+      let nextBindings: Map<string, SplType> | undefined;
+      if (decl.typeParams && decl.typeParams.length > 0 && t.typeArgs && t.typeArgs.length === decl.typeParams.length) {
+        nextBindings = new Map();
+        for (let i = 0; i < decl.typeParams.length; i++) {
+          nextBindings.set(decl.typeParams[i], resolveTypeAstToSplType(t.typeArgs[i], aliases, seen, typeParamBindings));
+        }
+      }
+      return resolveTypeAstToSplType(decl.typeAst, aliases, next, nextBindings);
     }
     case "t_str_lit":
       return makeStrUnion([t.value]);
     case "t_list":
-      return makeList(resolveTypeAstToSplType(t.elem, aliases, seen));
+      return makeList(resolveTypeAstToSplType(t.elem, aliases, seen, typeParamBindings));
     case "t_map":
-      return makeMap(resolveTypeAstToSplType(t.value, aliases, seen));
+      return makeMap(resolveTypeAstToSplType(t.value, aliases, seen, typeParamBindings));
     case "t_record":
       return makeRecord(
         t.fields.map((f) =>
           f.optional
-            ? { name: f.name, type: resolveTypeAstToSplType(f.type, aliases, seen), optional: true }
-            : { name: f.name, type: resolveTypeAstToSplType(f.type, aliases, seen) }
+            ? { name: f.name, type: resolveTypeAstToSplType(f.type, aliases, seen, typeParamBindings), optional: true }
+            : { name: f.name, type: resolveTypeAstToSplType(f.type, aliases, seen, typeParamBindings) }
         )
       );
     case "t_nullable":
-      return makeNullable(resolveTypeAstToSplType(t.inner, aliases, seen));
+      return makeNullable(resolveTypeAstToSplType(t.inner, aliases, seen, typeParamBindings));
     case "t_union": {
       if (t.members.every((m) => m.kind === "t_str_lit")) {
         return makeStrUnion(
@@ -125,7 +141,7 @@ function resolveTypeAstToSplType(t: TypeAst, aliases: Map<string, TypeAst>, seen
           hasNull = true;
           continue;
         }
-        const rm = resolveTypeAstToSplType(m, aliases, seen);
+        const rm = resolveTypeAstToSplType(m, aliases, seen, typeParamBindings);
         if (rm.kind === "record") {
           recs.push(rm);
         } else if (rm.kind === "tagged_union") {
@@ -144,14 +160,14 @@ function resolveTypeAstToSplType(t: TypeAst, aliases: Map<string, TypeAst>, seen
   }
 }
 
-function getStructuredAskSchema(t: TypeAst, aliases: Map<string, TypeAst>): JsonSchema | null {
+function getStructuredAskSchema(t: TypeAst, aliases: Map<string, TypeDecl>): JsonSchema | null {
   const splType = resolveTypeAstToSplType(t, aliases);
   if (splType.kind === "string") return null; // plain text
   const res = splTypeToJsonSchema(splType, { strict: false });
   return res.ok ? res.schema : null;
 }
 
-function getJsonDecodeSchema(t: TypeAst, aliases: Map<string, TypeAst>): JsonSchema | null {
+function getJsonDecodeSchema(t: TypeAst, aliases: Map<string, TypeDecl>): JsonSchema | null {
   const splType = resolveTypeAstToSplType(t, aliases);
   const res = splTypeToJsonSchema(splType, { strict: false, forJsonDecode: true });
   return res.ok ? res.schema : null;
@@ -377,7 +393,9 @@ function tsType(t: TypeAst): string {
       }
       return "unknown";
     case "t_named":
-      return t.name;
+      return t.typeArgs && t.typeArgs.length > 0
+        ? `${t.name}<${t.typeArgs.map(tsType).join(", ")}>`
+        : t.name;
     case "t_str_lit":
       return JSON.stringify(t.value);
     case "t_list": {
@@ -407,7 +425,7 @@ function tsCaseLit(lit: CaseLiteral): string {
   return lit.value ? "true" : "false";
 }
 
-function tsExpr(expr: Expr, typeAliases: Map<string, TypeAst>): string {
+function tsExpr(expr: Expr, typeAliases: Map<string, TypeDecl>): string {
   switch (expr.kind) {
     case "lit_null":
       return "null";
@@ -489,8 +507,13 @@ function tsExpr(expr: Expr, typeAliases: Map<string, TypeAst>): string {
     }
     case "index_access":
       return `${tsExpr(expr.object, typeAliases)}${expr.optional ? "?.[" : "["}${tsExpr(expr.index, typeAliases)}]`;
-    case "call":
-      return `${tsExpr(expr.callee, typeAliases)}(${expr.args.map((a) => tsExpr(a, typeAliases)).join(", ")})`;
+    case "call": {
+      const typeArgsSuffix =
+        expr.typeArgs && expr.typeArgs.length > 0
+          ? `<${expr.typeArgs.map(tsType).join(", ")}>`
+          : "";
+      return `${tsExpr(expr.callee, typeAliases)}${typeArgsSuffix}(${expr.args.map((a) => tsExpr(a, typeAliases)).join(", ")})`;
+    }
     case "eff_ask": {
       const args = expr.args.map((a) => tsExpr(a, typeAliases));
       const schema = getStructuredAskSchema(expr.typeAst, typeAliases);
@@ -517,7 +540,7 @@ function tsExpr(expr: Expr, typeAliases: Map<string, TypeAst>): string {
   }
 }
 
-function tsLValue(lv: LValue, typeAliases: Map<string, TypeAst>): string {
+function tsLValue(lv: LValue, typeAliases: Map<string, TypeDecl>): string {
   let out = lv.root;
   for (const seg of lv.segments) {
     out += seg.kind === "field" ? `.${seg.name}` : `[${tsExpr(seg.index, typeAliases)}]`;
@@ -525,7 +548,7 @@ function tsLValue(lv: LValue, typeAliases: Map<string, TypeAst>): string {
   return out;
 }
 
-function tsStmt(stmt: Stmt, indent: string, typeAliases: Map<string, TypeAst>): string {
+function tsStmt(stmt: Stmt, indent: string, typeAliases: Map<string, TypeDecl>): string {
   switch (stmt.kind) {
     case "let": {
       const kw = stmt.mutable ? "let" : "const";
@@ -584,7 +607,7 @@ function tsStmt(stmt: Stmt, indent: string, typeAliases: Map<string, TypeAst>): 
   }
 }
 
-function tsBlockBody(block: BlockStmt, indent: string, typeAliases: Map<string, TypeAst>): string {
+function tsBlockBody(block: BlockStmt, indent: string, typeAliases: Map<string, TypeDecl>): string {
   return block.stmts.map((s) => tsStmt(s, indent, typeAliases)).join("\n");
 }
 
@@ -593,7 +616,7 @@ function tsBlockBody(block: BlockStmt, indent: string, typeAliases: Map<string, 
  * importing SPL's stdlib/builtins and default effect host from `_spl_runtime.ts`.
  */
 export function transpileToTypeScript(ast: ProgramAst, opts: TranspileOptions = {}): string {
-  const typeAliases = new Map<string, TypeAst>(ast.types.map((td) => [td.name, td.typeAst]));
+  const typeAliases = new Map<string, TypeDecl>(ast.types.map((td) => [td.name, td]));
   const lines: string[] = [
     `// Generated by spl build --target ts${ast.moduleName ? ` (module ${ast.moduleName})` : ""}`,
   ];
@@ -624,14 +647,15 @@ export function transpileToTypeScript(ast: ProgramAst, opts: TranspileOptions = 
   for (const td of ast.types) {
     const isInternal = isInternalName(td.name);
     const exp = !isInternal && (td.isPub || !hasExplicitPub) ? "export " : "";
+    const tpSuffix = td.typeParams && td.typeParams.length > 0 ? `<${td.typeParams.join(", ")}>` : "";
     if (td.typeAst.kind === "t_record") {
-      lines.push(`${exp}interface ${td.name} {`);
+      lines.push(`${exp}interface ${td.name}${tpSuffix} {`);
       for (const f of td.typeAst.fields) {
         lines.push(`  ${f.name}${f.optional ? "?" : ""}: ${tsType(f.type)}${f.optional ? " | null" : ""};`);
       }
       lines.push("}");
     } else {
-      lines.push(`${exp}type ${td.name} = ${tsType(td.typeAst)};`);
+      lines.push(`${exp}type ${td.name}${tpSuffix} = ${tsType(td.typeAst)};`);
     }
     lines.push("");
   }
@@ -645,9 +669,10 @@ export function transpileToTypeScript(ast: ProgramAst, opts: TranspileOptions = 
     const isInternal = isInternalName(fn.name);
     const exp = !isInternal && (fn.isPub || !hasExplicitPub) ? "export " : "";
     const asyncKw = fn.isAsync ? "async " : "";
+    const tpSuffix = fn.typeParams && fn.typeParams.length > 0 ? `<${fn.typeParams.join(", ")}>` : "";
     const params = fn.params.map((p) => `${p.name}: ${tsType(p.typeAst)}`).join(", ");
     const ret = fn.isAsync ? `Promise<${tsType(fn.retTypeAst)}>` : tsType(fn.retTypeAst);
-    lines.push(`${exp}${asyncKw}function ${fn.name}(${params}): ${ret} {`);
+    lines.push(`${exp}${asyncKw}function ${fn.name}${tpSuffix}(${params}): ${ret} {`);
     if (fn.body.stmts.length > 0) {
       lines.push(tsBlockBody(fn.body, "  ", typeAliases));
     }
@@ -695,7 +720,9 @@ function pyType(t: TypeAst): string {
       }
       return "Any";
     case "t_named":
-      return t.name;
+      return t.typeArgs && t.typeArgs.length > 0
+        ? `${t.name}[${t.typeArgs.map(pyType).join(", ")}]`
+        : t.name;
     case "t_str_lit":
       return `Literal[${JSON.stringify(t.value)}]`;
     case "t_list":
@@ -733,7 +760,7 @@ function pyCaseLit(lit: CaseLiteral): string {
   return lit.value ? "True" : "False";
 }
 
-function pyExpr(expr: Expr, typeAliases: Map<string, TypeAst>): string {
+function pyExpr(expr: Expr, typeAliases: Map<string, TypeDecl>): string {
   switch (expr.kind) {
     case "lit_null":
       return "None";
@@ -745,14 +772,23 @@ function pyExpr(expr: Expr, typeAliases: Map<string, TypeAst>): string {
       return String(expr.value);
     case "lit_string":
       return JSON.stringify(expr.value);
-    case "template_str":
+    case "template_str": {
+      const renderedParts = expr.parts.map((p) =>
+        p.kind === "text" ? { isText: true as const, raw: p.value } : { isText: false as const, code: pyExpr(p.expr, typeAliases) }
+      );
+      const needsJoin = renderedParts.some((p) => !p.isText && (p.code.includes('"') || p.code.includes("\\")));
+      if (needsJoin) {
+        const items = renderedParts.map((p) => (p.isText ? JSON.stringify(p.raw) : `str(${p.code})`));
+        return `"".join([${items.join(", ")}])`;
+      }
       return (
         'f"' +
-        expr.parts
-          .map((p) => (p.kind === "text" ? escapePyFStringText(p.value) : `{${pyExpr(p.expr, typeAliases)}}`))
+        renderedParts
+          .map((p) => (p.isText ? escapePyFStringText(p.raw) : `{${p.code}}`))
           .join("") +
         '"'
       );
+    }
     case "list_lit":
       return `[${expr.items.map((it) => pyExpr(it, typeAliases)).join(", ")}]`;
     case "typed_empty_list":
@@ -862,7 +898,7 @@ function pyExpr(expr: Expr, typeAliases: Map<string, TypeAst>): string {
   }
 }
 
-function pyAssignStmt(lv: LValue, valExpr: string, indent: string, typeAliases: Map<string, TypeAst>): string {
+function pyAssignStmt(lv: LValue, valExpr: string, indent: string, typeAliases: Map<string, TypeDecl>): string {
   if (lv.segments.length === 0) {
     return `${indent}${lv.root} = ${valExpr}`;
   }
@@ -881,12 +917,12 @@ function pyAssignStmt(lv: LValue, valExpr: string, indent: string, typeAliases: 
   return `${indent}${target}[${pyExpr(last.index, typeAliases)}] = ${valExpr}`;
 }
 
-function pyBlockBody(block: BlockStmt, indent: string, typeAliases: Map<string, TypeAst>): string {
+function pyBlockBody(block: BlockStmt, indent: string, typeAliases: Map<string, TypeDecl>): string {
   if (block.stmts.length === 0) return `${indent}pass`;
   return block.stmts.map((s) => pyStmt(s, indent, typeAliases)).join("\n");
 }
 
-function pyStmt(stmt: Stmt, indent: string, typeAliases: Map<string, TypeAst>): string {
+function pyStmt(stmt: Stmt, indent: string, typeAliases: Map<string, TypeDecl>): string {
   switch (stmt.kind) {
     case "let": {
       const ann = stmt.typeAst ? `: ${pyType(stmt.typeAst)}` : "";
@@ -946,12 +982,23 @@ function pyStmt(stmt: Stmt, indent: string, typeAliases: Map<string, TypeAst>): 
  * importing SPL's stdlib/builtins and default effect host from `_spl_runtime.py`.
  */
 export function transpileToPython(ast: ProgramAst, opts: TranspileOptions = {}): string {
-  const typeAliases = new Map<string, TypeAst>(ast.types.map((td) => [td.name, td.typeAst]));
+  const typeAliases = new Map<string, TypeDecl>(ast.types.map((td) => [td.name, td]));
+  const allTypeVars = new Set<string>();
+  for (const td of ast.types) {
+    for (const tp of td.typeParams ?? []) allTypeVars.add(tp);
+  }
+  for (const fn of ast.functions) {
+    for (const tp of fn.typeParams ?? []) allTypeVars.add(tp);
+  }
+  const typingImports =
+    allTypeVars.size > 0
+      ? "from typing import Any, Generic, Literal, TypedDict, TypeVar"
+      : "from typing import Any, Literal, TypedDict";
   const lines: string[] = [
     `# Generated by spl build --target py${ast.moduleName ? ` (module ${ast.moduleName})` : ""}`,
     "from __future__ import annotations",
     "",
-    "from typing import Any, Literal, TypedDict",
+    typingImports,
   ];
 
   const hasEffects = programUsesEffects(ast);
@@ -987,15 +1034,32 @@ export function transpileToPython(ast: ProgramAst, opts: TranspileOptions = {}):
     lines.push("");
     lines.push("");
   } else if (opts.emitRuntime) {
-    lines.push("", getSplPythonRuntime(opts.catalog), "");
+    const inlineRuntime = getSplPythonRuntime(opts.catalog).replace(
+      /^\s*from __future__ import annotations\r?\n/m,
+      ""
+    );
+    lines.push("", inlineRuntime, "");
   } else {
     lines.push("");
   }
 
+  if (allTypeVars.size > 0) {
+    for (const tv of Array.from(allTypeVars).sort()) {
+      lines.push(`${tv} = TypeVar(${JSON.stringify(tv)})`);
+    }
+    lines.push("");
+    lines.push("");
+  }
+
   for (const td of ast.types) {
+    const isGeneric = Boolean(td.typeParams && td.typeParams.length > 0);
     if (td.typeAst.kind === "t_record") {
-      const hasOptional = td.typeAst.fields.some((f) => f.optional);
-      lines.push(hasOptional ? `class ${td.name}(TypedDict, total=False):` : `class ${td.name}(TypedDict):`);
+      if (isGeneric) {
+        lines.push(`class ${td.name}(Generic[${td.typeParams!.join(", ")}], dict[str, Any]):`);
+      } else {
+        const hasOptional = td.typeAst.fields.some((f) => f.optional);
+        lines.push(hasOptional ? `class ${td.name}(TypedDict, total=False):` : `class ${td.name}(TypedDict):`);
+      }
       if (td.typeAst.fields.length === 0) {
         lines.push("    pass");
       } else {
@@ -1003,6 +1067,9 @@ export function transpileToPython(ast: ProgramAst, opts: TranspileOptions = {}):
           lines.push(`    ${f.name}: ${pyType(f.type)}${f.optional ? " | None" : ""}`);
         }
       }
+    } else if (isGeneric && td.typeAst.kind === "t_named" && td.typeParams!.includes(td.typeAst.name)) {
+      lines.push(`class ${td.name}(Generic[${td.typeParams!.join(", ")}]):`);
+      lines.push("    pass");
     } else {
       lines.push(`${td.name} = ${pyType(td.typeAst)}`);
     }

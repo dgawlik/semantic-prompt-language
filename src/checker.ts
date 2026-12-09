@@ -26,6 +26,7 @@ import {
   T_WEB_FETCH_RESPONSE,
   T_WEB_SEARCH_RESULT,
   TypeAst,
+  TypeDecl,
   canonicalTypeString,
   findTaggedUnionDiscriminator,
   isAssignable,
@@ -129,7 +130,8 @@ export function checkProgram(
 
 class Scope {
   readonly vars = new Map<string, BindingKind>();
-  readonly narrowed = new Map<string, SplType>();
+  /** Narrowed types keyed by dotted path (`x`, `x.a`, `x.a.b`); `null` is a write-invalidation tombstone. */
+  readonly narrowed = new Map<string, { type: SplType; isTagNarrow?: boolean } | null>();
 
   constructor(public readonly parent?: Scope) {}
 
@@ -139,22 +141,72 @@ class Scope {
     return this.parent?.lookup(name);
   }
 
-  lookupNarrowed(name: string): SplType | undefined {
-    const n = this.narrowed.get(name);
-    if (n) return n;
-    return this.parent?.lookupNarrowed(name);
+  private lookupNarrowedEntry(pathKey: string): { type: SplType; isTagNarrow?: boolean } | undefined {
+    if (this.narrowed.has(pathKey)) {
+      return this.narrowed.get(pathKey) ?? undefined;
+    }
+    return this.parent?.lookupNarrowedEntry(pathKey);
   }
+
+  lookupNarrowed(pathKey: string): SplType | undefined {
+    return this.lookupNarrowedEntry(pathKey)?.type;
+  }
+
+  setNarrowed(pathKey: string, type: SplType, isTagNarrow = false): void {
+    this.narrowed.set(pathKey, isTagNarrow ? { type, isTagNarrow: true } : { type });
+  }
+
+  collectNarrowedKeys(out = new Set<string>()): Set<string> {
+    for (const k of this.narrowed.keys()) out.add(k);
+    this.parent?.collectNarrowedKeys(out);
+    return out;
+  }
+
+  invalidatePath(targetKey: string): void {
+    const keys = this.collectNarrowedKeys();
+    const prefix = `${targetKey}.`;
+    for (const k of keys) {
+      if (k === targetKey || k.startsWith(prefix)) {
+        this.narrowed.set(k, null);
+      } else if (targetKey.startsWith(`${k}.`)) {
+        const entry = this.lookupNarrowedEntry(k);
+        if (entry?.isTagNarrow) {
+          this.narrowed.set(k, null);
+        }
+      }
+    }
+  }
+
+  invalidatePaths(paths: Iterable<string>): void {
+    for (const p of paths) this.invalidatePath(p);
+  }
+}
+
+function deepCloneAst<T>(val: T): T {
+  if (val === null || typeof val !== "object") return val;
+  if (Array.isArray(val)) return val.map((item) => deepCloneAst(item)) as unknown as T;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    out[k] = deepCloneAst(v);
+  }
+  return out as T;
 }
 
 class Checker {
   private diagnostics: SplDiagnostic[] = [];
-  private typeAliases = new Map<string, TypeAst>();
+  private typeAliases = new Map<string, TypeDecl>();
   private resolvedAliases = new Map<string, SplType>();
   private resolvingAliases = new Set<string>();
+  private typeParamScope = new Map<string, SplType>();
 
   private inputs = new Map<string, CheckedInput>();
   private states = new Map<string, CheckedState>();
   private fnSigs = new Map<string, { params: SplType[]; retType: SplType; isAsync: boolean; decl: FnDecl }>();
+  private genericFns = new Map<string, FnDecl>();
+  private monoFns = new Map<string, { mangledName: string; params: SplType[]; retType: SplType; isAsync: boolean }>();
+  private checkedMonoFunctions: CheckedFunction[] = [];
+  private monoCounter = 0;
+  private monoDepth = 0;
   private capabilities = new Set<string>();
   private currentFnCapabilities = new Set<string>();
   private activeCatalog: SignatureCatalog;
@@ -207,11 +259,32 @@ class Checker {
       if (this.typeAliases.has(td.name)) {
         this.err("E_DUPLICATE_TYPE", `Duplicate type alias '${td.name}'`, td.span);
       } else {
-        this.typeAliases.set(td.name, td.typeAst);
+        if (td.typeParams && td.typeParams.length > 0) {
+          const seenTp = new Set<string>();
+          for (const tp of td.typeParams) {
+            if (seenTp.has(tp)) {
+              this.err("E_DUPLICATE_TYPE", `Duplicate type parameter '${tp}' in type '${td.name}'`, td.span);
+            }
+            seenTp.add(tp);
+          }
+        }
+        this.typeAliases.set(td.name, td);
       }
     }
     for (const td of this.ast.types) {
-      this.resolveNamedType(td.name, td.span);
+      if (td.typeParams && td.typeParams.length > 0) {
+        const prevScope = this.typeParamScope;
+        this.typeParamScope = new Map();
+        for (const tp of td.typeParams) {
+          this.typeParamScope.set(tp, T_JSON);
+        }
+        this.resolvingAliases.add(td.name);
+        this.resolveTypeAst(td.typeAst);
+        this.resolvingAliases.delete(td.name);
+        this.typeParamScope = prevScope;
+      } else {
+        this.resolveNamedType(td.name, td.span);
+      }
     }
 
     // 2. Register inputs
@@ -288,8 +361,34 @@ class Checker {
 
     // 5. Register function signatures
     for (const fn of allFns) {
-      if (this.fnSigs.has(fn.name)) {
+      if (this.fnSigs.has(fn.name) || this.genericFns.has(fn.name)) {
         this.err("E_DUPLICATE_FN", `Duplicate function '${fn.name}'`, fn.span);
+        continue;
+      }
+      if (fn.typeParams && fn.typeParams.length > 0) {
+        if (fn.name === "main") {
+          this.err("E_MAIN_SIGNATURE", "fn main cannot declare generic type parameters", fn.span);
+        }
+        const seenTp = new Set<string>();
+        for (const tp of fn.typeParams) {
+          if (seenTp.has(tp)) {
+            this.err("E_DUPLICATE_TYPE", `Duplicate type parameter '${tp}' in function '${fn.name}'`, fn.span);
+          }
+          seenTp.add(tp);
+        }
+        // Eagerly validate declared parameter and return type annotations with dummy type bindings
+        const prevScope = this.typeParamScope;
+        this.typeParamScope = new Map();
+        for (const tp of fn.typeParams) {
+          this.typeParamScope.set(tp, T_JSON);
+        }
+        for (const p of fn.params) {
+          const pt = this.resolveTypeAst(p.typeAst);
+          if (pt.kind === "void") this.err("E_INVALID_TYPE", `Parameter '${p.name}' cannot be void`, p.span);
+        }
+        this.resolveTypeAst(fn.retTypeAst);
+        this.typeParamScope = prevScope;
+        this.genericFns.set(fn.name, fn);
         continue;
       }
       const params = fn.params.map((p) => {
@@ -350,6 +449,9 @@ class Checker {
       checkedFunctions.push(this.checkSyntheticMain(syntheticMainBody));
     }
 
+    // Include all monomorphized generic function instances produced during checking
+    checkedFunctions.push(...this.checkedMonoFunctions);
+
     if (this.diagnostics.length > 0) {
       throw new SplCompileError(this.diagnostics);
     }
@@ -365,22 +467,75 @@ class Checker {
     };
   }
 
-  private resolveNamedType(name: string, span: Span): SplType {
-    const cached = this.resolvedAliases.get(name);
+  private resolveNamedType(name: string, span: Span, typeArgs?: TypeAst[]): SplType {
+    const decl = this.typeAliases.get(name);
+    if (!decl) {
+      if (typeArgs) {
+        for (const arg of typeArgs) this.resolveTypeAst(arg);
+      }
+      this.err("E_UNKNOWN_TYPE", `Unknown type '${name}'`, span);
+      return T_JSON;
+    }
+    const expectedArity = decl.typeParams?.length ?? 0;
+    const actualArity = typeArgs?.length ?? 0;
+    if (expectedArity !== actualArity) {
+      if (typeArgs) {
+        for (const arg of typeArgs) this.resolveTypeAst(arg);
+      }
+      if (expectedArity === 0) {
+        this.err(
+          "E_TYPE_ARITY",
+          `Type '${name}' is not generic and takes 0 type arguments, got ${actualArity}`,
+          span
+        );
+      } else {
+        this.err(
+          "E_TYPE_ARITY",
+          `Generic type '${name}' expects ${expectedArity} type argument(s), got ${actualArity}`,
+          span
+        );
+      }
+      return T_JSON;
+    }
+    if (expectedArity === 0) {
+      const cached = this.resolvedAliases.get(name);
+      if (cached) return cached;
+      if (this.resolvingAliases.has(name)) {
+        this.err("E_RECURSIVE_TYPE", `Recursive type alias '${name}' is forbidden in SPL v5`, span);
+        return T_JSON;
+      }
+      this.resolvingAliases.add(name);
+      const resolved = this.resolveTypeAst(decl.typeAst);
+      this.resolvingAliases.delete(name);
+      this.resolvedAliases.set(name, resolved);
+      return resolved;
+    }
+
+    const resolvedArgs = typeArgs!.map((arg) => {
+      const rt = this.resolveTypeAst(arg);
+      if (rt.kind === "void") {
+        this.err("E_INVALID_TYPE", `Generic type argument to '${name}' cannot be void`, arg.span);
+        return T_JSON;
+      }
+      return rt;
+    });
+    const cacheKey = `${name}<${resolvedArgs.map(canonicalTypeString).join(",")}>`;
+    const cached = this.resolvedAliases.get(cacheKey);
     if (cached) return cached;
     if (this.resolvingAliases.has(name)) {
       this.err("E_RECURSIVE_TYPE", `Recursive type alias '${name}' is forbidden in SPL v5`, span);
       return T_JSON;
     }
-    const ast = this.typeAliases.get(name);
-    if (!ast) {
-      this.err("E_UNKNOWN_TYPE", `Unknown type '${name}'`, span);
-      return T_JSON;
+    const prevScope = this.typeParamScope;
+    this.typeParamScope = new Map();
+    for (let i = 0; i < expectedArity; i++) {
+      this.typeParamScope.set(decl.typeParams![i], resolvedArgs[i]);
     }
     this.resolvingAliases.add(name);
-    const resolved = this.resolveTypeAst(ast);
+    const resolved = this.resolveTypeAst(decl.typeAst);
     this.resolvingAliases.delete(name);
-    this.resolvedAliases.set(name, resolved);
+    this.typeParamScope = prevScope;
+    this.resolvedAliases.set(cacheKey, resolved);
     return resolved;
   }
 
@@ -406,7 +561,13 @@ class Checker {
             return T_ERROR;
         }
       case "t_named":
-        return this.resolveNamedType(ast.name, ast.span);
+        if (this.typeParamScope.has(ast.name)) {
+          if (ast.typeArgs && ast.typeArgs.length > 0) {
+            this.err("E_TYPE_ARITY", `Type parameter '${ast.name}' does not accept type arguments`, ast.span);
+          }
+          return this.typeParamScope.get(ast.name)!;
+        }
+        return this.resolveNamedType(ast.name, ast.span, ast.typeArgs);
       case "t_str_lit":
         if (opts?.allowSingleStrLit) {
           return makeStrUnion([ast.value]);
@@ -533,9 +694,9 @@ class Checker {
     return scope;
   }
 
-  private checkFunction(fn: FnDecl, paramTypes: SplType[], retType: SplType): CheckedFunction {
+  private checkFunction(fn: FnDecl, paramTypes: SplType[], retType: SplType, catalogKey?: string): CheckedFunction {
     const prevCatalog = this.activeCatalog;
-    this.activeCatalog = this.fnCatalogs?.get(fn.name) ?? this.catalog;
+    this.activeCatalog = this.fnCatalogs?.get(catalogKey ?? fn.name) ?? this.catalog;
     this.currentFnCapabilities = new Set<string>();
     try {
       const modScope = this.createModuleScope();
@@ -700,9 +861,14 @@ class Checker {
         }
 
         let curType = binding.type;
+        let pathKey: string | null = stmt.target.root;
         const stepKinds: Array<"field" | "list_index" | "map_index"> = [];
         const stepTypes: SplType[] = [];
-        for (const seg of stmt.target.segments) {
+        for (let i = 0; i < stmt.target.segments.length; i++) {
+          const seg = stmt.target.segments[i];
+          if (pathKey !== null) {
+            curType = scope.lookupNarrowed(pathKey) ?? curType;
+          }
           if (seg.kind === "field") {
             stepKinds.push("field");
             if (curType.kind === "nullable") {
@@ -718,7 +884,8 @@ class Checker {
               this.err("E_UNKNOWN_FIELD", `Record has no field '${seg.name}'`, seg.span);
               break;
             }
-            curType = field.type;
+            curType = field.optional ? makeNullable(field.type) : field.type;
+            if (pathKey !== null) pathKey = `${pathKey}.${seg.name}`;
             stepTypes.push(curType);
           } else {
             const idxType = this.checkExpr(seg.index, scope);
@@ -733,6 +900,7 @@ class Checker {
                 this.err("E_TYPE_MISMATCH", "List index must be int", seg.index.span, "int", canonicalTypeString(idxType));
               }
               curType = curType.elem;
+              pathKey = null;
               stepTypes.push(curType);
             } else if (curType.kind === "map") {
               stepKinds.push("map_index");
@@ -740,6 +908,7 @@ class Checker {
                 this.err("E_TYPE_MISMATCH", "Map index must be string", seg.index.span, "string", canonicalTypeString(idxType));
               }
               curType = curType.value;
+              pathKey = null;
               stepTypes.push(curType);
             } else {
               stepKinds.push("list_index");
@@ -760,6 +929,13 @@ class Checker {
           );
         }
         this.stmtMeta.set(stmt, { assignRoot: binding, assignStepKinds: stepKinds, assignStepTypes: stepTypes });
+        // Invalidate any flow-sensitive narrowings affected by this mutation
+        let assignedKey = stmt.target.root;
+        for (const seg of stmt.target.segments) {
+          if (seg.kind === "field") assignedKey += `.${seg.name}`;
+          else break;
+        }
+        scope.invalidatePath(assignedKey);
         return false;
       }
 
@@ -769,21 +945,21 @@ class Checker {
           this.err("E_TYPE_MISMATCH", "if condition must be bool", stmt.cond.span, "bool", canonicalTypeString(condType));
         }
 
-        // §4.4 Flow-sensitive nullability & tagged-union discriminator narrowing (including `and` / `or` compounds)
+        // §4.4 Flow-sensitive field-path & mutable-safe nullability + tagged-union narrowing
         const thenNullNarrows = this.collectAndNotNullChecks(stmt.cond, scope);
         const elseNullNarrows = this.collectOrIsNullChecks(stmt.cond, scope);
         const tagNarrow = this.extractTagCheck(stmt.cond, scope);
         const thenScope = new Scope(scope);
         const elseScope = new Scope(scope);
         for (const n of thenNullNarrows) {
-          thenScope.narrowed.set(n.name, n.nonNullType);
+          thenScope.setNarrowed(n.name, n.nonNullType);
         }
         for (const n of elseNullNarrows) {
-          elseScope.narrowed.set(n.name, n.nonNullType);
+          elseScope.setNarrowed(n.name, n.nonNullType);
         }
         if (tagNarrow) {
-          if (tagNarrow.thenType) thenScope.narrowed.set(tagNarrow.name, tagNarrow.thenType);
-          if (tagNarrow.elseType) elseScope.narrowed.set(tagNarrow.name, tagNarrow.elseType);
+          if (tagNarrow.thenType) thenScope.setNarrowed(tagNarrow.name, tagNarrow.thenType, true);
+          if (tagNarrow.elseType) elseScope.setNarrowed(tagNarrow.name, tagNarrow.elseType, true);
         }
 
         const thenTerm = this.checkBlock(stmt.thenBlock, thenScope, false);
@@ -796,14 +972,26 @@ class Checker {
           }
         } else {
           if (thenTerm) {
-            // Early exit narrowing: `if x == null { return ...; }` or `if !ok or x == null { return ...; }`
+            // Early exit narrowing: `if x == null { return ...; }` or `if !ok or x.a == null { return ...; }`
             for (const n of elseNullNarrows) {
-              scope.narrowed.set(n.name, n.nonNullType);
+              scope.setNarrowed(n.name, n.nonNullType);
             }
           }
           if (tagNarrow && tagNarrow.elseType && thenTerm) {
-            scope.narrowed.set(tagNarrow.name, tagNarrow.elseType);
+            scope.setNarrowed(tagNarrow.name, tagNarrow.elseType, true);
           }
+        }
+
+        // Invalidate any mutable paths written in non-terminating branches
+        if (!thenTerm) {
+          scope.invalidatePaths(this.collectMutatedPathsInBlock(stmt.thenBlock));
+        }
+        if (stmt.elseBranch && !elseTerm) {
+          const elseMuts =
+            stmt.elseBranch.kind === "block"
+              ? this.collectMutatedPathsInBlock(stmt.elseBranch)
+              : this.collectMutatedPathsInStmt(stmt.elseBranch);
+          scope.invalidatePaths(elseMuts);
         }
 
         return thenTerm && elseTerm;
@@ -861,7 +1049,7 @@ class Checker {
           const caseScope = new Scope(scope);
           if (switchTagTarget && caseTags.length > 0) {
             const narrowed = this.narrowTaggedUnionByTags(switchTagTarget.union, caseTags);
-            if (narrowed) caseScope.narrowed.set(switchTagTarget.name, narrowed);
+            if (narrowed) caseScope.setNarrowed(switchTagTarget.name, narrowed, true);
           }
           const bodyTerm = this.checkBlock(c.body, caseScope, false);
           if (!bodyTerm) allCasesTerminate = false;
@@ -875,7 +1063,7 @@ class Checker {
               .flatMap((v) => v.tags)
               .filter((t) => !coveredTags.has(t));
             const narrowed = this.narrowTaggedUnionByTags(switchTagTarget.union, remaining);
-            if (narrowed) defaultScope.narrowed.set(switchTagTarget.name, narrowed);
+            if (narrowed) defaultScope.setNarrowed(switchTagTarget.name, narrowed, true);
           }
           defaultTerm = this.checkBlock(stmt.defaultBlock, defaultScope, false);
         }
@@ -900,24 +1088,38 @@ class Checker {
         }
 
         this.stmtMeta.set(stmt, { switchExhaustiveNoDefault: exhaustive && !stmt.defaultBlock });
+        for (const sc of stmt.cases) {
+          scope.invalidatePaths(this.collectMutatedPathsInBlock(sc.body));
+        }
+        if (stmt.defaultBlock) {
+          scope.invalidatePaths(this.collectMutatedPathsInBlock(stmt.defaultBlock));
+        }
         return exhaustive && allCasesTerminate && (stmt.defaultBlock ? defaultTerm : true);
       }
 
       case "while": {
-        const condType = this.checkExpr(stmt.cond, scope, T_BOOL);
+        const bodyMuts = this.collectMutatedPathsInBlock(stmt.body);
+        const loopScope = new Scope(scope);
+        loopScope.invalidatePaths(bodyMuts);
+        const condType = this.checkExpr(stmt.cond, loopScope, T_BOOL);
         if (condType.kind !== "bool") {
           this.err("E_TYPE_MISMATCH", "while condition must be bool", stmt.cond.span, "bool", canonicalTypeString(condType));
         }
         this.loopDepth++;
-        this.checkBlock(stmt.body, scope, true);
+        this.checkBlock(stmt.body, loopScope, true);
         this.loopDepth--;
+        scope.invalidatePaths(bodyMuts);
         return false;
       }
 
       case "loop": {
+        const bodyMuts = this.collectMutatedPathsInBlock(stmt.body);
+        const loopScope = new Scope(scope);
+        loopScope.invalidatePaths(bodyMuts);
         this.loopDepth++;
-        this.checkBlock(stmt.body, scope, true);
+        this.checkBlock(stmt.body, loopScope, true);
         this.loopDepth--;
+        scope.invalidatePaths(bodyMuts);
         // An unconditional loop without a `break` targeting it never falls through
         return !this.blockHasDirectBreak(stmt.body);
       }
@@ -935,21 +1137,29 @@ class Checker {
         const forItemSlot = this.allocLocalSlot(elemType);
         this.stmtMeta.set(stmt, { forListSlot, forIndexSlot, forItemSlot });
 
+        const bodyMuts = this.collectMutatedPathsInBlock(stmt.body);
         const bodyScope = new Scope(scope);
+        bodyScope.invalidatePaths(bodyMuts);
         bodyScope.vars.set(stmt.itemName, { kind: "local", slot: forItemSlot, mutable: false, type: elemType });
         this.loopDepth++;
         this.checkBlock(stmt.body, bodyScope, false);
         this.loopDepth--;
+        scope.invalidatePaths(bodyMuts);
         return false;
       }
 
       case "try": {
+        const tryMuts = this.collectMutatedPathsInBlock(stmt.tryBlock);
+        const catchMuts = this.collectMutatedPathsInBlock(stmt.catchBlock);
         const tryTerm = this.checkBlock(stmt.tryBlock, scope, true);
         const catchSlot = this.allocLocalSlot(T_ERROR);
         this.stmtMeta.set(stmt, { catchSlot });
         const catchScope = new Scope(scope);
+        catchScope.invalidatePaths(tryMuts);
         catchScope.vars.set(stmt.errName, { kind: "local", slot: catchSlot, mutable: false, type: T_ERROR });
         const catchTerm = this.checkBlock(stmt.catchBlock, catchScope, false);
+        if (!tryTerm) scope.invalidatePaths(tryMuts);
+        if (!catchTerm) scope.invalidatePaths(catchMuts);
         return tryTerm && catchTerm;
       }
 
@@ -1067,26 +1277,118 @@ class Checker {
     }
   }
 
+  private collectMutatedPathsInBlock(block: BlockStmt, out = new Set<string>()): Set<string> {
+    for (const s of block.stmts) this.collectMutatedPathsInStmt(s, out);
+    return out;
+  }
+
+  private collectMutatedPathsInStmt(stmt: Stmt, out = new Set<string>()): Set<string> {
+    switch (stmt.kind) {
+      case "assign": {
+        let key = stmt.target.root;
+        for (const seg of stmt.target.segments) {
+          if (seg.kind === "field") key += `.${seg.name}`;
+          else break;
+        }
+        out.add(key);
+        return out;
+      }
+      case "if":
+        this.collectMutatedPathsInBlock(stmt.thenBlock, out);
+        if (stmt.elseBranch) {
+          if (stmt.elseBranch.kind === "block") this.collectMutatedPathsInBlock(stmt.elseBranch, out);
+          else this.collectMutatedPathsInStmt(stmt.elseBranch, out);
+        }
+        return out;
+      case "switch":
+        for (const sc of stmt.cases) this.collectMutatedPathsInBlock(sc.body, out);
+        if (stmt.defaultBlock) this.collectMutatedPathsInBlock(stmt.defaultBlock, out);
+        return out;
+      case "while":
+      case "loop":
+      case "for":
+        return this.collectMutatedPathsInBlock(stmt.body, out);
+      case "try":
+        this.collectMutatedPathsInBlock(stmt.tryBlock, out);
+        this.collectMutatedPathsInBlock(stmt.catchBlock, out);
+        return out;
+      default:
+        return out;
+    }
+  }
+
+  private extractFieldPath(expr: Expr): { root: string; segments: string[]; key: string } | null {
+    const segments: string[] = [];
+    let cur: Expr = expr;
+    while (cur.kind === "prop_access" && !cur.optional) {
+      segments.push(cur.property);
+      cur = cur.object;
+    }
+    if (cur.kind !== "var_ref") return null;
+    segments.reverse();
+    const key = segments.length > 0 ? `${cur.name}.${segments.join(".")}` : cur.name;
+    return { root: cur.name, segments, key };
+  }
+
+  private resolveFieldPathType(
+    path: { root: string; segments: string[]; key: string },
+    scope: Scope
+  ): SplType | null {
+    const binding = scope.lookup(path.root);
+    if (!binding || binding.kind === "state") return null;
+    let cur: SplType = scope.lookupNarrowed(path.root) ?? binding.type;
+    let prefix = path.root;
+    for (const seg of path.segments) {
+      prefix += `.${seg}`;
+      const narrowed = scope.lookupNarrowed(prefix);
+      if (narrowed) {
+        cur = narrowed;
+        continue;
+      }
+      if (cur.kind === "error") {
+        cur = T_ERROR_RECORD;
+      }
+      if (cur.kind === "record") {
+        const f = cur.fields.find((x) => x.name === seg);
+        if (!f) return null;
+        cur = f.optional ? makeNullable(f.type) : f.type;
+      } else if (cur.kind === "tagged_union") {
+        if (seg === cur.tagField) {
+          cur = makeStrUnion(cur.variants.flatMap((v) => v.tags));
+        } else {
+          const fts: SplType[] = [];
+          for (const v of cur.variants) {
+            const f = v.record.fields.find((x) => x.name === seg);
+            if (!f) return null;
+            fts.push(f.optional ? makeNullable(f.type) : f.type);
+          }
+          if (!fts.every((ft) => typesEqual(ft, fts[0]))) return null;
+          cur = fts[0];
+        }
+      } else {
+        return null;
+      }
+    }
+    return cur;
+  }
+
   private extractNullCheck(
     cond: Expr,
     scope: Scope
   ): { name: string; nonNullType: SplType; isNotNull: boolean } | null {
     if (cond.kind !== "binary" || (cond.op !== "!=" && cond.op !== "==")) return null;
-    let varExpr: Extract<Expr, { kind: "var_ref" }> | null = null;
-    if (cond.left.kind === "var_ref" && cond.right.kind === "lit_null") varExpr = cond.left;
-    else if (cond.right.kind === "var_ref" && cond.left.kind === "lit_null") varExpr = cond.right;
-    if (!varExpr) return null;
+    let pathExpr: Expr | null = null;
+    if (cond.right.kind === "lit_null") pathExpr = cond.left;
+    else if (cond.left.kind === "lit_null") pathExpr = cond.right;
+    if (!pathExpr) return null;
 
-    const binding = scope.lookup(varExpr.name);
-    if (!binding) return null;
-    // Narrowing only applies to immutable locals/params/inputs (§4.4)
-    if (binding.kind === "state") return null;
-    if (binding.kind === "local" && binding.mutable) return null;
+    const path = this.extractFieldPath(pathExpr);
+    if (!path) return null;
 
-    const curType = scope.lookupNarrowed(varExpr.name) ?? binding.type;
-    if (curType.kind !== "nullable") return null;
+    const curType = this.resolveFieldPathType(path, scope);
+    if (!curType || curType.kind !== "nullable") return null;
     return {
-      name: varExpr.name,
+      name: path.key,
       nonNullType: curType.inner,
       isNotNull: cond.op === "!=",
     };
@@ -1103,8 +1405,13 @@ class Checker {
       return out;
     }
     if (cond.kind === "binary" && cond.op === "&&") {
-      out.push(...this.collectAndNotNullChecks(cond.left, scope));
-      out.push(...this.collectAndNotNullChecks(cond.right, scope));
+      const leftNarrows = this.collectAndNotNullChecks(cond.left, scope);
+      out.push(...leftNarrows);
+      const rhsScope = new Scope(scope);
+      for (const n of leftNarrows) rhsScope.setNarrowed(n.name, n.nonNullType);
+      const leftTag = this.extractTagCheck(cond.left, scope);
+      if (leftTag?.thenType) rhsScope.setNarrowed(leftTag.name, leftTag.thenType, true);
+      out.push(...this.collectAndNotNullChecks(cond.right, rhsScope));
     }
     return out;
   }
@@ -1120,8 +1427,13 @@ class Checker {
       return out;
     }
     if (cond.kind === "binary" && cond.op === "||") {
-      out.push(...this.collectOrIsNullChecks(cond.left, scope));
-      out.push(...this.collectOrIsNullChecks(cond.right, scope));
+      const leftNarrows = this.collectOrIsNullChecks(cond.left, scope);
+      out.push(...leftNarrows);
+      const rhsScope = new Scope(scope);
+      for (const n of leftNarrows) rhsScope.setNarrowed(n.name, n.nonNullType);
+      const leftTag = this.extractTagCheck(cond.left, scope);
+      if (leftTag?.elseType) rhsScope.setNarrowed(leftTag.name, leftTag.elseType, true);
+      out.push(...this.collectOrIsNullChecks(cond.right, rhsScope));
     }
     return out;
   }
@@ -1141,13 +1453,12 @@ class Checker {
     disc: Expr,
     scope: Scope
   ): { name: string; union: Extract<SplType, { kind: "tagged_union" }> } | null {
-    if (disc.kind !== "prop_access" || disc.optional || disc.object.kind !== "var_ref") return null;
-    const varName = disc.object.name;
-    const binding = scope.lookup(varName);
-    if (!binding || binding.kind === "state" || (binding.kind === "local" && binding.mutable)) return null;
-    const curType = scope.lookupNarrowed(varName) ?? binding.type;
-    if (curType.kind !== "tagged_union" || curType.tagField !== disc.property) return null;
-    return { name: varName, union: curType };
+    if (disc.kind !== "prop_access" || disc.optional) return null;
+    const objPath = this.extractFieldPath(disc.object);
+    if (!objPath) return null;
+    const curType = this.resolveFieldPathType(objPath, scope);
+    if (!curType || curType.kind !== "tagged_union" || curType.tagField !== disc.property) return null;
+    return { name: objPath.key, union: curType };
   }
 
   private extractTagCheck(
@@ -1553,16 +1864,16 @@ class Checker {
             const tagNarrow = this.extractTagCheck(expr.left, scope);
             if (narrows.length > 0 || tagNarrow?.thenType) {
               rhsScope = new Scope(scope);
-              for (const n of narrows) rhsScope.narrowed.set(n.name, n.nonNullType);
-              if (tagNarrow?.thenType) rhsScope.narrowed.set(tagNarrow.name, tagNarrow.thenType);
+              for (const n of narrows) rhsScope.setNarrowed(n.name, n.nonNullType);
+              if (tagNarrow?.thenType) rhsScope.setNarrowed(tagNarrow.name, tagNarrow.thenType, true);
             }
           } else {
             const narrows = this.collectOrIsNullChecks(expr.left, scope);
             const tagNarrow = this.extractTagCheck(expr.left, scope);
             if (narrows.length > 0 || tagNarrow?.elseType) {
               rhsScope = new Scope(scope);
-              for (const n of narrows) rhsScope.narrowed.set(n.name, n.nonNullType);
-              if (tagNarrow?.elseType) rhsScope.narrowed.set(tagNarrow.name, tagNarrow.elseType);
+              for (const n of narrows) rhsScope.setNarrowed(n.name, n.nonNullType);
+              if (tagNarrow?.elseType) rhsScope.setNarrowed(tagNarrow.name, tagNarrow.elseType, true);
             }
           }
           const rt = this.checkExpr(expr.right, rhsScope, T_BOOL);
@@ -1760,7 +2071,10 @@ class Checker {
           this.err("E_NULLABLE_ACCESS", `Cannot access '.${expr.property}' on nullable type '${canonicalTypeString(objType)}'; use '?.' or narrow with != null`, expr.span);
           return finish(T_JSON);
         }
-        return finish(this.lookupFieldType(objType, expr.property, expr.span));
+        const fieldType = this.lookupFieldType(objType, expr.property, expr.span);
+        const path = this.extractFieldPath(expr);
+        const narrowed = path ? scope.lookupNarrowed(path.key) : undefined;
+        return finish(narrowed ?? fieldType);
       }
 
       case "index_access": {
@@ -1780,7 +2094,7 @@ class Checker {
       }
 
       case "call": {
-        return this.checkCallExpr(expr, scope, finish);
+        return this.checkCallExpr(expr, scope, finish, expected);
       }
 
       case "eff_ask": {
@@ -2244,7 +2558,8 @@ class Checker {
   private checkCallExpr(
     expr: Extract<Expr, { kind: "call" }>,
     scope: Scope,
-    finish: (type: SplType, extra?: Partial<ExprMeta>) => SplType
+    finish: (type: SplType, extra?: Partial<ExprMeta>) => SplType,
+    expected?: SplType
   ): SplType {
     // 1. Namespaced pure built-in: str.*, list.*, map.*, math.*, json.*
     if (
@@ -2255,27 +2570,51 @@ class Checker {
       !scope.lookup(expr.callee.object.name)
     ) {
       const id = `${expr.callee.object.name}.${expr.callee.property}`;
+      if (expr.typeArgs && expr.typeArgs.length > 0) {
+        this.err(
+          "E_TYPE_ARITY",
+          `Built-in '${id}' does not accept explicit type arguments`,
+          expr.span
+        );
+      }
       return this.checkBuiltinCall(id, expr.args, expr.span, scope, finish);
     }
 
     // 2. Top-level built-in `len(...)` / `log(...)` or top-level SPL function
     if (expr.callee.kind === "var_ref") {
       const name = expr.callee.name;
-      if (name === "len" && !scope.lookup("len") && !this.fnSigs.has("len")) {
+      if (name === "len" && !scope.lookup("len") && !this.fnSigs.has("len") && !this.genericFns.has("len")) {
+        if (expr.typeArgs && expr.typeArgs.length > 0) {
+          this.err("E_TYPE_ARITY", "Built-in 'len' does not accept explicit type arguments", expr.span);
+        }
         return this.checkBuiltinCall("len", expr.args, expr.span, scope, finish);
       }
-      if (name === "log" && !scope.lookup("log") && !this.fnSigs.has("log")) {
+      if (name === "log" && !scope.lookup("log") && !this.fnSigs.has("log") && !this.genericFns.has("log")) {
+        if (expr.typeArgs && expr.typeArgs.length > 0) {
+          this.err("E_TYPE_ARITY", "Built-in 'log' does not accept explicit type arguments", expr.span);
+        }
         return this.checkBuiltinCall("log", expr.args, expr.span, scope, finish);
       }
       if (EFFECT_NS.has(name)) {
         this.err("E_PARSE_EFFECT", `'${name}' is a reserved effect namespace`, expr.callee.span);
         return finish(T_JSON);
       }
+      const genDecl = this.genericFns.get(name);
+      if (genDecl) {
+        return this.checkGenericCallExpr(genDecl, expr, scope, finish, expected);
+      }
       const sig = this.fnSigs.get(name);
       if (!sig) {
         this.err("E_UNKNOWN_FN", `Unknown function '${name}'`, expr.callee.span);
         for (const a of expr.args) this.checkExpr(a, scope);
         return finish(T_JSON);
+      }
+      if (expr.typeArgs && expr.typeArgs.length > 0) {
+        this.err(
+          "E_TYPE_ARITY",
+          `Function '${name}' is not generic and takes 0 type arguments, got ${expr.typeArgs.length}`,
+          expr.span
+        );
       }
       if (this.pureMode) {
         this.err("E_IMPURE_INIT", `Cannot call user function '${name}' in state/input initializer`, expr.span);
@@ -2315,6 +2654,405 @@ class Checker {
     this.err("E_NOT_CALLABLE", "Only top-level named functions and built-ins are callable in SPL v5", expr.callee.span);
     for (const a of expr.args) this.checkExpr(a, scope);
     return finish(T_JSON);
+  }
+
+  private substituteTypeAst(ast: TypeAst, subs: Map<string, TypeAst>): TypeAst {
+    switch (ast.kind) {
+      case "t_prim":
+      case "t_str_lit":
+        return ast;
+      case "t_named": {
+        if (!ast.typeArgs?.length && subs.has(ast.name)) {
+          return subs.get(ast.name)!;
+        }
+        return ast.typeArgs
+          ? { ...ast, typeArgs: ast.typeArgs.map((a) => this.substituteTypeAst(a, subs)) }
+          : ast;
+      }
+      case "t_list":
+        return { ...ast, elem: this.substituteTypeAst(ast.elem, subs) };
+      case "t_map":
+        return { ...ast, value: this.substituteTypeAst(ast.value, subs) };
+      case "t_nullable":
+        return { ...ast, inner: this.substituteTypeAst(ast.inner, subs) };
+      case "t_record":
+        return {
+          ...ast,
+          fields: ast.fields.map((f) => ({ ...f, type: this.substituteTypeAst(f.type, subs) })),
+        };
+      case "t_union":
+        return { ...ast, members: ast.members.map((m) => this.substituteTypeAst(m, subs)) };
+    }
+  }
+
+  private collectReferencedTypeParams(ast: TypeAst, typeParamSet: Set<string>, out = new Set<string>()): Set<string> {
+    switch (ast.kind) {
+      case "t_prim":
+      case "t_str_lit":
+        return out;
+      case "t_named":
+        if (!ast.typeArgs?.length && typeParamSet.has(ast.name)) {
+          out.add(ast.name);
+        } else if (ast.typeArgs) {
+          for (const a of ast.typeArgs) this.collectReferencedTypeParams(a, typeParamSet, out);
+        }
+        return out;
+      case "t_list":
+        return this.collectReferencedTypeParams(ast.elem, typeParamSet, out);
+      case "t_map":
+        return this.collectReferencedTypeParams(ast.value, typeParamSet, out);
+      case "t_nullable":
+        return this.collectReferencedTypeParams(ast.inner, typeParamSet, out);
+      case "t_record":
+        for (const f of ast.fields) this.collectReferencedTypeParams(f.type, typeParamSet, out);
+        return out;
+      case "t_union":
+        for (const m of ast.members) this.collectReferencedTypeParams(m, typeParamSet, out);
+        return out;
+    }
+  }
+
+  private bindInferredTypeParam(name: string, actual: SplType, inferred: Map<string, SplType>): void {
+    const prev = inferred.get(name);
+    if (!prev) {
+      inferred.set(name, actual);
+      return;
+    }
+    if (typesEqual(prev, actual)) return;
+    if (prev.kind === "null" && actual.kind !== "void") {
+      inferred.set(name, makeNullable(actual));
+    } else if (actual.kind === "null" && prev.kind !== "void") {
+      inferred.set(name, makeNullable(prev));
+    } else if (isAssignable(actual, prev)) {
+      return;
+    } else if (isAssignable(prev, actual)) {
+      inferred.set(name, actual);
+    }
+  }
+
+  private unifyTypeAst(
+    pattern: TypeAst,
+    actual: SplType,
+    typeParamSet: Set<string>,
+    inferred: Map<string, SplType>,
+    depth = 0
+  ): void {
+    if (depth > 16) return;
+    switch (pattern.kind) {
+      case "t_prim":
+      case "t_str_lit":
+        return;
+      case "t_named": {
+        if (!pattern.typeArgs?.length && typeParamSet.has(pattern.name)) {
+          this.bindInferredTypeParam(pattern.name, actual, inferred);
+          return;
+        }
+        const aliasDecl = this.typeAliases.get(pattern.name);
+        if (!aliasDecl) return;
+        const expectedArity = aliasDecl.typeParams?.length ?? 0;
+        const actualArity = pattern.typeArgs?.length ?? 0;
+        if (expectedArity !== actualArity) return;
+        if (expectedArity === 0) {
+          this.unifyTypeAst(aliasDecl.typeAst, actual, typeParamSet, inferred, depth + 1);
+          return;
+        }
+        const subs = new Map<string, TypeAst>();
+        for (let i = 0; i < expectedArity; i++) {
+          subs.set(aliasDecl.typeParams![i], pattern.typeArgs![i]);
+        }
+        const expanded = this.substituteTypeAst(aliasDecl.typeAst, subs);
+        this.unifyTypeAst(expanded, actual, typeParamSet, inferred, depth + 1);
+        return;
+      }
+      case "t_list":
+        if (actual.kind === "list") {
+          this.unifyTypeAst(pattern.elem, actual.elem, typeParamSet, inferred, depth + 1);
+        }
+        return;
+      case "t_map":
+        if (actual.kind === "map") {
+          this.unifyTypeAst(pattern.value, actual.value, typeParamSet, inferred, depth + 1);
+        }
+        return;
+      case "t_nullable":
+        if (actual.kind === "null") return;
+        if (actual.kind === "nullable") {
+          this.unifyTypeAst(pattern.inner, actual.inner, typeParamSet, inferred, depth + 1);
+        } else {
+          this.unifyTypeAst(pattern.inner, actual, typeParamSet, inferred, depth + 1);
+        }
+        return;
+      case "t_record":
+        if (actual.kind === "record") {
+          for (const pf of pattern.fields) {
+            const af = actual.fields.find((x) => x.name === pf.name);
+            if (!af) continue;
+            this.unifyTypeAst(pf.type, af.type, typeParamSet, inferred, depth + 1);
+          }
+        }
+        return;
+      case "t_union": {
+        const nonNullMembers = pattern.members.filter((m) => !(m.kind === "t_prim" && m.name === "null"));
+        const hasNull = nonNullMembers.length < pattern.members.length;
+        if (hasNull && nonNullMembers.length === 1) {
+          if (actual.kind === "null") return;
+          const inner = actual.kind === "nullable" ? actual.inner : actual;
+          this.unifyTypeAst(nonNullMembers[0], inner, typeParamSet, inferred, depth + 1);
+        }
+        return;
+      }
+    }
+  }
+
+  private instantiateGenericFunction(
+    decl: FnDecl,
+    resolvedTypeArgs: SplType[],
+    callSpan: Span
+  ): { mangledName: string; params: SplType[]; retType: SplType; isAsync: boolean } {
+    const cacheKey = `${decl.name}<${resolvedTypeArgs.map(canonicalTypeString).join(",")}>`;
+    const cached = this.monoFns.get(cacheKey);
+    if (cached) return cached;
+
+    if (this.monoDepth >= 32) {
+      this.err(
+        "E_RECURSIVE_GENERIC",
+        `Generic instantiation depth limit exceeded while instantiating '${cacheKey}'`,
+        callSpan
+      );
+      return {
+        mangledName: decl.name,
+        params: decl.params.map(() => T_JSON),
+        retType: T_JSON,
+        isAsync: Boolean(decl.isAsync),
+      };
+    }
+
+    const mangledName = `${decl.name}__mono__${this.monoCounter++}`;
+
+    // Save full checker context before monomorphizing body
+    const prevTypeParamScope = this.typeParamScope;
+    const prevRetType = this.currentFnRetType;
+    const prevIsAsync = this.currentFnIsAsync;
+    const prevInAwait = this.inAwaitExpr;
+    const prevLocalTypes = this.currentLocalTypes;
+    const prevLoopDepth = this.loopDepth;
+    const prevPureMode = this.pureMode;
+    const prevFnCaps = this.currentFnCapabilities;
+    const prevSyntheticCollector = this.syntheticReturnCollector;
+    const prevActiveCatalog = this.activeCatalog;
+
+    this.monoDepth++;
+    try {
+      const monoTypeScope = new Map<string, SplType>();
+      const typeParams = decl.typeParams ?? [];
+      for (let i = 0; i < typeParams.length; i++) {
+        monoTypeScope.set(typeParams[i], resolvedTypeArgs[i] ?? T_JSON);
+      }
+      this.typeParamScope = monoTypeScope;
+      this.pureMode = false;
+      this.syntheticReturnCollector = null;
+
+      const concreteParams = decl.params.map((p) => {
+        const pt = this.resolveTypeAst(p.typeAst);
+        if (pt.kind === "void") {
+          this.err("E_INVALID_TYPE", `Parameter '${p.name}' in '${cacheKey}' cannot be void`, p.span);
+        }
+        return pt;
+      });
+      const concreteRet = this.resolveTypeAst(decl.retTypeAst);
+
+      const entry = {
+        mangledName,
+        params: concreteParams,
+        retType: concreteRet,
+        isAsync: Boolean(decl.isAsync),
+      };
+      // Register BEFORE checking body so recursive generic functions terminate
+      this.monoFns.set(cacheKey, entry);
+
+      const clonedFn: FnDecl = {
+        ...decl,
+        name: mangledName,
+        isPub: false,
+        typeParams: undefined,
+        body: deepCloneAst(decl.body),
+      };
+      const checked = this.checkFunction(clonedFn, concreteParams, concreteRet, decl.name);
+      this.checkedMonoFunctions.push(checked);
+      return entry;
+    } finally {
+      this.monoDepth--;
+      this.typeParamScope = prevTypeParamScope;
+      this.currentFnRetType = prevRetType;
+      this.currentFnIsAsync = prevIsAsync;
+      this.inAwaitExpr = prevInAwait;
+      this.currentLocalTypes = prevLocalTypes;
+      this.loopDepth = prevLoopDepth;
+      this.pureMode = prevPureMode;
+      this.currentFnCapabilities = prevFnCaps;
+      this.syntheticReturnCollector = prevSyntheticCollector;
+      this.activeCatalog = prevActiveCatalog;
+    }
+  }
+
+  private checkGenericCallExpr(
+    decl: FnDecl,
+    expr: Extract<Expr, { kind: "call" }>,
+    scope: Scope,
+    finish: (type: SplType, extra?: Partial<ExprMeta>) => SplType,
+    expected?: SplType
+  ): SplType {
+    const name = decl.name;
+    const typeParams = decl.typeParams ?? [];
+
+    if (this.pureMode) {
+      this.err("E_IMPURE_INIT", `Cannot call user function '${name}' in state/input initializer`, expr.span);
+    }
+    if (decl.isAsync) {
+      if (!this.currentFnIsAsync) {
+        this.err(
+          "E_ASYNC_CALL_IN_SYNC",
+          `Cannot call async function '${name}' from a non-async function; declare the caller as 'async fn' and use 'await'`,
+          expr.span
+        );
+      } else if (!this.inAwaitExpr) {
+        this.err("E_MISSING_AWAIT", `Async function '${name}' must be called with 'await'`, expr.span);
+      }
+    }
+    if (expr.args.length !== decl.params.length) {
+      this.err(
+        "E_ARITY",
+        `Function '${name}' expects ${decl.params.length} argument(s), got ${expr.args.length}`,
+        expr.span
+      );
+    }
+
+    // Explicit type arguments: foo[Int, Str](...)
+    if (expr.typeArgs && expr.typeArgs.length > 0) {
+      if (expr.typeArgs.length !== typeParams.length) {
+        this.err(
+          "E_TYPE_ARITY",
+          `Generic function '${name}' expects ${typeParams.length} type argument(s), got ${expr.typeArgs.length}`,
+          expr.span
+        );
+      }
+      const resolvedTypeArgs = typeParams.map((_, idx) => {
+        const argAst = expr.typeArgs![idx];
+        if (!argAst) return T_JSON;
+        const rt = this.resolveTypeAst(argAst);
+        if (rt.kind === "void") {
+          this.err("E_INVALID_TYPE", `Generic type argument to '${name}' cannot be void`, argAst.span);
+          return T_JSON;
+        }
+        return rt;
+      });
+      // Still resolve any excess type args for diagnostics
+      for (let i = typeParams.length; i < expr.typeArgs.length; i++) {
+        this.resolveTypeAst(expr.typeArgs[i]);
+      }
+
+      const mono = this.instantiateGenericFunction(decl, resolvedTypeArgs, expr.span);
+      for (let i = 0; i < expr.args.length; i++) {
+        const expT = mono.params[i];
+        const argT = this.checkExpr(expr.args[i], scope, expT);
+        if (expT && !this.isExprAssignable(expr.args[i], argT, expT)) {
+          this.err(
+            "E_TYPE_MISMATCH",
+            `Argument ${i} to '${name}' expected '${canonicalTypeString(expT)}', got '${canonicalTypeString(argT)}'`,
+            expr.args[i].span
+          );
+        }
+      }
+      return finish(mono.retType, { fnName: mono.mangledName });
+    }
+
+    // Inferred type arguments from call arguments and expected return type
+    const typeParamSet = new Set(typeParams);
+    const expectedHints = new Map<string, SplType>();
+    if (expected) {
+      this.unifyTypeAst(decl.retTypeAst, expected, typeParamSet, expectedHints);
+    }
+    const inferred = new Map<string, SplType>();
+
+    const resolveParamHint = (paramTypeAst: TypeAst): SplType | undefined => {
+      const needed = this.collectReferencedTypeParams(paramTypeAst, typeParamSet);
+      for (const tp of needed) {
+        if (!inferred.has(tp) && !expectedHints.has(tp)) return undefined;
+      }
+      const prevScope = this.typeParamScope;
+      const merged = new Map(prevScope);
+      for (const [k, v] of expectedHints) merged.set(k, v);
+      for (const [k, v] of inferred) merged.set(k, v);
+      this.typeParamScope = merged;
+      try {
+        return this.resolveTypeAst(paramTypeAst);
+      } finally {
+        this.typeParamScope = prevScope;
+      }
+    };
+
+    const isDeferredArg = (arg: Expr): boolean =>
+      (arg.kind === "list_lit" && arg.items.length === 0) ||
+      (arg.kind === "lambda" && arg.params.some((p) => !p.typeAst));
+
+    const argTypes: SplType[] = new Array(expr.args.length);
+
+    // Pass 1: check non-deferred arguments to infer type params
+    for (let i = 0; i < expr.args.length; i++) {
+      if (isDeferredArg(expr.args[i])) continue;
+      const hint = i < decl.params.length ? resolveParamHint(decl.params[i].typeAst) : undefined;
+      argTypes[i] = this.checkExpr(expr.args[i], scope, hint);
+      if (i < decl.params.length) {
+        this.unifyTypeAst(decl.params[i].typeAst, argTypes[i], typeParamSet, inferred);
+      }
+    }
+
+    // Pass 2: check deferred arguments (empty lists / untyped lambdas) with newly inferred hints
+    for (let i = 0; i < expr.args.length; i++) {
+      if (!isDeferredArg(expr.args[i])) continue;
+      const hint = i < decl.params.length ? resolveParamHint(decl.params[i].typeAst) : undefined;
+      argTypes[i] = this.checkExpr(expr.args[i], scope, hint);
+      if (i < decl.params.length) {
+        this.unifyTypeAst(decl.params[i].typeAst, argTypes[i], typeParamSet, inferred);
+      }
+    }
+
+    // Fill any remaining type params from expected return type hints
+    const resolvedTypeArgs: SplType[] = [];
+    for (const tp of typeParams) {
+      const bound = inferred.get(tp) ?? expectedHints.get(tp);
+      if (!bound) {
+        this.err(
+          "E_TYPE_INFERENCE",
+          `Cannot infer type parameter '${tp}' for call to '${name}'; pass explicit type arguments '${name}[...]'`,
+          expr.span
+        );
+        resolvedTypeArgs.push(T_JSON);
+      } else if (bound.kind === "void") {
+        this.err(
+          "E_INVALID_TYPE",
+          `Inferred type parameter '${tp}' for call to '${name}' cannot be void`,
+          expr.span
+        );
+        resolvedTypeArgs.push(T_JSON);
+      } else {
+        resolvedTypeArgs.push(bound);
+      }
+    }
+
+    const mono = this.instantiateGenericFunction(decl, resolvedTypeArgs, expr.span);
+    for (let i = 0; i < expr.args.length; i++) {
+      const expT = mono.params[i];
+      const argT = argTypes[i];
+      if (expT && !this.isExprAssignable(expr.args[i], argT, expT)) {
+        this.err(
+          "E_TYPE_MISMATCH",
+          `Argument ${i} to '${name}' expected '${canonicalTypeString(expT)}', got '${canonicalTypeString(argT)}'`,
+          expr.args[i].span
+        );
+      }
+    }
+    return finish(mono.retType, { fnName: mono.mangledName });
   }
 
   private checkBuiltinCall(

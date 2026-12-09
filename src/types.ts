@@ -869,7 +869,7 @@ export function validateValueAgainstJsonSchema(
 
 export type TypeAst =
   | { kind: "t_prim"; name: "null" | "bool" | "int" | "float" | "string" | "json" | "void" | "Error"; span: Span }
-  | { kind: "t_named"; name: string; span: Span }
+  | { kind: "t_named"; name: string; typeArgs?: TypeAst[]; span: Span }
   | { kind: "t_str_lit"; value: string; span: Span }
   | { kind: "t_list"; elem: TypeAst; span: Span }
   | { kind: "t_map"; value: TypeAst; span: Span }
@@ -890,6 +890,7 @@ export interface TypeDecl {
   kind: "type_decl";
   name: string;
   nameSpan?: Span;
+  typeParams?: string[];
   isPub?: boolean;
   typeAst: TypeAst;
   span: Span;
@@ -921,6 +922,7 @@ export interface FnDecl {
   kind: "fn_decl";
   name: string;
   nameSpan?: Span;
+  typeParams?: string[];
   isPub?: boolean;
   isAsync?: boolean;
   params: FnParam[];
@@ -1042,7 +1044,7 @@ export type Expr =
   | { kind: "try_opt"; expr: Expr; span: Span }
   | { kind: "prop_access"; object: Expr; property: string; optional: boolean; span: Span }
   | { kind: "index_access"; object: Expr; index: Expr; optional: boolean; span: Span }
-  | { kind: "call"; callee: Expr; args: Expr[]; span: Span }
+  | { kind: "call"; callee: Expr; typeArgs?: TypeAst[]; args: Expr[]; span: Span }
   | { kind: "eff_ask"; typeAst: TypeAst; args: Expr[]; span: Span }
   | { kind: "eff_decide"; args: Expr[]; span: Span }
   | { kind: "eff_web_search"; args: Expr[]; span: Span }

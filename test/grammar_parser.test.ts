@@ -194,8 +194,10 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
     assert.ok(fileGrammar.includes('bin_expr: unary_expr (BIN_OP unary_expr)*'));
     assert.ok(fileGrammar.includes('BIN_OP:') && fileGrammar.includes('"..="') && fileGrammar.includes('".."'));
     assert.ok(fileGrammar.includes('"loop" block'));
-    assert.ok(fileGrammar.includes('fn_decl: "pub"? "async"? "fn" ident "(" param_list? ")" "->" type_expr block'));
-    assert.ok(fileGrammar.includes('type_decl: "pub"? "type" type_ident "=" type_expr ";"'));
+    assert.ok(fileGrammar.includes('fn_decl: "pub"? "async"? "fn" ident type_param_list? "(" param_list? ")" "->" type_expr block'));
+    assert.ok(fileGrammar.includes('type_decl: "pub"? "type" type_ident type_param_list? "=" type_expr ";"'));
+    assert.ok(fileGrammar.includes('type_param_list: "[" type_ident ("," type_ident)* "]"'));
+    assert.ok(fileGrammar.includes('type_arg_list: "[" type_expr ("," type_expr)* "]"'));
     assert.ok(fileGrammar.includes("use_decl:"));
     assert.ok(fileGrammar.includes('unary_expr: ("await" | "try" "?" | UNARY_OP) unary_expr'));
     assert.ok(fileGrammar.includes('record_lit: "#{" record_entry_list? "}"'));

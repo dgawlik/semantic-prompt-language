@@ -1,0 +1,54 @@
+// Rank-1 generic type aliases & monomorphized generic functions
+
+type ApiResult[T] = { ok: Bool, data?: T };
+type Pair[A, B]   = { first: A, second: B };
+type User         = { id: Int, name: Str };
+
+fn first[T](xs: List[T]) -> T? {
+  if len(xs) == 0 {
+    return null;
+  }
+  return xs[0];
+}
+
+fn unwrap_or[T](val: T?, fallback: T) -> T {
+  if val != null {
+    return val;
+  }
+  return fallback;
+}
+
+fn make_pair[A, B](a: A, b: B) -> Pair[A, B] {
+  return #{ first: a, second: b };
+}
+
+fn extract_data[T](res: ApiResult[T]) -> T? {
+  if res.ok and res.data != null {
+    return res.data;
+  }
+  return null;
+}
+
+// 1. Explicit type arguments & type inference
+let n = first[Int]([10, 20, 30]) ?? 0;
+let s = (["alpha", "beta"] |> first()) ?? "empty";
+let empty_int: Int? = first([]);
+
+sys.log("first[Int]:", n);
+sys.log("piped first:", s);
+sys.log("empty with return hint:", empty_int);
+
+// 2. Multi-parameter generic function & generic record alias
+let pair = make_pair(n, unwrap_or(empty_int, 99));
+sys.log("pair:", pair);
+
+// 3. Generic type alias with JSON decoding + field-path narrowing
+let raw = json.parse("{\"ok\": true, \"data\": {\"id\": 7, \"name\": \"Grace\"}}");
+let parsed = raw as ApiResult[User];
+let user = extract_data(parsed);
+
+if user != null {
+  sys.log(`decoded user #${user.id}: ${user.name}`);
+}
+
+return #{ n, s, pair, user };

@@ -74,12 +74,27 @@ describe("§11.5.2 Static Type Checker & Catalog Verification", () => {
       "E_NULLABLE_ACCESS"
     );
 
-    // Mutable binding must NOT narrow
+    // Mutable binding safely narrows until mutated, and invalidates after mutation
+    const mutOk = await runProgram({
+      source: `type Box = { v: int };
+       fn main() -> int {
+         let mut b: Box? = { v: 1 };
+         if (b != null) { return b.v; }
+         return 0;
+       }`,
+      catalog: makeCatalog(),
+    });
+    assert.equal(mutOk.result.status, "ok");
+    assert.equal(mutOk.result.value, 1n);
+
     expectCompileError(
       `type Box = { v: int };
        fn main() -> int {
          let mut b: Box? = { v: 1 };
-         if (b != null) { return b.v; }
+         if (b != null) {
+           b = null;
+           return b.v;
+         }
          return 0;
        }`,
       "E_NULLABLE_ACCESS"

@@ -225,28 +225,37 @@ const BUILTIN_TYPE_SET = new Set<string>([
   "void",
 ]);
 
-function collectTypeRefsInTypeAst(t: TypeAst, out: Array<{ name: string; span: Span }>): void {
+function collectTypeRefsInTypeAst(
+  t: TypeAst,
+  out: Array<{ name: string; span: Span }>,
+  boundTypeParams?: Set<string>
+): void {
   switch (t.kind) {
     case "t_prim":
     case "t_str_lit":
       return;
     case "t_named":
-      out.push({ name: t.name, span: t.span });
+      if (!boundTypeParams?.has(t.name)) {
+        out.push({ name: t.name, span: t.span });
+      }
+      if (t.typeArgs) {
+        for (const arg of t.typeArgs) collectTypeRefsInTypeAst(arg, out, boundTypeParams);
+      }
       return;
     case "t_list":
-      collectTypeRefsInTypeAst(t.elem, out);
+      collectTypeRefsInTypeAst(t.elem, out, boundTypeParams);
       return;
     case "t_map":
-      collectTypeRefsInTypeAst(t.value, out);
+      collectTypeRefsInTypeAst(t.value, out, boundTypeParams);
       return;
     case "t_nullable":
-      collectTypeRefsInTypeAst(t.inner, out);
+      collectTypeRefsInTypeAst(t.inner, out, boundTypeParams);
       return;
     case "t_union":
-      for (const m of t.members) collectTypeRefsInTypeAst(m, out);
+      for (const m of t.members) collectTypeRefsInTypeAst(m, out, boundTypeParams);
       return;
     case "t_record":
-      for (const f of t.fields) collectTypeRefsInTypeAst(f.type, out);
+      for (const f of t.fields) collectTypeRefsInTypeAst(f.type, out, boundTypeParams);
       return;
   }
 }
@@ -257,7 +266,12 @@ interface RefCollections {
   freeVars: Array<{ name: string; span: Span }>;
 }
 
-function walkExprRefs(expr: Expr, shadowed: Set<string>, out: RefCollections): void {
+function walkExprRefs(
+  expr: Expr,
+  shadowed: Set<string>,
+  out: RefCollections,
+  boundTypeParams?: Set<string>
+): void {
   switch (expr.kind) {
     case "lit_null":
     case "lit_bool":
@@ -267,22 +281,22 @@ function walkExprRefs(expr: Expr, shadowed: Set<string>, out: RefCollections): v
       return;
     case "template_str":
       for (const p of expr.parts) {
-        if (p.kind === "expr") walkExprRefs(p.expr, shadowed, out);
+        if (p.kind === "expr") walkExprRefs(p.expr, shadowed, out, boundTypeParams);
       }
       return;
     case "list_lit":
-      for (const it of expr.items) walkExprRefs(it, shadowed, out);
+      for (const it of expr.items) walkExprRefs(it, shadowed, out, boundTypeParams);
       return;
     case "typed_empty_list":
-      collectTypeRefsInTypeAst(expr.elemTypeAst, out.typeRefs);
+      collectTypeRefsInTypeAst(expr.elemTypeAst, out.typeRefs, boundTypeParams);
       return;
     case "typed_empty_map":
-      collectTypeRefsInTypeAst(expr.valueTypeAst, out.typeRefs);
+      collectTypeRefsInTypeAst(expr.valueTypeAst, out.typeRefs, boundTypeParams);
       return;
     case "record_lit":
       for (const e of expr.entries) {
-        if (e.kind === "spread") walkExprRefs(e.expr, shadowed, out);
-        else walkExprRefs(e.value, shadowed, out);
+        if (e.kind === "spread") walkExprRefs(e.expr, shadowed, out, boundTypeParams);
+        else walkExprRefs(e.value, shadowed, out, boundTypeParams);
       }
       return;
     case "var_ref":
@@ -291,39 +305,39 @@ function walkExprRefs(expr: Expr, shadowed: Set<string>, out: RefCollections): v
       }
       return;
     case "unary":
-      walkExprRefs(expr.operand, shadowed, out);
+      walkExprRefs(expr.operand, shadowed, out, boundTypeParams);
       return;
     case "binary":
-      walkExprRefs(expr.left, shadowed, out);
-      walkExprRefs(expr.right, shadowed, out);
+      walkExprRefs(expr.left, shadowed, out, boundTypeParams);
+      walkExprRefs(expr.right, shadowed, out, boundTypeParams);
       return;
     case "range":
-      walkExprRefs(expr.start, shadowed, out);
-      walkExprRefs(expr.end, shadowed, out);
+      walkExprRefs(expr.start, shadowed, out, boundTypeParams);
+      walkExprRefs(expr.end, shadowed, out, boundTypeParams);
       return;
     case "await":
     case "try_opt":
-      walkExprRefs(expr.expr, shadowed, out);
+      walkExprRefs(expr.expr, shadowed, out, boundTypeParams);
       return;
     case "cast":
-      walkExprRefs(expr.expr, shadowed, out);
-      collectTypeRefsInTypeAst(expr.targetTypeAst, out.typeRefs);
+      walkExprRefs(expr.expr, shadowed, out, boundTypeParams);
+      collectTypeRefsInTypeAst(expr.targetTypeAst, out.typeRefs, boundTypeParams);
       return;
     case "lambda": {
       const inner = new Set(shadowed);
       for (const p of expr.params) {
         inner.add(p.name);
-        if (p.typeAst) collectTypeRefsInTypeAst(p.typeAst, out.typeRefs);
+        if (p.typeAst) collectTypeRefsInTypeAst(p.typeAst, out.typeRefs, boundTypeParams);
       }
-      walkExprRefs(expr.body, inner, out);
+      walkExprRefs(expr.body, inner, out, boundTypeParams);
       return;
     }
     case "prop_access":
-      walkExprRefs(expr.object, shadowed, out);
+      walkExprRefs(expr.object, shadowed, out, boundTypeParams);
       return;
     case "index_access":
-      walkExprRefs(expr.object, shadowed, out);
-      walkExprRefs(expr.index, shadowed, out);
+      walkExprRefs(expr.object, shadowed, out, boundTypeParams);
+      walkExprRefs(expr.index, shadowed, out, boundTypeParams);
       return;
     case "call":
       if (expr.callee.kind === "var_ref") {
@@ -331,40 +345,53 @@ function walkExprRefs(expr: Expr, shadowed: Set<string>, out: RefCollections): v
           out.fnCalls.push({ name: expr.callee.name, span: expr.callee.span });
         }
       } else {
-        walkExprRefs(expr.callee, shadowed, out);
+        walkExprRefs(expr.callee, shadowed, out, boundTypeParams);
       }
-      for (const a of expr.args) walkExprRefs(a, shadowed, out);
+      if (expr.typeArgs) {
+        for (const ta of expr.typeArgs) collectTypeRefsInTypeAst(ta, out.typeRefs, boundTypeParams);
+      }
+      for (const a of expr.args) walkExprRefs(a, shadowed, out, boundTypeParams);
       return;
     case "eff_ask":
-      collectTypeRefsInTypeAst(expr.typeAst, out.typeRefs);
-      for (const a of expr.args) walkExprRefs(a, shadowed, out);
+      collectTypeRefsInTypeAst(expr.typeAst, out.typeRefs, boundTypeParams);
+      for (const a of expr.args) walkExprRefs(a, shadowed, out, boundTypeParams);
       return;
     case "eff_decide":
     case "eff_web_search":
     case "eff_web_fetch":
     case "eff_fs":
     case "eff_shell":
-      for (const a of expr.args) walkExprRefs(a, shadowed, out);
+      for (const a of expr.args) walkExprRefs(a, shadowed, out, boundTypeParams);
       return;
     case "eff_js_tool":
     case "eff_mcp_tool":
-      walkExprRefs(expr.arg, shadowed, out);
+      walkExprRefs(expr.arg, shadowed, out, boundTypeParams);
       return;
   }
 }
 
-function walkBlockRefs(block: BlockStmt, parentShadowed: Set<string>, out: RefCollections): void {
+function walkBlockRefs(
+  block: BlockStmt,
+  parentShadowed: Set<string>,
+  out: RefCollections,
+  boundTypeParams?: Set<string>
+): void {
   const shadowed = new Set(parentShadowed);
   for (const st of block.stmts) {
-    walkStmtRefs(st, shadowed, out);
+    walkStmtRefs(st, shadowed, out, boundTypeParams);
   }
 }
 
-function walkStmtRefs(stmt: Stmt, shadowed: Set<string>, out: RefCollections): void {
+function walkStmtRefs(
+  stmt: Stmt,
+  shadowed: Set<string>,
+  out: RefCollections,
+  boundTypeParams?: Set<string>
+): void {
   switch (stmt.kind) {
     case "let":
-      if (stmt.typeAst) collectTypeRefsInTypeAst(stmt.typeAst, out.typeRefs);
-      walkExprRefs(stmt.init, shadowed, out);
+      if (stmt.typeAst) collectTypeRefsInTypeAst(stmt.typeAst, out.typeRefs, boundTypeParams);
+      walkExprRefs(stmt.init, shadowed, out, boundTypeParams);
       shadowed.add(stmt.name);
       return;
     case "assign":
@@ -372,52 +399,52 @@ function walkStmtRefs(stmt: Stmt, shadowed: Set<string>, out: RefCollections): v
         out.freeVars.push({ name: stmt.target.root, span: stmt.target.span });
       }
       for (const seg of stmt.target.segments) {
-        if (seg.kind === "index") walkExprRefs(seg.index, shadowed, out);
+        if (seg.kind === "index") walkExprRefs(seg.index, shadowed, out, boundTypeParams);
       }
-      walkExprRefs(stmt.value, shadowed, out);
+      walkExprRefs(stmt.value, shadowed, out, boundTypeParams);
       return;
     case "if":
-      walkExprRefs(stmt.cond, shadowed, out);
-      walkBlockRefs(stmt.thenBlock, shadowed, out);
+      walkExprRefs(stmt.cond, shadowed, out, boundTypeParams);
+      walkBlockRefs(stmt.thenBlock, shadowed, out, boundTypeParams);
       if (stmt.elseBranch) {
-        if (stmt.elseBranch.kind === "block") walkBlockRefs(stmt.elseBranch, shadowed, out);
-        else walkStmtRefs(stmt.elseBranch, shadowed, out);
+        if (stmt.elseBranch.kind === "block") walkBlockRefs(stmt.elseBranch, shadowed, out, boundTypeParams);
+        else walkStmtRefs(stmt.elseBranch, shadowed, out, boundTypeParams);
       }
       return;
     case "switch":
-      walkExprRefs(stmt.discriminant, shadowed, out);
-      for (const sc of stmt.cases) walkBlockRefs(sc.body, shadowed, out);
-      if (stmt.defaultBlock) walkBlockRefs(stmt.defaultBlock, shadowed, out);
+      walkExprRefs(stmt.discriminant, shadowed, out, boundTypeParams);
+      for (const sc of stmt.cases) walkBlockRefs(sc.body, shadowed, out, boundTypeParams);
+      if (stmt.defaultBlock) walkBlockRefs(stmt.defaultBlock, shadowed, out, boundTypeParams);
       return;
     case "while":
-      walkExprRefs(stmt.cond, shadowed, out);
-      walkBlockRefs(stmt.body, shadowed, out);
+      walkExprRefs(stmt.cond, shadowed, out, boundTypeParams);
+      walkBlockRefs(stmt.body, shadowed, out, boundTypeParams);
       return;
     case "loop":
-      walkBlockRefs(stmt.body, shadowed, out);
+      walkBlockRefs(stmt.body, shadowed, out, boundTypeParams);
       return;
     case "for": {
-      walkExprRefs(stmt.iterable, shadowed, out);
+      walkExprRefs(stmt.iterable, shadowed, out, boundTypeParams);
       const inner = new Set(shadowed);
       inner.add(stmt.itemName);
-      walkBlockRefs(stmt.body, inner, out);
+      walkBlockRefs(stmt.body, inner, out, boundTypeParams);
       return;
     }
     case "try": {
-      walkBlockRefs(stmt.tryBlock, shadowed, out);
+      walkBlockRefs(stmt.tryBlock, shadowed, out, boundTypeParams);
       const catchShadow = new Set(shadowed);
       catchShadow.add(stmt.errName);
-      walkBlockRefs(stmt.catchBlock, catchShadow, out);
+      walkBlockRefs(stmt.catchBlock, catchShadow, out, boundTypeParams);
       return;
     }
     case "return":
-      if (stmt.value) walkExprRefs(stmt.value, shadowed, out);
+      if (stmt.value) walkExprRefs(stmt.value, shadowed, out, boundTypeParams);
       return;
     case "break":
     case "continue":
       return;
     case "expr_stmt":
-      walkExprRefs(stmt.expr, shadowed, out);
+      walkExprRefs(stmt.expr, shadowed, out, boundTypeParams);
       return;
   }
 }
@@ -425,19 +452,21 @@ function walkStmtRefs(stmt: Stmt, shadowed: Set<string>, out: RefCollections): v
 function collectFnRefs(fn: FnDecl): RefCollections {
   const out: RefCollections = { fnCalls: [], typeRefs: [], freeVars: [] };
   const shadowed = new Set<string>();
+  const boundTypeParams = fn.typeParams?.length ? new Set(fn.typeParams) : undefined;
   for (const p of fn.params) {
     shadowed.add(p.name);
-    collectTypeRefsInTypeAst(p.typeAst, out.typeRefs);
+    collectTypeRefsInTypeAst(p.typeAst, out.typeRefs, boundTypeParams);
   }
-  collectTypeRefsInTypeAst(fn.retTypeAst, out.typeRefs);
-  walkBlockRefs(fn.body, shadowed, out);
+  collectTypeRefsInTypeAst(fn.retTypeAst, out.typeRefs, boundTypeParams);
+  walkBlockRefs(fn.body, shadowed, out, boundTypeParams);
   return out;
 }
 
 function collectProgramRefs(ast: ProgramAst): RefCollections {
   const out: RefCollections = { fnCalls: [], typeRefs: [], freeVars: [] };
   for (const td of ast.types) {
-    collectTypeRefsInTypeAst(td.typeAst, out.typeRefs);
+    const boundTypeParams = td.typeParams?.length ? new Set(td.typeParams) : undefined;
+    collectTypeRefsInTypeAst(td.typeAst, out.typeRefs, boundTypeParams);
   }
   const empty = new Set<string>();
   for (const inp of ast.inputs) {
@@ -491,7 +520,9 @@ function formatTypeAstInline(t: TypeAst): string {
         case "Error": return "Error";
       }
     case "t_named":
-      return t.name;
+      return t.typeArgs && t.typeArgs.length > 0
+        ? `${t.name}[${t.typeArgs.map(formatTypeAstInline).join(", ")}]`
+        : t.name;
     case "t_str_lit":
       return JSON.stringify(t.value);
     case "t_list":
@@ -510,8 +541,9 @@ function formatTypeAstInline(t: TypeAst): string {
 export function formatFnDeclHeader(fn: FnDecl): string {
   const pubPrefix = fn.isPub ? "pub " : "";
   const asyncPrefix = fn.isAsync ? "async " : "";
+  const tpSuffix = fn.typeParams?.length ? `[${fn.typeParams.join(", ")}]` : "";
   const params = fn.params.map((p) => `${p.name}: ${formatTypeAstInline(p.typeAst)}`).join(", ");
-  return `${pubPrefix}${asyncPrefix}fn ${fn.name}(${params}) -> ${formatTypeAstInline(fn.retTypeAst)}`;
+  return `${pubPrefix}${asyncPrefix}fn ${fn.name}${tpSuffix}(${params}) -> ${formatTypeAstInline(fn.retTypeAst)}`;
 }
 
 // --- Host-Side Package Symbol, Call, Type & Capability Graph ---

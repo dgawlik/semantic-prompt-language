@@ -162,15 +162,17 @@ function parseSplDeclarations(source) {
     uses.push({ modulePath, items });
   }
 
-  // Parse functions (`pub? async? fn name(params) -> ret`)
-  const fnRe = /^\s*(pub\s+)?(async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*->\s*([^{;\r\n]+)/gm;
+  // Parse functions (`pub? async? fn name[T, ...]? (params) -> ret`)
+  const fnRe = /^\s*(pub\s+)?(async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[([^\]]*)\])?\s*\(([^)]*)\)\s*->\s*([^{;\r\n]+)/gm;
   let fm;
   while ((fm = fnRe.exec(text)) !== null) {
     const isPub = Boolean(fm[1]);
     const isAsync = Boolean(fm[2]);
     const name = fm[3];
-    const rawParams = fm[4].trim();
-    const ret = fm[5].trim();
+    const rawTypeParams = fm[4] ? fm[4].trim() : "";
+    const tpSuffix = rawTypeParams ? `[${rawTypeParams}]` : "";
+    const rawParams = fm[5].trim();
+    const ret = fm[6].trim();
     const params = [];
     if (rawParams) {
       // Split top-level commas (respecting `{}` / `[]`)
@@ -194,18 +196,20 @@ function parseSplDeclarations(source) {
         ? { name: p.trim(), type: "Json" }
         : { name: p.slice(0, idx).trim(), type: p.slice(idx + 1).trim() };
     });
-    const sig = `${isAsync ? "async " : ""}fn ${name}(${parsedParams.map((p) => `${p.name}: ${p.type}`).join(", ")}) -> ${ret}`;
+    const sig = `${isAsync ? "async " : ""}fn ${name}${tpSuffix}(${parsedParams.map((p) => `${p.name}: ${p.type}`).join(", ")}) -> ${ret}`;
     functions.push({ kind: "fn", name, isPub, isAsync, params: parsedParams, ret, signature: sig });
   }
 
-  // Parse type declarations (`pub? type Name = ...;`)
-  const typeRe = /^\s*(pub\s+)?type\s+([A-Z][A-Za-z0-9_]*)\s*=\s*([^;]+);/gm;
+  // Parse type declarations (`pub? type Name[T, ...]? = ...;`)
+  const typeRe = /^\s*(pub\s+)?type\s+([A-Z][A-Za-z0-9_]*)\s*(?:\[([^\]]*)\])?\s*=\s*([^;]+);/gm;
   let tm;
   while ((tm = typeRe.exec(text)) !== null) {
     const isPub = Boolean(tm[1]);
     const name = tm[2];
-    const rhs = tm[3].replace(/\s+/g, " ").trim();
-    types.push({ kind: "type", name, isPub, signature: `type ${name} = ${rhs}` });
+    const rawTypeParams = tm[3] ? tm[3].trim() : "";
+    const tpSuffix = rawTypeParams ? `[${rawTypeParams}]` : "";
+    const rhs = tm[4].replace(/\s+/g, " ").trim();
+    types.push({ kind: "type", name, isPub, signature: `type ${name}${tpSuffix} = ${rhs}` });
   }
 
   // Parse `input` & `state` & `let` bindings
