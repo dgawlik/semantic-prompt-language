@@ -68,7 +68,7 @@ pipe_expr: bin_expr ("|>" pipe_target)*
 pipe_target: pipe_builtin_call | fn_call
 bin_expr: unary_expr (BIN_OP unary_expr)*
 unary_expr: ("await" | "try" "?" | UNARY_OP) unary_expr
-          | postfix_expr ("as" nullable_type)?
+          | postfix_expr (("as" | "is") nullable_type)?
 
 postfix_expr: primary postfix_op*
 postfix_op: "." field_ident | "?." field_ident | "[" expr "]" | "?.[" expr "]"

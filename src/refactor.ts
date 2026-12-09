@@ -320,6 +320,7 @@ function walkExprRefs(
       walkExprRefs(expr.expr, shadowed, out, boundTypeParams);
       return;
     case "cast":
+    case "type_check":
       walkExprRefs(expr.expr, shadowed, out, boundTypeParams);
       collectTypeRefsInTypeAst(expr.targetTypeAst, out.typeRefs, boundTypeParams);
       return;

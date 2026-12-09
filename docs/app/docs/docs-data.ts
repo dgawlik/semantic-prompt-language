@@ -139,10 +139,10 @@ export const TYPE_SYSTEM_ROWS = [
   { spl: "Bool / Str / Null / Void", runtime: "boolean / string / null", notes: "Strings use Unicode code-point indexing and code-point comparison." },
   { spl: "Json / Error", runtime: "SplValue / SplErrorValue", notes: "Error = { code: Str, message: Str, retryable: Bool, details: Json }." },
   { spl: "List[T] / Map[Str, T]", runtime: "SplValue[] / SplObject", notes: "Pure value semantics (copy-on-mutation). Map keys sorted by Unicode code point." },
-  { spl: "T?", runtime: "T | null", notes: "Explicit nullability; field-path & mutable-safe narrowing via != null, and/or guards, ??, ?." },
+  { spl: "T?", runtime: "T | null", notes: "Explicit nullability; field-path & mutable-safe narrowing via != null, is, and/or guards, ??, ?." },
   { spl: "{ a: Int, b?: Str }", runtime: "SplObject", notes: "Closed record. Optional fields (b?: T) may be omitted and read as T?." },
-  { spl: '"a" | "b" | RecA | RecB', runtime: "string / SplObject", notes: "String literal enums & discriminated tagged record unions (field-path if/switch narrowing)." },
-  { spl: "Box[T] / fn f[T](...)", runtime: "Monomorphized concrete types", notes: "Rank-1 generic type aliases & monomorphized generic functions with type inference." },
+  { spl: '"a" | "b" | RecA | RecB', runtime: "string / SplObject", notes: "String literal enums & discriminated tagged record unions (is / if / switch narrowing)." },
+  { spl: "Box[T] / fn f[T](...)", runtime: "Monomorphized concrete types", notes: "Rank-1 generic type aliases & monomorphized generic functions with type inference and `is` checks." },
 ];
 
 export interface BuiltinEntry {

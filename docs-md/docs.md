@@ -213,7 +213,7 @@ pub fn format_loc(loc: Location) -> Str {
   ```spl
   let greeting = `Hello ${user.name}, total = $${total}`;  // bare `$` is allowed
   ```
-- **Keywords (`src/lexer.ts`):** `and`, `as`, `async`, `await`, `break`, `case`, `catch`, `continue`, `default`, `else`, `false`, `fn`, `for`, `if`, `in`, `input`, `let`, `loop`, `module`, `mut`, `null`, `or`, `pub`, `return`, `state`, `switch`, `true`, `try`, `type`, `use`, `while`.
+- **Keywords (`src/lexer.ts`):** `and`, `as`, `async`, `await`, `break`, `case`, `catch`, `continue`, `default`, `else`, `false`, `fn`, `for`, `if`, `in`, `input`, `is`, `let`, `loop`, `module`, `mut`, `null`, `or`, `pub`, `return`, `state`, `switch`, `true`, `try`, `type`, `use`, `while`.
 
 ### 1.4 Operators & Precedence
 
@@ -224,7 +224,7 @@ From lowest to highest precedence:
 4. Logical AND: `and` / `&&` (short-circuiting, with RHS nullability narrowing)
 5. Bitwise OR / XOR / AND: `|`, `^`, `&` (on `Int`)
 6. Equality: `==`, `!=` (deep structural equality on lists/records)
-7. Relational: `<`, `<=`, `>`, `>=` (code-point order on `Str`)
+7. Relational & type check: `<`, `<=`, `>`, `>=`, `is Type` (code-point order on `Str`; runtime type test with flow-sensitive narrowing)
 8. Shifts: `<<`, `>>`, `>>>` (`Int`, shift amount must be `0..63` or traps `SHIFT_OUT_OF_RANGE`)
 9. Additive: `+`, `-` (`+` also concatenates `Str`)
 10. Multiplicative: `*`, `/`, `%`
@@ -234,21 +234,21 @@ From lowest to highest precedence:
 
 ### 1.5 Control Flow, Nullability Narrowing & Error Handling
 
-- **Conditionals & Flow-Sensitive Narrowing (Field-Path & Mutable-Safe):**
-  Nullability (`!= null` / `== null`) and tagged-union discriminator (`== "Tag"` / `switch`) narrowing work on both local variables and arbitrarily nested dotted field paths (such as `resp.data.user` or `resp.loc.locationType`), including `let mut` bindings. Any mutation to a narrowed path or its prefix (directly or inside branches, loops, `switch`, or `try/catch`) automatically invalidates affected narrowings:
+- **Conditionals & Flow-Sensitive Narrowing (Field-Path, `is`, & Mutable-Safe):**
+  Nullability (`!= null` / `== null`), runtime type checks (`expr is Type` / `!(expr is Type)`), and tagged-union discriminators (`== "Tag"` / `switch`) narrow both local variables and arbitrarily nested dotted field paths (such as `resp.data.user` or `resp.loc`), including `let mut` bindings, `Json` values, tagged unions, and monomorphized generic parameters. Any mutation to a narrowed path or its prefix (directly or inside branches, loops, `switch`, or `try/catch`) automatically invalidates affected narrowings:
   ```spl
   if resp.data != null and resp.data.user != null {
     // Both `resp.data` and `resp.data.user` are narrowed to non-null here
     return resp.data.user.name;
   }
-  if resp.data == null or resp.data.user == null {
-    return "anon";
+  if !(raw is ApiResult[User]) {
+    return "invalid";
   }
-  // Both paths remain narrowed after the early-return guard!
-  switch resp.loc.locationType {
-    case "Airport": { return resp.loc.iata; }
-    case "City":    { return resp.loc.country; }
+  // `raw` is narrowed to `ApiResult[User]` after the early-return guard!
+  if loc is Airport {
+    return loc.iata;
   }
+  // `loc` is narrowed to the remaining union variant(s) in the else/fallthrough path
   ```
 - **Loops:**
   - `for item in items { ... }` (over `List[T]`)

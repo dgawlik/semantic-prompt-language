@@ -514,3 +514,196 @@ fn main() -> ApiResult[Str] {
     assert.ok(checked.capabilities.includes("web:fetch"));
   });
 });
+
+describe("`is` runtime type check operator with flow-sensitive narrowing", () => {
+  it("narrows tagged record unions (2-way, 3-way cascading, dotted paths) and nullable types via `is` and `!`", async () => {
+    const src = `
+      type Airport = { kind: "airport", iata: Str };
+      type City    = { kind: "city", country: Str };
+      type Region  = { kind: "region", area: Int };
+      type Place   = Airport | City | Region;
+      type Wrapper = { place: Place };
+
+      fn describe_place(p: Place) -> Str {
+        if p is Airport {
+          return \`airport:\${p.iata}\`;
+        }
+        if p is City {
+          return \`city:\${p.country}\`;
+        }
+        // Exhaustively narrowed to Region!
+        return \`region:\${p.area}\`;
+      }
+
+      fn describe_wrapped(w: Wrapper) -> Str {
+        if w.place is Airport and w.place.iata == "WAW" {
+          return "home";
+        }
+        if !(w.place is Region) {
+          return w.place.kind;
+        }
+        return \`area=\${w.place.area}\`;
+      }
+
+      fn describe_opt(p: Place?) -> Str {
+        if p is Null {
+          return "none";
+        }
+        if p is Airport {
+          return p.iata;
+        }
+        return p.kind;
+      }
+
+      fn main() -> List[Str] {
+        let a: Place = #{ kind: "airport", iata: "WAW" };
+        let c: Place = #{ kind: "city", country: "PL" };
+        let r: Place = #{ kind: "region", area: 42 };
+        return [
+          describe_place(a),
+          describe_place(c),
+          describe_place(r),
+          describe_wrapped(#{ place: a }),
+          describe_wrapped(#{ place: c }),
+          describe_wrapped(#{ place: r }),
+          describe_opt(null),
+          describe_opt(a),
+          describe_opt(c),
+        ];
+      }
+    `;
+    const trace = await runProgram({ source: src, catalog: makeCatalog() });
+    assert.equal(trace.result.status, "ok");
+    assert.deepEqual(trace.result.value, [
+      "airport:WAW",
+      "city:PL",
+      "region:42",
+      "home",
+      "city",
+      "area=42",
+      "none",
+      "WAW",
+      "city",
+    ]);
+  });
+
+  it("narrows dynamic Json, generic type aliases, Int vs Float, and monomorphized generic parameters", async () => {
+    const src = `
+      type User = { id: Int, name: Str };
+      type ApiResult[T] = { ok: Bool, data?: T };
+
+      fn parse_user_name(raw: Json) -> Str {
+        if raw is ApiResult[User] and raw.ok and raw.data != null {
+          return raw.data.name;
+        }
+        if !(raw is User) {
+          return "invalid";
+        }
+        return raw.name;
+      }
+
+      fn describe[T](x: T) -> Str {
+        if x is Int {
+          return \`int:\${x + 1}\`;
+        }
+        if x is Float {
+          return \`float:\${x}\`;
+        }
+        if x is Str {
+          return \`str:\${str.upper(x)}\`;
+        }
+        return "other";
+      }
+
+      fn main() -> List[Str] {
+        let wrapped = json.parse("{\\"ok\\": true, \\"data\\": {\\"id\\": 1, \\"name\\": \\"Ada\\"}}");
+        let direct  = json.parse("{\\"id\\": 2, \\"name\\": \\"Grace\\"}");
+        let bad     = json.parse("{\\"id\\": \\"nope\\"}");
+        return [
+          parse_user_name(wrapped),
+          parse_user_name(direct),
+          parse_user_name(bad),
+          describe(41),
+          describe(2.5),
+          describe("hi"),
+          describe(true),
+        ];
+      }
+    `;
+    const trace = await runProgram({ source: src, catalog: makeCatalog() });
+    assert.equal(trace.result.status, "ok");
+    assert.deepEqual(trace.result.value, [
+      "Ada",
+      "Grace",
+      "invalid",
+      "int:42",
+      "float:2.5",
+      "str:HI",
+      "other",
+    ]);
+
+    // Mutable invalidation after `is` narrowing
+    expectCompileError(
+      `type User = { name: Str };
+       fn main() -> Str {
+         let mut raw: Json = json.parse("{\\"name\\": \\"Ada\\"}");
+         if !(raw is User) { return ""; }
+         raw = 123;
+         return raw.name;
+       }`,
+      "E_TYPE_MISMATCH"
+    );
+
+    // Rejects `is Void` and applying `is` to a void expression
+    expectCompileError(
+      `fn main() -> Bool { return 1 is Void; }`,
+      "E_INVALID_TYPE"
+    );
+    expectCompileError(
+      `fn noop() -> Void { return; }
+       fn main() -> Bool { return noop() is Int; }`,
+      "E_TYPE_MISMATCH"
+    );
+  });
+
+  it("transpiles `is` checks cleanly to TypeScript type predicates and executable Python", () => {
+    const src = `
+      module is_demo;
+
+      pub type SingleLoc = { locationType: "Airport" | "City", locationCode: Str };
+      pub type ListLoc   = { locationType: "AirportList" | "CityList", locationCodes: List[Str] };
+      pub type Location  = SingleLoc | ListLoc;
+
+      pub fn format_loc(loc: Location) -> Str {
+        if loc is SingleLoc {
+          return loc.locationCode;
+        }
+        return str.join(loc.locationCodes, ",");
+      }
+
+      pub fn run_demo() -> List[Str] {
+        let a: Location = #{ locationType: "Airport", locationCode: "JFK" };
+        let b: Location = #{ locationType: "CityList", locationCodes: ["NYC", "LA"] };
+        return [format_loc(a), format_loc(b)];
+      }
+    `;
+    const ast = parse(src);
+    checkSource(src, makeCatalog());
+
+    const tsCode = transpileToTypeScript(ast, { runtimeImport: null, emitRuntime: true });
+    assert.ok(tsCode.includes("_splIs<SingleLoc>(loc,"), tsCode);
+
+    const pyCode = transpileToPython(ast, { runtimeImport: null, emitRuntime: true });
+    assert.ok(pyCode.includes("_spl_is(loc,"), pyCode);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "spl-is-py-"));
+    try {
+      const pyFile = path.join(tmpDir, "demo.py");
+      fs.writeFileSync(pyFile, `${pyCode}\nimport json\nprint(json.dumps(run_demo()))\n`, "utf8");
+      const pyOut = execFileSync("python", [pyFile], { encoding: "utf8" }).trim();
+      assert.deepEqual(JSON.parse(pyOut), ["JFK", "NYC,LA"]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

@@ -38,6 +38,7 @@ export const KEYWORDS = new Set([
   "if",
   "in",
   "input",
+  "is",
   "let",
   "loop",
   "module",

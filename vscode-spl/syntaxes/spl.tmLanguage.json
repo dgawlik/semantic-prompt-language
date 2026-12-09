@@ -264,7 +264,7 @@
         },
         {
           "name": "keyword.operator.cast.spl",
-          "match": "\\bas\\b"
+          "match": "\\b(as|is)\\b"
         },
         {
           "name": "keyword.operator.logical.spl",

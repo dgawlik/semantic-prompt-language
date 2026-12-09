@@ -295,6 +295,7 @@ function rewriteExpr(expr: Expr, env: RewriteEnv, bound: Set<string>): Expr {
       return { ...expr, params, body: rewriteExpr(expr.body, env, nextBound) };
     }
     case "cast":
+    case "type_check":
       return {
         ...expr,
         expr: rewriteExpr(expr.expr, env, bound),

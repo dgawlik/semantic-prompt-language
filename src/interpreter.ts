@@ -41,6 +41,7 @@ import {
   T_WEB_FETCH_RESPONSE,
   T_WEB_SEARCH_RESULT,
   makeList,
+  matchesSplType,
   validateRuntimeValue,
   validateValueAgainstJsonSchema,
 } from "./types.js";
@@ -1137,6 +1138,11 @@ class AstInterpreter {
           return res.value;
         }
         return val;
+      }
+
+      case "type_check": {
+        const val = await this.evalExpr(expr.expr);
+        return matchesSplType(val, meta.isTargetType!);
       }
 
       case "try_opt": {

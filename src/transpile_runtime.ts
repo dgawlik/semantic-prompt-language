@@ -116,6 +116,67 @@ export function _splDecodeJson<T = unknown>(val: unknown, schema: Record<string,
   }
 }
 
+export function _splIs<T = unknown>(val: unknown, schema: Record<string, unknown>): val is T {
+  if (!schema || Object.keys(schema).length === 0) return true;
+  if (Array.isArray(schema.anyOf)) {
+    const disc = typeof schema["x-spl-discriminator"] === "string" ? (schema["x-spl-discriminator"] as string) : null;
+    if (disc && val !== null && typeof val === "object" && !Array.isArray(val)) {
+      const tagVal = (val as Record<string, unknown>)[disc];
+      if (typeof tagVal === "string") {
+        for (const branch of schema.anyOf as Array<Record<string, unknown>>) {
+          const bProps = branch.properties as Record<string, Record<string, unknown>> | undefined;
+          const tagSchema = bProps?.[disc];
+          if (tagSchema && Array.isArray(tagSchema.enum) && tagSchema.enum.includes(tagVal)) {
+            return _splIs(val, branch);
+          }
+        }
+        return false;
+      }
+    }
+    return (schema.anyOf as Array<Record<string, unknown>>).some((branch) => _splIs(val, branch));
+  }
+  if (Array.isArray(schema.enum)) {
+    return typeof val === "string" && schema.enum.includes(val);
+  }
+  switch (schema.type) {
+    case "null":
+      return val === null;
+    case "boolean":
+      return typeof val === "boolean";
+    case "integer":
+      return typeof val === "number" && Number.isInteger(val);
+    case "number":
+      return typeof val === "number" && Number.isFinite(val);
+    case "string":
+      return typeof val === "string";
+    case "array": {
+      if (!Array.isArray(val)) return false;
+      const itemSchema = (schema.items ?? {}) as Record<string, unknown>;
+      return val.every((it) => _splIs(it, itemSchema));
+    }
+    case "object": {
+      if (val === null || typeof val !== "object" || Array.isArray(val)) return false;
+      const obj = val as Record<string, unknown>;
+      const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+      const req = Array.isArray(schema.required) ? (schema.required as string[]) : [];
+      const addProps = schema.additionalProperties;
+      for (const rk of req) {
+        if (!Object.prototype.hasOwnProperty.call(obj, rk)) return false;
+      }
+      for (const k of Object.keys(obj)) {
+        if (Object.prototype.hasOwnProperty.call(props, k)) {
+          if (!_splIs(obj[k], props[k])) return false;
+        } else if (addProps && typeof addProps === "object") {
+          if (!_splIs(obj[k], addProps as Record<string, unknown>)) return false;
+        }
+      }
+      return true;
+    }
+    default:
+      return true;
+  }
+}
+
 export function _splRange(start: number, end: number, inclusive: boolean): number[] {
   const out: number[] = [];
   const limit = inclusive ? end + 1 : end;
@@ -1080,6 +1141,60 @@ def _spl_decode_json(val: Any, schema: dict[str, Any], path: str = "$") -> Any:
                 out[k] = v
         return out
     return val
+
+
+def _spl_is(val: Any, schema: dict[str, Any]) -> bool:
+    if not schema:
+        return True
+    if isinstance(schema.get("anyOf"), list):
+        disc = schema.get("x-spl-discriminator")
+        if isinstance(disc, str) and isinstance(val, dict):
+            tag_val = val.get(disc)
+            if isinstance(tag_val, str):
+                for branch in schema["anyOf"]:
+                    if isinstance(branch, dict):
+                        b_props = branch.get("properties") or {}
+                        tag_schema = b_props.get(disc) if isinstance(b_props, dict) else None
+                        if isinstance(tag_schema, dict) and isinstance(tag_schema.get("enum"), list) and tag_val in tag_schema["enum"]:
+                            return _spl_is(val, branch)
+                return False
+        return any(_spl_is(val, b) for b in schema["anyOf"] if isinstance(b, dict))
+    if isinstance(schema.get("enum"), list):
+        return isinstance(val, str) and val in schema["enum"]
+    stype = schema.get("type")
+    if stype == "null":
+        return val is None
+    if stype == "boolean":
+        return isinstance(val, bool)
+    if stype == "integer":
+        return not isinstance(val, bool) and isinstance(val, int)
+    if stype == "number":
+        return not isinstance(val, bool) and isinstance(val, float) and _math.isfinite(val)
+    if stype == "string":
+        return isinstance(val, str)
+    if stype == "array":
+        if not isinstance(val, list):
+            return False
+        item_schema = schema.get("items") or {}
+        return all(_spl_is(it, item_schema) for it in val)
+    if stype == "object":
+        if not isinstance(val, dict):
+            return False
+        props = schema.get("properties") or {}
+        req = schema.get("required") or []
+        add_props = schema.get("additionalProperties")
+        for rk in req:
+            if rk not in val:
+                return False
+        for k, v in val.items():
+            if k in props:
+                if not _spl_is(v, props[k]):
+                    return False
+            elif isinstance(add_props, dict):
+                if not _spl_is(v, add_props):
+                    return False
+        return True
+    return True
 
 
 def _spl_opt_get(obj: Any, key: str) -> Any:

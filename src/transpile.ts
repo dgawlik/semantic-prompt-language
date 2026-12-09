@@ -233,6 +233,7 @@ function exprContainsAwait(expr: Expr): boolean {
     case "lambda":
       return exprContainsAwait(expr.body);
     case "cast":
+    case "type_check":
     case "try_opt":
       return exprContainsAwait(expr.expr);
     case "prop_access":
@@ -291,6 +292,7 @@ function programUsesEffects(ast: ProgramAst): boolean {
         return;
       case "await":
       case "cast":
+      case "type_check":
       case "try_opt":
         visitExpr(e.expr);
         return;
@@ -489,6 +491,17 @@ function tsExpr(expr: Expr, typeAliases: Map<string, TypeDecl>): string {
       }
       return `(${tsExpr(expr.expr, typeAliases)} as ${tsType(expr.targetTypeAst)})`;
     }
+    case "type_check": {
+      const inner = tsExpr(expr.expr, typeAliases);
+      if (expr.targetTypeAst.kind === "t_prim") {
+        if (expr.targetTypeAst.name === "null") return `(${inner} === null)`;
+        if (expr.targetTypeAst.name === "string") return `(typeof ${inner} === "string")`;
+        if (expr.targetTypeAst.name === "bool") return `(typeof ${inner} === "boolean")`;
+        if (expr.targetTypeAst.name === "json") return "true";
+      }
+      const schema = getJsonDecodeSchema(expr.targetTypeAst, typeAliases) ?? {};
+      return `_splIs<${tsType(expr.targetTypeAst)}>(${inner}, ${JSON.stringify(schema)})`;
+    }
     case "try_opt": {
       const label = JSON.stringify(describeTryOptLabel(expr.expr));
       if (exprContainsAwait(expr.expr)) {
@@ -625,7 +638,7 @@ export function transpileToTypeScript(ast: ProgramAst, opts: TranspileOptions = 
   const runtimeImport = opts.runtimeImport === undefined ? "./_spl_runtime.js" : opts.runtimeImport;
 
   if (runtimeImport) {
-    const imports = ["_splDecodeJson", "_splProp", "_splRange", "_splTryOpt", "_splTryOptAsync", "seq", "list", "rec", "map", "str", "json", "math", "sys", "len", "log"];
+    const imports = ["_splDecodeJson", "_splIs", "_splProp", "_splRange", "_splTryOpt", "_splTryOptAsync", "seq", "list", "rec", "map", "str", "json", "math", "sys", "len", "log"];
     if (hasEffects) imports.push("configureSplHost", "getSplHost", "setSplHost");
     lines.push(`import { ${imports.join(", ")} } from ${JSON.stringify(runtimeImport)};`);
     if (hasEffects) {
@@ -843,6 +856,17 @@ function pyExpr(expr: Expr, typeAliases: Map<string, TypeDecl>): string {
       }
       return pyExpr(expr.expr, typeAliases);
     }
+    case "type_check": {
+      const inner = pyExpr(expr.expr, typeAliases);
+      if (expr.targetTypeAst.kind === "t_prim") {
+        if (expr.targetTypeAst.name === "null") return `(${inner} is None)`;
+        if (expr.targetTypeAst.name === "string") return `isinstance(${inner}, str)`;
+        if (expr.targetTypeAst.name === "bool") return `isinstance(${inner}, bool)`;
+        if (expr.targetTypeAst.name === "json") return "True";
+      }
+      const schema = getJsonDecodeSchema(expr.targetTypeAst, typeAliases) ?? {};
+      return `_spl_is(${inner}, _spl_json.parse(${JSON.stringify(JSON.stringify(schema))}))`;
+    }
     case "try_opt": {
       const label = JSON.stringify(describeTryOptLabel(expr.expr));
       if (expr.expr.kind === "await") {
@@ -1009,6 +1033,7 @@ export function transpileToPython(ast: ProgramAst, opts: TranspileOptions = {}):
       "_spl_coalesce",
       "_spl_decode_json",
       "_spl_get",
+      "_spl_is",
       "_spl_json",
       "_spl_len",
       "_spl_list",

@@ -1,0 +1,54 @@
+// Runtime `is` type checks with flow-sensitive narrowing
+
+type Airport = { locationType: "Airport", iata: Str };
+type City    = { locationType: "City", country: Str };
+type Location = Airport | City;
+
+type User = { id: Int, name: Str };
+type ApiResult[T] = { ok: Bool, data?: T };
+
+fn format_location(loc: Location) -> Str {
+  if loc is Airport {
+    return `Airport ${loc.iata}`;
+  }
+  // Automatically narrowed to City!
+  return `City in ${loc.country}`;
+}
+
+fn read_user_from_json(raw: Json) -> Str {
+  if raw is ApiResult[User] and raw.ok and raw.data != null {
+    return `User #${raw.data.id}: ${raw.data.name}`;
+  }
+  if !(raw is User) {
+    return "unrecognized payload";
+  }
+  // Early return guard narrowed `raw` to User!
+  return `Direct user #${raw.id}: ${raw.name}`;
+}
+
+fn describe[T](x: T) -> Str {
+  if x is Int {
+    return `Int(${x + 1})`;
+  }
+  if x is Str {
+    return `Str(${str.upper(x)})`;
+  }
+  return "Other";
+}
+
+let a: Location = #{ locationType: "Airport", iata: "WAW" };
+let c: Location = #{ locationType: "City", country: "Poland" };
+sys.log(format_location(a));
+sys.log(format_location(c));
+
+let payload = json.parse("{\"ok\": true, \"data\": {\"id\": 7, \"name\": \"Ada\"}}");
+sys.log(read_user_from_json(payload));
+sys.log(read_user_from_json(json.parse("{\"id\": 9, \"name\": \"Grace\"}")));
+
+sys.log(describe(41), describe("hello"), describe(true));
+
+return #{
+  airport: format_location(a),
+  city: format_location(c),
+  decoded: read_user_from_json(payload),
+};

@@ -818,7 +818,29 @@ class Parser {
     return this.parseLeftBinary(() => this.parseRel(), ["==", "!="]);
   }
   private parseRel(): Expr {
-    return this.parseLeftBinary(() => this.parseRange(), ["<=", ">=", "<", ">"]);
+    let left = this.parseRange();
+    while (true) {
+      if (this.isKw("is")) {
+        this.advance();
+        const targetTypeAst = this.parseTypeExpr();
+        left = {
+          kind: "type_check",
+          expr: left,
+          targetTypeAst,
+          span: this.mergeSpan(left.span, targetTypeAst.span),
+        };
+      } else if (
+        this.peek().kind === "PUNCT" &&
+        (this.peek().value === "<=" || this.peek().value === ">=" || this.peek().value === "<" || this.peek().value === ">")
+      ) {
+        const op = this.advance().value as BinaryOp;
+        const right = this.parseRange();
+        left = { kind: "binary", op, left, right, span: this.mergeSpan(left.span, right.span) };
+      } else {
+        break;
+      }
+    }
+    return left;
   }
   private parseRange(): Expr {
     const start = this.parseShift();

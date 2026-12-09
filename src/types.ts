@@ -554,6 +554,68 @@ export function splTypeToJsonSchema(
  * and returns a canonical SplValue (bigint for int, normalized finite number for float,
  * code-point sorted objects/maps).
  */
+/**
+ * Exact runtime type predicate for SPL's `expr is Type` operator.
+ * Distinguishes exact SPL runtime representations (`Int` is `bigint`, `Float` is `number`,
+ * no implicit coercion) and verifies structural record/union/list/map membership without mutating `val`.
+ */
+export function matchesSplType(val: SplValue, t: SplType): boolean {
+  switch (t.kind) {
+    case "null":
+    case "void":
+      return val === null;
+    case "bool":
+      return typeof val === "boolean";
+    case "int":
+      return typeof val === "bigint";
+    case "float":
+      return typeof val === "number" && Number.isFinite(val);
+    case "string":
+      return typeof val === "string";
+    case "json":
+      return true;
+    case "str_union":
+      return typeof val === "string" && t.literals.includes(val);
+    case "nullable":
+      return val === null || matchesSplType(val, t.inner);
+    case "list":
+      return Array.isArray(val) && val.every((item) => matchesSplType(item, t.elem));
+    case "map": {
+      if (val === null || typeof val !== "object" || Array.isArray(val)) return false;
+      const obj = val as Record<string, SplValue>;
+      for (const k of Object.keys(obj)) {
+        if (!matchesSplType(obj[k], t.value)) return false;
+      }
+      return true;
+    }
+    case "error":
+      return matchesSplType(val, T_ERROR_RECORD);
+    case "tagged_union": {
+      if (val === null || typeof val !== "object" || Array.isArray(val)) return false;
+      const obj = val as Record<string, SplValue>;
+      const tagVal = obj[t.tagField];
+      if (typeof tagVal !== "string") return false;
+      const variant = t.variants.find((v) => v.tags.includes(tagVal));
+      return variant ? matchesSplType(val, variant.record) : false;
+    }
+    case "record": {
+      if (val === null || typeof val !== "object" || Array.isArray(val)) return false;
+      const obj = val as Record<string, SplValue>;
+      for (const f of t.fields) {
+        if (!Object.prototype.hasOwnProperty.call(obj, f.name)) {
+          if (f.optional) continue;
+          return false;
+        }
+        const expectedFieldType = f.optional ? makeNullable(f.type) : f.type;
+        if (!matchesSplType(obj[f.name], expectedFieldType)) return false;
+      }
+      return true;
+    }
+    case "fn":
+      return false;
+  }
+}
+
 export function validateRuntimeValue(
   val: unknown,
   t: SplType,
@@ -1041,6 +1103,7 @@ export type Expr =
   | { kind: "await"; expr: Expr; span: Span }
   | { kind: "lambda"; params: LambdaParam[]; body: Expr; span: Span }
   | { kind: "cast"; expr: Expr; targetTypeAst: TypeAst; span: Span }
+  | { kind: "type_check"; expr: Expr; targetTypeAst: TypeAst; span: Span }
   | { kind: "try_opt"; expr: Expr; span: Span }
   | { kind: "prop_access"; object: Expr; property: string; optional: boolean; span: Span }
   | { kind: "index_access"; object: Expr; index: Expr; optional: boolean; span: Span }

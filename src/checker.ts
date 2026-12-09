@@ -56,6 +56,7 @@ export interface ExprMeta {
   decideHasOpts?: boolean;
   isMapLiteral?: boolean;
   castKind?: "i2f" | "f2i" | "json" | "noop";
+  isTargetType?: SplType;
   lambdaParamSlots?: number[];
 }
 
@@ -945,21 +946,16 @@ class Checker {
           this.err("E_TYPE_MISMATCH", "if condition must be bool", stmt.cond.span, "bool", canonicalTypeString(condType));
         }
 
-        // §4.4 Flow-sensitive field-path & mutable-safe nullability + tagged-union narrowing
-        const thenNullNarrows = this.collectAndNotNullChecks(stmt.cond, scope);
-        const elseNullNarrows = this.collectOrIsNullChecks(stmt.cond, scope);
-        const tagNarrow = this.extractTagCheck(stmt.cond, scope);
+        // §4.4 Flow-sensitive field-path & mutable-safe nullability, `is`, and tagged-union narrowing
+        const thenNarrows = this.collectTruthNarrowings(stmt.cond, scope, true);
+        const elseNarrows = this.collectTruthNarrowings(stmt.cond, scope, false);
         const thenScope = new Scope(scope);
         const elseScope = new Scope(scope);
-        for (const n of thenNullNarrows) {
-          thenScope.setNarrowed(n.name, n.nonNullType);
+        for (const n of thenNarrows) {
+          thenScope.setNarrowed(n.name, n.type, n.isTagNarrow);
         }
-        for (const n of elseNullNarrows) {
-          elseScope.setNarrowed(n.name, n.nonNullType);
-        }
-        if (tagNarrow) {
-          if (tagNarrow.thenType) thenScope.setNarrowed(tagNarrow.name, tagNarrow.thenType, true);
-          if (tagNarrow.elseType) elseScope.setNarrowed(tagNarrow.name, tagNarrow.elseType, true);
+        for (const n of elseNarrows) {
+          elseScope.setNarrowed(n.name, n.type, n.isTagNarrow);
         }
 
         const thenTerm = this.checkBlock(stmt.thenBlock, thenScope, false);
@@ -972,13 +968,10 @@ class Checker {
           }
         } else {
           if (thenTerm) {
-            // Early exit narrowing: `if x == null { return ...; }` or `if !ok or x.a == null { return ...; }`
-            for (const n of elseNullNarrows) {
-              scope.setNarrowed(n.name, n.nonNullType);
+            // Early exit narrowing: `if x == null { return ...; }`, `if !(x is User) { return ...; }`, etc.
+            for (const n of elseNarrows) {
+              scope.setNarrowed(n.name, n.type, n.isTagNarrow);
             }
-          }
-          if (tagNarrow && tagNarrow.elseType && thenTerm) {
-            scope.setNarrowed(tagNarrow.name, tagNarrow.elseType, true);
           }
         }
 
@@ -1394,48 +1387,143 @@ class Checker {
     };
   }
 
-  private collectAndNotNullChecks(
-    cond: Expr,
-    scope: Scope
-  ): Array<{ name: string; nonNullType: SplType }> {
-    const out: Array<{ name: string; nonNullType: SplType }> = [];
-    const single = this.extractNullCheck(cond, scope);
-    if (single && single.isNotNull) {
-      out.push({ name: single.name, nonNullType: single.nonNullType });
-      return out;
+  private computeIsNarrowing(
+    curType: SplType,
+    targetType: SplType
+  ): { thenType?: SplType; elseType?: SplType; isTagNarrow?: boolean } {
+    const isTagged =
+      curType.kind === "tagged_union" ||
+      (curType.kind === "nullable" && curType.inner.kind === "tagged_union");
+
+    if (curType.kind === "nullable") {
+      if (targetType.kind === "null") {
+        return { thenType: T_NULL, elseType: curType.inner, isTagNarrow: false };
+      }
+      if (targetType.kind === "nullable") {
+        return {
+          thenType: isAssignable(curType, targetType) ? curType : targetType,
+          isTagNarrow: isTagged,
+        };
+      }
+      if (isAssignable(curType.inner, targetType)) {
+        return { thenType: curType.inner, elseType: T_NULL, isTagNarrow: false };
+      }
+      if (curType.inner.kind === "tagged_union") {
+        const union = curType.inner;
+        const matched = union.variants.filter((v) => isAssignable(v.record, targetType));
+        const remaining = union.variants.filter((v) => !isAssignable(v.record, targetType));
+        const thenType =
+          matched.length === 1
+            ? matched[0].record
+            : matched.length > 1
+              ? makeTaggedUnion(union.tagField, matched)
+              : targetType;
+        const elseType =
+          remaining.length === 0
+            ? T_NULL
+            : remaining.length === 1
+              ? makeNullable(remaining[0].record)
+              : makeNullable(makeTaggedUnion(union.tagField, remaining));
+        return { thenType, elseType, isTagNarrow: true };
+      }
+      if (curType.inner.kind === "str_union" && targetType.kind === "str_union") {
+        const remaining = curType.inner.literals.filter((l) => !targetType.literals.includes(l));
+        const elseType = remaining.length === 0 ? T_NULL : makeNullable(makeStrUnion(remaining));
+        return { thenType: targetType, elseType, isTagNarrow: false };
+      }
+      return { thenType: targetType, isTagNarrow: isTagged };
     }
-    if (cond.kind === "binary" && cond.op === "&&") {
-      const leftNarrows = this.collectAndNotNullChecks(cond.left, scope);
-      out.push(...leftNarrows);
-      const rhsScope = new Scope(scope);
-      for (const n of leftNarrows) rhsScope.setNarrowed(n.name, n.nonNullType);
-      const leftTag = this.extractTagCheck(cond.left, scope);
-      if (leftTag?.thenType) rhsScope.setNarrowed(leftTag.name, leftTag.thenType, true);
-      out.push(...this.collectAndNotNullChecks(cond.right, rhsScope));
+
+    if (curType.kind === "tagged_union") {
+      const matched = curType.variants.filter((v) => isAssignable(v.record, targetType));
+      const remaining = curType.variants.filter((v) => !isAssignable(v.record, targetType));
+      const thenType =
+        matched.length === 1
+          ? matched[0].record
+          : matched.length > 1
+            ? makeTaggedUnion(curType.tagField, matched)
+            : targetType;
+      const elseType =
+        remaining.length === 1
+          ? remaining[0].record
+          : remaining.length > 1 && remaining.length < curType.variants.length
+            ? makeTaggedUnion(curType.tagField, remaining)
+            : undefined;
+      return { thenType, elseType, isTagNarrow: true };
     }
-    return out;
+
+    if (curType.kind === "str_union" && targetType.kind === "str_union") {
+      const matched = curType.literals.filter((l) => targetType.literals.includes(l));
+      const remaining = curType.literals.filter((l) => !targetType.literals.includes(l));
+      return {
+        thenType: matched.length > 0 ? makeStrUnion(matched) : targetType,
+        elseType:
+          remaining.length > 0 && remaining.length < curType.literals.length
+            ? makeStrUnion(remaining)
+            : undefined,
+        isTagNarrow: false,
+      };
+    }
+
+    return {
+      thenType: isAssignable(curType, targetType) ? curType : targetType,
+      isTagNarrow: false,
+    };
   }
 
-  private collectOrIsNullChecks(
+  private collectTruthNarrowings(
     cond: Expr,
-    scope: Scope
-  ): Array<{ name: string; nonNullType: SplType }> {
-    const out: Array<{ name: string; nonNullType: SplType }> = [];
-    const single = this.extractNullCheck(cond, scope);
-    if (single && !single.isNotNull) {
-      out.push({ name: single.name, nonNullType: single.nonNullType });
-      return out;
+    scope: Scope,
+    truthy: boolean
+  ): Array<{ name: string; type: SplType; isTagNarrow?: boolean }> {
+    if (cond.kind === "unary" && cond.op === "!") {
+      return this.collectTruthNarrowings(cond.operand, scope, !truthy);
     }
-    if (cond.kind === "binary" && cond.op === "||") {
-      const leftNarrows = this.collectOrIsNullChecks(cond.left, scope);
-      out.push(...leftNarrows);
+
+    if (cond.kind === "binary" && cond.op === "&&" && truthy) {
+      const left = this.collectTruthNarrowings(cond.left, scope, true);
       const rhsScope = new Scope(scope);
-      for (const n of leftNarrows) rhsScope.setNarrowed(n.name, n.nonNullType);
-      const leftTag = this.extractTagCheck(cond.left, scope);
-      if (leftTag?.elseType) rhsScope.setNarrowed(leftTag.name, leftTag.elseType, true);
-      out.push(...this.collectOrIsNullChecks(cond.right, rhsScope));
+      for (const n of left) rhsScope.setNarrowed(n.name, n.type, n.isTagNarrow);
+      const right = this.collectTruthNarrowings(cond.right, rhsScope, true);
+      return [...left, ...right];
     }
-    return out;
+
+    if (cond.kind === "binary" && cond.op === "||" && !truthy) {
+      const left = this.collectTruthNarrowings(cond.left, scope, false);
+      const rhsScope = new Scope(scope);
+      for (const n of left) rhsScope.setNarrowed(n.name, n.type, n.isTagNarrow);
+      const right = this.collectTruthNarrowings(cond.right, rhsScope, false);
+      return [...left, ...right];
+    }
+
+    const nullCheck = this.extractNullCheck(cond, scope);
+    if (nullCheck) {
+      if (nullCheck.isNotNull === truthy) {
+        return [{ name: nullCheck.name, type: nullCheck.nonNullType, isTagNarrow: false }];
+      }
+      return [];
+    }
+
+    const tagCheck = this.extractTagCheck(cond, scope);
+    if (tagCheck) {
+      const t = truthy ? tagCheck.thenType : tagCheck.elseType;
+      return t ? [{ name: tagCheck.name, type: t, isTagNarrow: true }] : [];
+    }
+
+    if (cond.kind === "type_check") {
+      const path = this.extractFieldPath(cond.expr);
+      if (!path) return [];
+      const curType = this.resolveFieldPathType(path, scope);
+      if (!curType) return [];
+      const meta = this.exprMeta.get(cond);
+      const targetType = meta?.isTargetType ?? this.resolveTypeAst(cond.targetTypeAst);
+      if (targetType.kind === "void") return [];
+      const res = this.computeIsNarrowing(curType, targetType);
+      const t = truthy ? res.thenType : res.elseType;
+      return t ? [{ name: path.key, type: t, isTagNarrow: res.isTagNarrow }] : [];
+    }
+
+    return [];
   }
 
   private narrowTaggedUnionByTags(
@@ -1859,22 +1947,10 @@ class Checker {
         if (expr.op === "&&" || expr.op === "||") {
           const lt = this.checkExpr(expr.left, scope, T_BOOL);
           let rhsScope = scope;
-          if (expr.op === "&&") {
-            const narrows = this.collectAndNotNullChecks(expr.left, scope);
-            const tagNarrow = this.extractTagCheck(expr.left, scope);
-            if (narrows.length > 0 || tagNarrow?.thenType) {
-              rhsScope = new Scope(scope);
-              for (const n of narrows) rhsScope.setNarrowed(n.name, n.nonNullType);
-              if (tagNarrow?.thenType) rhsScope.setNarrowed(tagNarrow.name, tagNarrow.thenType, true);
-            }
-          } else {
-            const narrows = this.collectOrIsNullChecks(expr.left, scope);
-            const tagNarrow = this.extractTagCheck(expr.left, scope);
-            if (narrows.length > 0 || tagNarrow?.elseType) {
-              rhsScope = new Scope(scope);
-              for (const n of narrows) rhsScope.setNarrowed(n.name, n.nonNullType);
-              if (tagNarrow?.elseType) rhsScope.setNarrowed(tagNarrow.name, tagNarrow.elseType, true);
-            }
+          const narrows = this.collectTruthNarrowings(expr.left, scope, expr.op === "&&");
+          if (narrows.length > 0) {
+            rhsScope = new Scope(scope);
+            for (const n of narrows) rhsScope.setNarrowed(n.name, n.type, n.isTagNarrow);
           }
           const rt = this.checkExpr(expr.right, rhsScope, T_BOOL);
           if (lt.kind !== "bool" || rt.kind !== "bool") {
@@ -2047,6 +2123,18 @@ class Checker {
           expr.span
         );
         return finish(target, { castKind: "noop" });
+      }
+
+      case "type_check": {
+        const src = this.checkExpr(expr.expr, scope);
+        const target = this.resolveTypeAst(expr.targetTypeAst);
+        if (src.kind === "void") {
+          this.err("E_TYPE_MISMATCH", "Cannot apply 'is' to void expression", expr.expr.span);
+        }
+        if (target.kind === "void") {
+          this.err("E_INVALID_TYPE", "Cannot check 'is void'", expr.targetTypeAst.span);
+        }
+        return finish(T_BOOL, { isTargetType: target });
       }
 
       case "try_opt": {
