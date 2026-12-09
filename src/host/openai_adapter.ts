@@ -498,12 +498,12 @@ export async function translateProseToSpl(opts: TranslateOptions): Promise<Trans
           : []),
         "- Infer signatures from the prompt: choose clear function names, typed parameters, and structured return types directly from what the prompt describes. Split distinct tasks into separate callable functions when natural. Do NOT emit `fn main()` or `input` declarations — pass inputs as function parameters.",
         "- Async coloring: Mark any function that uses `await` (for `model.*`, `web.*`, `fs.*`, `shell.run`, `tool.*`, `mcp.*`, `sys.http_req`, `sys.sleep_ms`, or calling another `async fn`) as `async fn` and call async operations with `await`. Keep purely computational functions as sync `fn`.",
-        "- Types (bracket generics, capitalized primitives): `Null`, `Bool`, `Int`, `Float`, `Str`, `Json`, `Void`, `Error`, `T?`, `List[T]`, `Map[Str, T]`, `{ field: T, opt?: U }`, `\"a\" | \"b\"` (>=2 distinct string literals), and tagged record unions sharing a discriminator field. No recursive types, no `Int | Str` unions, no implicit Int/Float coercion (use `as Float` / `as Int`).",
+        "- Types & Generics (bracket generics, capitalized primitives): `Null`, `Bool`, `Int`, `Float`, `Str`, `Json`, `Void`, `Error`, `T?`, `List[T]`, `Map[Str, T]`, `{ field: T, opt?: U }`, `\"a\" | \"b\"` (>=2 distinct string literals), and tagged record unions sharing a discriminator field. Rank-1 generic type aliases (`pub type ApiResult[T] = { ok: Bool, data?: T };`) and monomorphized generic functions (`pub fn first[T](xs: List[T]) -> T?`) are supported; type arguments are inferred from calls/pipes or passed explicitly as `first[Int](xs)`. No recursive types, no `Int | Str` unions, no implicit Int/Float coercion (use `as Float` / `as Int`).",
         "- Literals & constructors: Record/map literals ALWAYS use `#{ field: val, shorthand, ...base }` (supports object spread `...expr` for immutable record/map updates; never bare `{ ... }`, which is reserved for blocks). Use `List[T]()` or `Map[Str, T]()` for empty collections (or `let mut xs: List[T] = [];`).",
         "- Control flow (brace-delimited, no parens around conditions): `if cond { ... } else { ... }`, `switch x { case \"a\": { ... } default: { ... } }`, `for i in 0..n { ... }` or `for page in 1..=max_pages { ... }`, `loop { ... break; continue; }`, `try { ... } catch err { ... }`, `try? <expr>`. Logical ops are `and`, `or`, `!`.",
         "- Pipes & lambdas: Prefer `|>` left-to-right data pipelines with `seq.*` and expression lambdas `(x) => expr` / `(acc, x) => expr` (e.g., `xs |> seq.filter((o) => o.total >= min_total) |> seq.sort_by((o) => -o.total) |> seq.map((o) => o.id)`).",
         "- Value semantics: Lists/maps/strings are immutable values—NEVER call methods like `xs.push(v)` or discard pure calls. Reassign explicitly: `xs = seq.concat(xs, [v]);`.",
-        "- Nullability: Access `T?` via `?.`, `??`, or narrow immutable bindings with `if x == null { return ...; }` / `if x != null { ... }`.",
+        "- Narrowing & `is` type checks: Access `T?` via `?.`, `??`, or narrow variables, dotted field paths (`resp.data.user`), and `let mut` bindings via `if x == null { return ...; }`, `if resp.data != null and resp.data.user != null { ... }`, `switch loc.tag { ... }`, or the runtime `is` operator (`if raw is ApiResult[User] { ... }`, `if loc is Airport { ... }`, `if !(raw is User) { return ...; }` — always parenthesize negated `is` as `!(x is Type)`).",
         "- Catalog Effects (call with `await` inside `async fn`):",
         "  - `await model.ask[T](profile_lit, prompt, #{ system: ..., input: ... })` -> `T` (ONLY `system` and `input` keys; any non-void value widens to `Json`)",
         "  - `await model.decide(profile_lit, prompt, [\"opt1\", \"opt2\"], #{ min_confidence: ..., system: ..., context: ... })` -> union or nullable if `min_confidence` set",
@@ -762,7 +762,7 @@ export async function refactorFunctionWithAi(opts: RefactorAiOptions): Promise<R
       ? `- You may use any capability declared in the Active File Catalog below.`
       : `- You MUST NOT introduce new capabilities beyond what '${ctx.targetFn.name}' currently uses: [${ctx.baselineCapabilities.join(", ")}].`,
     "- Do NOT emit `module`, `use`, `input`, `state`, or unrelated existing functions—only the refactored target function and any new private helpers it introduces.",
-    "- Follow SPL v5 syntax: record literals use `#{ ... }`, empty collections use `List[T]()` / `Map[Str, T]()`, logical ops are `and`/`or`/`!`, immutable value semantics (reassign results of `seq.*`/`rec.*`/`str.*`), narrow `T?` via `if x == null` / `?.` / `??`, and call effects with `await` inside `async fn`.",
+    "- Follow SPL v5 syntax: record literals use `#{ ... }`, empty collections use `List[T]()` / `Map[Str, T]()`, logical ops are `and`/`or`/`!`, immutable value semantics (reassign results of `seq.*`/`rec.*`/`str.*`), rank-1 generics use `[T]` (`type Box[T] = ...;`, `fn f[T](...)`, `f[Int](...)`), narrow nullables/unions/Json via field-path `if x == null` / `?.` / `??` / `x is Type` / `!(x is Type)`, and call effects with `await` inside `async fn`.",
     "",
     `Active File Catalog: ${catalogSummary}`,
   ];
@@ -947,7 +947,11 @@ export function formatDiagnosticsForRepair(diagnostics: SplDiagnostic[], source:
 function repairHintForDiagnostic(d: SplDiagnostic): string | null {
   switch (d.code) {
     case "E_NULLABLE_ACCESS":
-      return "Narrow immutable bindings with `if (x == null) { continue; }` / `if (x != null) { ... }`, or use `?.` / `??`.";
+      return "Narrow variables or dotted field paths with `if x == null { return ...; }` / `if x != null { ... }` / `if x is Type { ... }`, or use `?.` / `??`.";
+    case "E_TYPE_ARITY":
+      return "Pass the exact number of generic type arguments in brackets, e.g. `ApiResult[User]` or `first[Int](xs)`.";
+    case "E_TYPE_INFERENCE":
+      return "Specify explicit generic type arguments at the call site, e.g. `fn_name[Str](...)`.";
     case "E_AMBIGUOUS_EMPTY_LIST":
       return "Use `List[T]()` or add an explicit type annotation `let mut xs: List[T] = [];`.";
     case "E_UNUSED_RESULT":

@@ -191,7 +191,9 @@ describe("§11.5.1 Grammar, Lexer & Parser Conformance", () => {
     assert.ok(fileGrammar.includes("builtin_call:"));
     assert.ok(fileGrammar.includes("pipe_builtin_call:"));
     assert.ok(fileGrammar.includes('pipe_expr: bin_expr ("|>" pipe_target)*'));
-    assert.ok(fileGrammar.includes('bin_expr: unary_expr (BIN_OP unary_expr)*'));
+    assert.ok(fileGrammar.includes('bin_expr: is_expr (BIN_OP is_expr)*'));
+    assert.ok(fileGrammar.includes('is_expr: unary_expr'));
+    assert.ok(fileGrammar.includes('"is" type_expr'));
     assert.ok(fileGrammar.includes('BIN_OP:') && fileGrammar.includes('"..="') && fileGrammar.includes('".."'));
     assert.ok(fileGrammar.includes('"loop" block'));
     assert.ok(fileGrammar.includes('fn_decl: "pub"? "async"? "fn" ident type_param_list? "(" param_list? ")" "->" type_expr block'));

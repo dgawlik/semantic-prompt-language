@@ -507,9 +507,11 @@ case_lit: str_lit | INT | "true" | "false"
 expr: pipe_expr
 pipe_expr: bin_expr ("|>" pipe_target)*
 pipe_target: pipe_builtin_call | fn_call
-bin_expr: unary_expr (BIN_OP unary_expr)*
+bin_expr: is_expr (BIN_OP is_expr)*
+is_expr: unary_expr
+       | ("await" | "try" "?")* postfix_expr ("as" nullable_type)? "is" type_expr
 unary_expr: ("await" | "try" "?" | UNARY_OP) unary_expr
-          | postfix_expr (("as" | "is") nullable_type)?
+          | postfix_expr ("as" nullable_type)?
 
 postfix_expr: primary postfix_op*
 postfix_op: "." field_ident | "?." field_ident | "[" expr "]" | "?.[" expr "]"
