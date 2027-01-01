@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// Full SPL -> JS -> WebAssembly 1.0 (.wasm) Lunar Pixel Shader Build & Benchmark Pipeline
+// Native SPL v6 -> WasmGC (.wasm) Lunar Eclipse Shader Build & Benchmark Pipeline
+// Uses SPL's own native `--target wasm-gc` compiler directly (no JS middleman).
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { compileSplShaderJsToWasm } from "../deps/wasm_shader/js_to_wasm.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const pkgDir = path.resolve(here, "..");
@@ -14,50 +14,71 @@ const distDir = path.join(pkgDir, "dist");
 
 fs.mkdirSync(distDir, { recursive: true });
 
-// Step 1: Compile full SPL package -> JS + .d.ts + .effects.json
-execFileSync(process.execPath, [cliPath, "build", pkgDir, "--out", distDir], { stdio: "inherit" });
+// Step 1: Build full SPL package natively to WasmGC (`dist/lunar_shader.wasm` + `.wasm.mjs`)
+execFileSync(
+  process.execPath,
+  [cliPath, "build", pkgDir, "--target", "wasm-gc", "--out", distDir],
+  { stdio: "inherit" }
+);
 
-// Step 2: Compile pure numeric SPL lunar shader (`src/shader.spl`) -> JS (`dist/shader.js`)
+// Step 2: Build standalone pure shader module natively to WasmGC (`dist/shader.wasm`)
 const shaderSpl = path.join(pkgDir, "src/shader.spl");
-execFileSync(process.execPath, [cliPath, "build", shaderSpl, "--out", distDir], { stdio: "inherit" });
+execFileSync(
+  process.execPath,
+  [cliPath, "build", shaderSpl, "--target", "wasm-gc", "--out", distDir],
+  { stdio: "inherit" }
+);
 
-// Step 3: Compile SPL-generated JavaScript (`dist/shader.js`) -> WebAssembly binary (`dist/lunar.wasm`)
-const shaderJs = fs.readFileSync(path.join(distDir, "shader.js"), "utf8");
-const { wasmBytes, exports: exportNames } = compileSplShaderJsToWasm(shaderJs);
+const wasmPath = path.join(distDir, "shader.wasm");
+const wasmBytes = fs.readFileSync(wasmPath);
 
 if (!WebAssembly.validate(wasmBytes)) {
-  throw new Error("Generated dist/lunar.wasm failed WebAssembly.validate()");
+  throw new Error("Generated dist/shader.wasm failed WebAssembly.validate()");
 }
 
-const wasmOutPath = path.join(distDir, "lunar.wasm");
-fs.writeFileSync(wasmOutPath, wasmBytes);
-
-// Also emit a classic-script base64 wrapper so index.html works directly via file:// without CORS blocks
-const wasmJsOutPath = path.join(distDir, "lunar.wasm.js");
+// Step 3: Emit classic-script base64 bundle so index.html works directly via file:// without CORS errors
+const wasmJsOutPath = path.join(distDir, "shader.wasm.js");
 const wasmBase64 = Buffer.from(wasmBytes).toString("base64");
 fs.writeFileSync(
   wasmJsOutPath,
-  `// Auto-generated from dist/lunar.wasm for zero-server file:// playback\nwindow.__SPL_LUNAR_WASM_BASE64__ = ${JSON.stringify(wasmBase64)};\n`,
+  `// Auto-generated from native WasmGC dist/shader.wasm for zero-server file:// playback\nwindow.__SPL_LUNAR_WASM_BASE64__ = ${JSON.stringify(wasmBase64)};\n`,
   "utf8"
 );
 
-// Step 4: Instantiate, verify & benchmark live WebAssembly framebuffer rendering
-const { instance } = await WebAssembly.instantiate(wasmBytes);
+// Step 4: Instantiate directly on native WasmGC & verify/benchmark real-time eclipse shading
+const stubEnv = new Proxy(
+  {
+    trap: (codeId, msgId) => {
+      throw new Error(`SPL WASM trap (${codeId}, ${msgId})`);
+    },
+  },
+  {
+    get(target, prop) {
+      return prop in target ? target[prop] : () => 0;
+    },
+  }
+);
+
+const { instance } = await WebAssembly.instantiate(wasmBytes, { env: stubEnv }, { builtins: ["js-string"] });
 const wasm = instance.exports;
 
 const W = 256;
 const H = 256;
 const t0 = performance.now();
-const pixels = wasm.render_frame(W, H, 1.2, 1.5707963267948966, 0);
+let centerFull = 0;
+let centerBlood = 0;
+for (let y = 0; y < H; y++) {
+  for (let x = 0; x < W; x++) {
+    const p = wasm.shade_eclipse_pixel(x, y, W, H, 1.2, 0.0, 0.72);
+    if (x === W / 2 && y === H / 2) centerBlood = p;
+  }
+}
 const elapsedMs = performance.now() - t0;
+centerFull = wasm.shade_eclipse_pixel(W / 2, H / 2, W, H, 1.2, -1.5, 0.72);
+const unpack = (p) => [p & 255, (p >>> 8) & 255, (p >>> 16) & 255, (p >>> 24) & 255];
 
-const mem = new Uint8Array(wasm.memory.buffer, 0, W * H * 4);
-const centerOff = ((H / 2) * W + (W / 2)) * 4;
-const centerRgb = [mem[centerOff], mem[centerOff + 1], mem[centerOff + 2], mem[centerOff + 3]];
-const cornerRgb = [mem[0], mem[1], mem[2], mem[3]];
-
-console.log(`\nCompiled SPL -> JS -> WebAssembly Lunar Shader successfully:`);
-console.log(`  Output:   ${wasmOutPath} (${wasmBytes.byteLength} bytes)`);
-console.log(`  Exports:  ${exportNames.join(", ")}`);
-console.log(`  Rendered: ${W}x${H} (${pixels} px) in ${elapsedMs.toFixed(2)} ms`);
-console.log(`  Samples:  center=rgba(${centerRgb.join(",")}), sky=rgba(${cornerRgb.join(",")})`);
+console.log(`\nBuilt native SPL v6 -> WasmGC Lunar Eclipse Shader successfully:`);
+console.log(`  Output:     ${wasmPath} (${wasmBytes.byteLength} bytes)`);
+console.log(`  Rendered:   ${W}x${H} (${W * H} px) in ${elapsedMs.toFixed(2)} ms`);
+console.log(`  Full Moon:  center=rgba(${unpack(centerFull).join(",")})`);
+console.log(`  Blood Moon: center=rgba(${unpack(centerBlood).join(",")})`);

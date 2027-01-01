@@ -16,6 +16,8 @@ import {
 } from "./ast.js";
 import { CheckedProgram, checkProgram } from "./checker.js";
 import { CompileOptions, CompileOutput, compileProgram } from "./codegen.js";
+import { WasmCompileOutput, compileWasmProgram } from "./wasm_codegen.js";
+import { instantiateSplWasm } from "./wasm_runtime.js";
 import { GeneratedJsBindings, extractJsPackageBindings } from "./js_binder.js";
 import {
   ResolveOptions,
@@ -734,6 +736,72 @@ export async function compileAndLoadPackage(
     internal: loaded.internal,
     tests,
     defaultFx,
+  };
+}
+
+export interface LoadedLinkedWasmPackage {
+  linked: LinkedPackageResult;
+  compiled: WasmCompileOutput;
+  exports: Record<string, (...args: unknown[]) => unknown>;
+  internal: Record<string, (...args: unknown[]) => unknown>;
+  tests: Array<{ name: string; isRootPkg: boolean; run: (fx?: runtime.SplEffectContext) => Promise<unknown> }>;
+  defaultFx: runtime.SplEffectContext;
+  wasmInstance: WebAssembly.Instance;
+  wasmExports: Record<string, unknown>;
+}
+
+/**
+ * Whole-program WasmGC compilation and loading for a linked SPL package (WASM_SPEC.md §1).
+ */
+export async function compileAndLoadPackageWasm(
+  rootDir: string,
+  options: ResolveOptions & CompileOptions = {}
+): Promise<LoadedLinkedWasmPackage> {
+  const linked = await linkAndCheckPackage(rootDir, options);
+  const compiled = compileWasmProgram(linked.checked, options);
+
+  const defaultFx = runtime.createDefaultFx();
+  const ffiHandlers: Record<string, (...args: unknown[]) => unknown> = { ...(defaultFx.ffi ?? {}) };
+  const ffiAsyncHandlers: Record<string, (...args: unknown[]) => Promise<unknown>> = { ...(defaultFx.ffi_async ?? {}) };
+  const externHandlers: Record<string, (...args: unknown[]) => unknown> = {};
+
+  for (const bindings of linked.jsBindingsByDep.values()) {
+    if (bindings.runtimeModulePath && fs.existsSync(bindings.runtimeModulePath)) {
+      const modUrl = pathToFileURL(path.resolve(bindings.runtimeModulePath)).href;
+      const imported = (await import(modUrl)) as Record<string, unknown>;
+      for (const fb of bindings.fnBindings) {
+        const fn = imported[fb.exportName];
+        if (typeof fn === "function") {
+          externHandlers[fb.jsKey] = fn as (...args: unknown[]) => unknown;
+          if (fb.isAsync) {
+            ffiAsyncHandlers[fb.jsKey] = fn as (...args: unknown[]) => Promise<unknown>;
+          } else {
+            ffiHandlers[fb.jsKey] = fn as (...args: unknown[]) => unknown;
+          }
+        }
+      }
+    }
+  }
+  defaultFx.ffi = ffiHandlers;
+  defaultFx.ffi_async = ffiAsyncHandlers;
+
+  const loaded = await instantiateSplWasm(compiled.wasm, compiled.meta, externHandlers, defaultFx);
+  const rootPkgName = linked.graph.root.name;
+  const tests = loaded.tests.map((t) => {
+    const meta = linked.testOrigin.get(t.name);
+    const isRootPkg = meta ? meta.pkgName === rootPkgName : true;
+    return { ...t, isRootPkg };
+  });
+
+  return {
+    linked,
+    compiled,
+    exports: loaded.exports,
+    internal: loaded.internal,
+    tests,
+    defaultFx,
+    wasmInstance: loaded.wasmInstance,
+    wasmExports: loaded.wasmExports,
   };
 }
 

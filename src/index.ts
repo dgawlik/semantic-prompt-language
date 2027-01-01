@@ -12,10 +12,16 @@ export * from "./js_binder.js";
 export * from "./linker.js";
 export * from "./audit.js";
 export * from "./context.js";
+export * from "./wasm_emit.js";
+export * from "./wasm_ir.js";
+export * from "./wasm_runtime.js";
+export * from "./wasm_codegen.js";
 
 import { parse } from "./parser.js";
 import { CheckedProgram, checkProgram } from "./checker.js";
 import { CompileOptions, CompileOutput, compileProgram } from "./codegen.js";
+import { WasmCompileOutput, compileAndLoadWasm as compileAndLoadWasmChecked, compileWasmProgram } from "./wasm_codegen.js";
+import { LoadedWasmSplModule } from "./wasm_runtime.js";
 import { runTestWithTimeout } from "./linker.js";
 import * as runtime from "./runtime.js";
 
@@ -27,6 +33,20 @@ export function compile(source: string, options?: CompileOptions): CompileOutput
   const checked = check(source);
   const out = compileProgram(checked, options);
   return { ...out, checked };
+}
+
+export function compileWasm(source: string, options?: CompileOptions): WasmCompileOutput & { checked: CheckedProgram } {
+  const checked = check(source);
+  const out = compileWasmProgram(checked, options);
+  return { ...out, checked };
+}
+
+export async function compileAndLoadWasm(
+  source: string,
+  externHandlers?: Record<string, (...args: unknown[]) => unknown>
+): Promise<LoadedWasmSplModule & { compiled: WasmCompileOutput; checked: CheckedProgram }> {
+  const checked = check(source);
+  return compileAndLoadWasmChecked(checked, externHandlers);
 }
 
 export interface LoadedSplModule {
@@ -68,6 +88,29 @@ export async function runSplTests(
   timeoutMs = 5000
 ): Promise<TestRunResult[]> {
   const mod = compileAndLoad(source);
+  const results: TestRunResult[] = [];
+  for (const t of mod.tests) {
+    try {
+      await runTestWithTimeout(t.run, baseFx, timeoutMs);
+      results.push({ name: t.name, passed: true });
+    } catch (err) {
+      results.push({
+        name: t.name,
+        passed: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return results;
+}
+
+export async function runSplTestsWasm(
+  source: string,
+  baseFx: runtime.SplEffectContext = runtime.createDeniedTestFx(),
+  timeoutMs = 5000,
+  externHandlers?: Record<string, (...args: unknown[]) => unknown>
+): Promise<TestRunResult[]> {
+  const mod = await compileAndLoadWasm(source, externHandlers);
   const results: TestRunResult[] = [];
   for (const t of mod.tests) {
     try {

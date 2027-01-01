@@ -55,3 +55,38 @@ Concentric evolutionary implementation plan derived from [SPEC.md](SPEC.md).
 - [x] Add comprehensive stress-test suite (`test/runtime_toolchain.test.ts`) covering every row of RUNTIME.md §8 (zip-slip, zip-bomb, symlinks, HTTP rejection, diamond conflicts, circular imports, private visibility, hanging test timeout in `spl check`, `spl audit --diff` & `--deny`, `lib` vs `app` `spl run`, JS/TS live calls, `spl context` & `skills/spl-lang/SKILL.md`)
 - [x] Run full `npm run typecheck`, `npm test`, and end-to-end CLI workflow checks
 - [x] Check off all checkboxes in `SPRINTS.md` and report results
+
+---
+
+# SPL v6 Native WasmGC Backend Sprints ([WASM_SPEC.md](WASM_SPEC.md))
+
+## Sprint 9: WasmGC Binary Encoder, Core Type Hierarchy & Numeric/Scalar MVP
+- [x] Implement zero-dependency WasmGC binary encoder (`src/wasm_emit.ts`): LEB128/SLEB128, `rec`/`sub`/`struct`/`array`/`func` type sections, imports, globals, exports, element/code sections, `wasm:js-string` builtins, `return_call`/`call_ref`
+- [x] Implement host WasmGC runtime bridge (`src/wasm_runtime.ts`): `SplTrap` trap import, value marshaling (`jsToWasm`/`wasmToJs` with cycle-safe `FromJs`/`ToJs`), string/bigint/Map/Set/JSON/effect/Promise helpers
+- [x] Implement initial Typed WasmIR & compiler (`src/wasm_ir.ts`, `src/wasm_codegen.ts`) for Sprint 9 MVP: unboxed `f64`/`i32` scalars, finite-number & `-0` guards, `if/else`, `while`/`loop`, local bindings, direct & recursive functions, raw + validated exports
+- [x] Add Sprint 9 unit tests (`test/wasm_gc_core.test.ts`) validating `.wasm` binaries and verifying numeric parity & traps
+
+## Sprint 10: Composites, Row Polymorphism, ADTs, Pattern Matching & Closures
+- [x] Implement WasmGC nominal `struct` subtypes (`$Struct_<Name> <: $SplStructBase`), structural records (`$SplRecord`), tuples (`$SplTuple`), and dynamic `Array[T]` (`$SplArray`) with safe `Option[T]` indexing and `.set()`
+- [x] Implement compile-time field-ID tables and `$spl_get_field`/`$spl_set_field` dispatchers for row polymorphism and closed-shape enforcement
+- [x] Implement nominal `enum` ADTs (`$SplEnum`), exhaustive `match` decision trees (literals, types, variants, tuples, records, or-patterns, guards), and `?` early propagation
+- [x] Implement closure conversion (capture analysis, mutable `$Cell` heap boxing, lifted `$ClosureFn`, `call_ref`) and `for` loops
+- [x] Add Sprint 10 tests covering structs, rows, ADTs, pattern matching, arrays, and closures
+
+## Sprint 11: Traits, Uniform Dispatch, Strings/Collections, Reflection & FFI
+- [x] Implement operator traits (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Pow`, `Neg`, `Eq`, derived `!=`, `Ord`, derived `< <= > >=`), custom traits, `From`/`To`/`TryFrom`/`TryTo`, and uniform runtime dispatch on `Object`/unions
+- [x] Implement `string` (`wasm:js-string` + template strings + string methods), `bigint`, `symbol`, `Map[K, V]`, `Set[T]`, and `json_parse`/`json_stringify`
+- [x] Implement runtime reflection (`meta()`, `meta[T]()`, `type_name()`, `construct()`) via shared `desc_id` metadata tables
+- [x] Implement `extern fn`, `JsRef[T]`, `FromJs`/`ToJs`, and `pub fn` boundary validation wrappers in `<stem>.wasm.mjs`
+- [x] Add Sprint 11 tests verifying traits, reflection, collections, and FFI soundness
+
+## Sprint 12: Scoped Effects, Zero-Flag CPS Async Lowering & Multi-Module CLI Integration
+- [x] Implement scoped effect context (`__fx`) threading, core effects (`fs`, `net`, `proc`, `env`, `clock`, `rand`, `io`), custom `effect`/`async effect`, and `with_effects`
+- [x] Implement zero-flag CPS async lowering (`isAsync` functions, continuation closures, `host.promise_then`, async `if/match/while/loop/for/with_effects`, dual sync/async `map`/`filter`)
+- [x] Implement whole-program package linking for `--target wasm-gc` and wire `--target wasm-gc` into `src/index.ts` and `src/cli.ts` (`spl build`, `spl run`, `spl test`)
+- [x] Add Sprint 12 tests covering async effects, test sandboxing, multi-module packages, and CLI `--target wasm-gc`
+
+## Sprint 13: Full Suite Parity & Stress Testing (W1–W12)
+- [x] Add comprehensive WasmGC stress-test suite (`test/wasm_gc_stress.test.ts`) covering all 12 rows of `WASM_SPEC.md §7` including all 11 examples (`examples/01..11`) and `examples/lunar` compiled natively via `--target wasm-gc`
+- [x] Run full `npm run typecheck`, `npm test`, and CLI verification
+- [x] Check off all checkboxes in `SPRINTS.md` and report results

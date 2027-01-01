@@ -1,32 +1,29 @@
-# SPL v6 Lunar Pixel Shader (`examples/lunar`)
+# SPL v6 Total Lunar Eclipse Shader (`examples/lunar`)
 
-A real-time procedural 3D lunar animation pixel shader written in **SPL v6**, compiled via JavaScript into a standalone **WebAssembly 1.0** binary (`dist/lunar.wasm`) with exported linear memory.
+A real-time procedural **Total Lunar Eclipse (Blood Moon)** WebAssembly pixel shader written in **SPL v6** and compiled **natively to WasmGC** via `spl build --target wasm-gc` (zero intermediate JS compilation).
 
-## Architecture
+## Visual & Astronomical Features (`src/shader.spl`)
 
-- **`src/shader.spl`**: 100% pure numeric SPL v6 shader kernel (zero effects):
-  - Pure SPL 7th-order Taylor `sin_approx` / `cos_approx`, bilinear value noise, and 3-octave fBm.
-  - Seamless 3D spherical crater field (10 multi-scale impact craters with depressed bowls, rebound peaks, and raised ejecta rims) plus basaltic *maria* and highland regolith.
-  - Finite-difference bump-mapped surface normals, Lommel-Seeliger + Lambert dusty lunar reflectance, cool Earthshine on the shadowed hemisphere, Blood Moon total-eclipse umbra blending, phase-reactive atmospheric corona, and a two-layer twinkling starfield.
-- **`src/types.spl`**: Nominal structs, exhaustive `LunarPhase` enum, and `SceneLabel` trait.
-- **`src/main.spl`**: CLI ASCII moon preview renderer and `ffi_async` WASM verification bridge with mocked unit tests.
-- **`deps/wasm_shader/js_to_wasm.mjs`**: Zero-dependency JS → WebAssembly 1.0 compiler targeting `f64` math ops (`sqrt`, `floor`, `ceil`, `nearest`, `abs`), linear `WebAssembly.Memory`, and a native WASM `render_frame(w, h, t, phase, eclipse)` pixel loop.
-- **`index.html`**: Interactive canvas viewer (supports both `http://` and direct `file://` playback via `dist/lunar.wasm.js`).
+- **Continuous Eclipse Timeline (`P1 → U1 → U2 → MAX → U3 → U4 → P4`)**: Earth's curved umbra and penumbra sweep diagonally across the Moon's cratered disc.
+- **Turquoise Ozone Fringe (Chappuis Band)**: Realistic cyan-cobalt refracted border hugging Earth's curved shadow edge during partial eclipse.
+- **Danjon-Scale Blood Moon Totality**: Radial Rayleigh-scattered gradient from deep brick-maroon umbra core to glowing copper-vermilion and radiant fiery amber limb.
+- **Detailed 3D Lunar Surface**: Sculpted near-side basaltic *maria* (Imbrium, Serenitatis, Tranquillitatis, Procellarum, Fecunditatis), 12 multi-scale 3D impact craters with bump-mapped normals, radiating bright Tycho ejecta rays, and subtle lunar libration.
+- **Emerging Milky Way & 3-Layer Starfield**: Faint background stars and a diagonal Milky Way dust band brighten dynamically as the Moon slips into totality, paired with phase-reactive lunar corona and subtle 4-point diffraction spikes.
 
 ## Commands
 
 ```bash
-# Typecheck all modules and run embedded SPL unit tests
-spl check examples/lunar --all-tests
+# Typecheck all modules and run embedded tests natively on WasmGC
+spl check examples/lunar --target wasm-gc --all-tests
 
-# Audit inferred effects across modules and dependencies
+# Audit inferred effects (src/shader.spl is 100% [pure])
 spl audit examples/lunar
 
-# Render ASCII lunar preview directly from SPL
-spl run examples/lunar
+# Render an ASCII eclipse preview in the terminal via WasmGC
+spl run examples/lunar --target wasm-gc
 
-# Compile SPL -> JS -> WebAssembly (dist/lunar.wasm + dist/lunar.wasm.js)
+# Build native WasmGC shader (`dist/shader.wasm` + `dist/shader.wasm.js` for file:// playback)
 node examples/lunar/scripts/build_wasm.mjs
 ```
 
-Open `examples/lunar/index.html` in any browser to view the live WebAssembly lunar animation (drag horizontally to scrub lunar phases, or toggle Blood Moon Eclipse).
+Open `examples/lunar/index.html` in any modern browser to watch and scrub the live WebAssembly Total Lunar Eclipse animation.

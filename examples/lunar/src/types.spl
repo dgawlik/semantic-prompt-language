@@ -1,21 +1,19 @@
-// Lunar Shader — Domain Types, Phase Classification & Scene Description
+// Lunar Eclipse — Astronomical Stage Classification & Scene Description
 module types;
 
-pub enum LunarPhase {
-  NewMoon,
-  WaxingCrescent,
-  FirstQuarter,
-  WaxingGibbous,
+pub enum EclipseStage {
   FullMoon,
-  WaningGibbous,
-  LastQuarter,
-  WaningCrescent,
+  PenumbralIngress,
+  PartialIngress,
+  Totality,
+  PartialEgress,
+  PenumbralEgress,
 }
 
-pub struct LunarScene {
+pub struct EclipseScene {
   time_sec: number,
-  phase_rad: number,
-  eclipse: number,
+  progress: number,
+  danjon: number,
   width: number,
   height: number,
 }
@@ -24,54 +22,46 @@ pub trait SceneLabel {
   fn describe(self) -> string;
 }
 
-pub fn phase_name(p: LunarPhase) -> string {
-  match p {
-    LunarPhase::NewMoon => "New Moon",
-    LunarPhase::WaxingCrescent => "Waxing Crescent",
-    LunarPhase::FirstQuarter => "First Quarter",
-    LunarPhase::WaxingGibbous => "Waxing Gibbous",
-    LunarPhase::FullMoon => "Full Moon",
-    LunarPhase::WaningGibbous => "Waning Gibbous",
-    LunarPhase::LastQuarter => "Last Quarter",
-    LunarPhase::WaningCrescent => "Waning Crescent",
+pub fn stage_name(s: EclipseStage) -> string {
+  match s {
+    EclipseStage::FullMoon => "Full Moon",
+    EclipseStage::PenumbralIngress => "Penumbral Ingress (P1)",
+    EclipseStage::PartialIngress => "Partial Eclipse (U1)",
+    EclipseStage::Totality => "Total Eclipse · Blood Moon",
+    EclipseStage::PartialEgress => "Partial Egress (U3)",
+    EclipseStage::PenumbralEgress => "Penumbral Egress (P4)",
   }
 }
 
-pub fn classify_phase(phase_rad: number) -> LunarPhase {
-  let two_pi = 6.283185307179586;
-  let shifted = phase_rad + 1.5707963267948966;
-  let wraps = (shifted / two_pi).floor();
-  let norm = (shifted - (wraps * two_pi)) / two_pi;
-  if (norm < 0.0625) or (norm >= 0.9375) {
-    LunarPhase::NewMoon
-  } else if norm < 0.1875 {
-    LunarPhase::WaxingCrescent
-  } else if norm < 0.3125 {
-    LunarPhase::FirstQuarter
-  } else if norm < 0.4375 {
-    LunarPhase::WaxingGibbous
-  } else if norm < 0.5625 {
-    LunarPhase::FullMoon
-  } else if norm < 0.6875 {
-    LunarPhase::WaningGibbous
-  } else if norm < 0.8125 {
-    LunarPhase::LastQuarter
+// Classifies eclipse contact timeline `progress` in [-1.6, +1.6]
+pub fn classify_eclipse(progress: number) -> EclipseStage {
+  if (progress < -1.32) or (progress > 1.32) {
+    EclipseStage::FullMoon
+  } else if progress < -0.96 {
+    EclipseStage::PenumbralIngress
+  } else if progress < -0.32 {
+    EclipseStage::PartialIngress
+  } else if progress <= 0.32 {
+    EclipseStage::Totality
+  } else if progress <= 0.96 {
+    EclipseStage::PartialEgress
   } else {
-    LunarPhase::WaningCrescent
+    EclipseStage::PenumbralEgress
   }
 }
 
-impl SceneLabel for LunarScene {
+impl SceneLabel for EclipseScene {
   fn describe(self) -> string {
-    let phase = phase_name(classify_phase(self.phase_rad));
-    let mode = if self.eclipse > 0.5 { "Blood Moon Eclipse" } else { "Lunar Orbit" };
-    `${mode} · ${phase} · ${self.width}x${self.height}`
+    let stage = stage_name(classify_eclipse(self.progress));
+    `Lunar Eclipse · ${stage} · ${self.width}x${self.height}`
   }
 }
 
-test "classify_phase maps orbital angles to lunar phase names" {
-  assert_eq(phase_name(classify_phase(-1.5707963267948966)), "New Moon");
-  assert_eq(phase_name(classify_phase(0)), "First Quarter");
-  assert_eq(phase_name(classify_phase(1.5707963267948966)), "Full Moon");
-  assert_eq(phase_name(classify_phase(3.141592653589793)), "Last Quarter");
+test "classify_eclipse maps contact timeline to astronomical stages" {
+  assert_eq(stage_name(classify_eclipse(-1.5)), "Full Moon");
+  assert_eq(stage_name(classify_eclipse(-1.1)), "Penumbral Ingress (P1)");
+  assert_eq(stage_name(classify_eclipse(-0.6)), "Partial Eclipse (U1)");
+  assert_eq(stage_name(classify_eclipse(0)), "Total Eclipse · Blood Moon");
+  assert_eq(stage_name(classify_eclipse(0.6)), "Partial Egress (U3)");
+  assert_eq(stage_name(classify_eclipse(1.1)), "Penumbral Egress (P4)");
 }

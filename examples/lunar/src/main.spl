@@ -1,14 +1,14 @@
-// Lunar WebAssembly Shader — CLI Entrypoint, ASCII Preview & WASM Verification Bridge
+// Total Lunar Eclipse WebAssembly Shader — CLI Entrypoint & ASCII Preview
 // Run with:
-//   spl check examples/lunar
-//   spl run examples/lunar
+//   spl check examples/lunar --target wasm-gc --all-tests
+//   spl run   examples/lunar --target wasm-gc
+//   spl build examples/lunar/src/shader.spl --target wasm-gc --out examples/lunar/dist
 //   node examples/lunar/scripts/build_wasm.mjs
 
 module lunar_shader;
 
-import self::types::{LunarScene, SceneLabel};
-import self::shader::{shade_lunar_pixel, unpack_r, unpack_g, unpack_b};
-import wasm_shader;
+import self::types::{EclipseScene, SceneLabel};
+import self::shader::{shade_eclipse_pixel, unpack_r, unpack_g, unpack_b};
 
 fn luma_glyph(lum: number) -> string {
   if lum > 205 {
@@ -21,19 +21,19 @@ fn luma_glyph(lum: number) -> string {
     "+"
   } else if lum > 48 {
     ":"
-  } else if lum > 24 {
+  } else if lum > 20 {
     "."
   } else {
     " "
   }
 }
 
-pub fn render_ascii_moon(
+pub fn render_ascii_eclipse(
   cols: number,
   rows: number,
   t: number,
-  phase: number,
-  eclipse: number
+  progress: number,
+  danjon: number
 ) -> string {
   let out = "";
   let y = 0;
@@ -41,10 +41,9 @@ pub fn render_ascii_moon(
     let line = "";
     let x = 0;
     while x < cols {
-      // Aspect-correct terminal characters (cells are ~2x taller than wide)
       let px = x + 0.5;
       let py = (y + 0.5) * 2;
-      let packed = shade_lunar_pixel(px, py, cols, rows * 2, t, phase, eclipse);
+      let packed = shade_eclipse_pixel(px, py, cols, rows * 2, t, progress, danjon);
       let r = unpack_r(packed);
       let g = unpack_g(packed);
       let b = unpack_b(packed);
@@ -58,46 +57,25 @@ pub fn render_ascii_moon(
   out
 }
 
-pub fn verify_shader_wasm(shader_js: string) -[ffi_async]-> Result[number, Error] {
-  let summary = wasm_shader.compileShaderJsToWasmSummary(shader_js)?;
-  if !summary.valid {
-    return Err({ code: "WasmInvalid", message: "Compiled lunar.wasm failed WebAssembly.validate()" });
-  }
-  Ok(summary.byte_length)
-}
-
 pub fn main() -> string {
-  let scene = LunarScene {
+  let scene = EclipseScene {
     time_sec: 1.2,
-    phase_rad: 0.85,
-    eclipse: 0,
+    progress: -0.58,
+    danjon: 0.72,
     width: 44,
     height: 22,
   };
   let header = SceneLabel::describe(scene);
-  let frame = render_ascii_moon(scene.width, scene.height, scene.time_sec, scene.phase_rad, scene.eclipse);
+  let frame = render_ascii_eclipse(scene.width, scene.height, scene.time_sec, scene.progress, scene.danjon);
   `${header}\n${frame}`
 }
 
-test "ASCII moon preview renders lit lunar disc" {
-  let frame = render_ascii_moon(24, 12, 0.5, 1.5707963267948966, 0);
+test "ASCII eclipse preview renders curved shadow across lunar disc" {
+  let frame = render_ascii_eclipse(24, 12, 0.5, -0.55, 0.72);
   assert_eq(frame.contains("#") or frame.contains("@") or frame.contains("*"), true);
 }
 
-test "verify_shader_wasm validates via mocked wasm_shader ffi_async" {
-  with_effects {
-    ffi_async: {
-      "wasm_shader::compileShaderJsToWasmSummary": (_js: string) => ({
-        valid: true,
-        byte_length: 2048,
-        export_count: 14,
-        center_rgba: 4289374890,
-        sky_rgba: 4279504390,
-        frame_pixels: 1024,
-      }),
-    },
-  } {
-    let res = verify_shader_wasm("function __spl_shade_lunar_pixel() { return 0; }");
-    assert_eq(res, Ok(2048));
-  }
+test "main describes partial lunar eclipse" {
+  let out = main();
+  assert_eq(out.contains("Partial Eclipse"), true);
 }

@@ -11,6 +11,9 @@ import {
   compile,
   compileAndLoad,
   compileAndLoadPackage,
+  compileAndLoadPackageWasm,
+  compileAndLoadWasm,
+  compileWasm,
   createDefaultFx,
   createDeniedTestFx,
   findPackageRoot,
@@ -20,6 +23,7 @@ import {
   isEnumTag,
   linkAndCheckPackage,
   runSplTests,
+  runSplTestsWasm,
   runTestWithTimeout,
   scaffoldPackage,
   serializeLockfile,
@@ -36,10 +40,10 @@ function printHelp(): void {
       "  spl init [dir] [--app | --lib] [--name <pkg>] [--force]",
       "  spl install [dir] [--frozen]",
       "  spl update [dir]",
-      "  spl check [path] [--all-tests] [--no-tests] [--timeout <ms>] [--frozen]",
-      "  spl test [path] [--filter <pattern>] [--all] [--timeout <ms>]",
-      "  spl build [path] [--out <dir>] [--runtime <import-spec>]",
-      "  spl run [path] [--fn <name>] [--args <json-array>]",
+      "  spl check [path] [--all-tests] [--no-tests] [--timeout <ms>] [--frozen] [--target <js|wasm-gc>]",
+      "  spl test [path] [--filter <pattern>] [--all] [--timeout <ms>] [--target <js|wasm-gc>]",
+      "  spl build [path] [--out <dir>] [--runtime <import-spec>] [--target <js|wasm-gc>]",
+      "  spl run [path] [--fn <name>] [--args <json-array>] [--target <js|wasm-gc>]",
       "  spl audit [path] [--diff] [--json] [--deny <effect>]",
       "  spl context [path] [--json] [--deps-only] [--max-bytes <n>]",
       "  spl inspect [path] [--json]",
@@ -74,7 +78,7 @@ function getPositionalTarget(argv: string[]): string | undefined {
     if (tok === "--") break;
     if (tok.startsWith("-")) {
       // Skip value for known value-taking flags
-      if (["--name", "--timeout", "--filter", "--out", "--runtime", "--fn", "--args", "--deny", "--max-bytes"].includes(tok)) {
+      if (["--name", "--timeout", "--filter", "--out", "--runtime", "--fn", "--args", "--deny", "--max-bytes", "--target"].includes(tok)) {
         i++;
       }
       continue;
@@ -163,13 +167,18 @@ async function main(): Promise<void> {
         const allTests = argv.includes("--all-tests");
         const frozen = argv.includes("--frozen");
         const timeoutFlag = getFlag(argv, "--timeout");
+        const targetKind = getFlag(argv, "--target") ?? "js";
+        if (targetKind !== "js" && targetKind !== "wasm-gc") {
+          throw new Error(`Unknown --target '${targetKind}'; expected 'js' or 'wasm-gc'`);
+        }
 
         if (target.mode === "file") {
           const source = fs.readFileSync(target.filePath, "utf8");
           const checked = check(source);
           if (!noTests && checked.tests.length > 0) {
             const timeoutMs = timeoutFlag ? Number(timeoutFlag) : 5000;
-            const results = await runSplTests(source, createDeniedTestFx(), timeoutMs);
+            const runner = targetKind === "wasm-gc" ? runSplTestsWasm : runSplTests;
+            const results = await runner(source, createDeniedTestFx(), timeoutMs);
             const failed = results.filter((r) => !r.passed);
             if (failed.length > 0) {
               for (const f of failed) console.error(`FAIL ${f.name}: ${f.error}`);
@@ -182,7 +191,10 @@ async function main(): Promise<void> {
           return;
         }
 
-        const loaded = await compileAndLoadPackage(target.rootDir, { frozen });
+        const loaded =
+          targetKind === "wasm-gc"
+            ? await compileAndLoadPackageWasm(target.rootDir, { frozen })
+            : await compileAndLoadPackage(target.rootDir, { frozen });
         const timeoutMs = timeoutFlag ? Number(timeoutFlag) : loaded.linked.graph.root.manifest?.testTimeoutMs ?? 5000;
         const selectedTests = allTests ? loaded.tests : loaded.tests.filter((t) => t.isRootPkg);
         let passed = 0;
@@ -217,11 +229,16 @@ async function main(): Promise<void> {
         const filter = getFlag(argv, "--filter");
         const allTests = argv.includes("--all") || argv.includes("--all-tests");
         const timeoutFlag = getFlag(argv, "--timeout");
+        const targetKind = getFlag(argv, "--target") ?? "js";
+        if (targetKind !== "js" && targetKind !== "wasm-gc") {
+          throw new Error(`Unknown --target '${targetKind}'; expected 'js' or 'wasm-gc'`);
+        }
 
         if (target.mode === "file") {
           const source = fs.readFileSync(target.filePath, "utf8");
           const timeoutMs = timeoutFlag ? Number(timeoutFlag) : 5000;
-          const results = (await runSplTests(source, createDeniedTestFx(), timeoutMs)).filter(
+          const runner = targetKind === "wasm-gc" ? runSplTestsWasm : runSplTests;
+          const results = (await runner(source, createDeniedTestFx(), timeoutMs)).filter(
             (r) => !filter || r.name.includes(filter)
           );
           let failed = 0;
@@ -237,7 +254,10 @@ async function main(): Promise<void> {
           return;
         }
 
-        const loaded = await compileAndLoadPackage(target.rootDir);
+        const loaded =
+          targetKind === "wasm-gc"
+            ? await compileAndLoadPackageWasm(target.rootDir)
+            : await compileAndLoadPackage(target.rootDir);
         const timeoutMs = timeoutFlag ? Number(timeoutFlag) : loaded.linked.graph.root.manifest?.testTimeoutMs ?? 5000;
         const selected = (allTests ? loaded.tests : loaded.tests.filter((t) => t.isRootPkg)).filter(
           (t) => !filter || t.name.includes(filter)
@@ -259,14 +279,32 @@ async function main(): Promise<void> {
 
       case "build": {
         const target = resolveTarget(getPositionalTarget(argv));
-        const runtimeImport = getFlag(argv, "--runtime") ?? "spl-lang/runtime";
+        const targetKind = getFlag(argv, "--target") ?? "js";
+        if (targetKind !== "js" && targetKind !== "wasm-gc") {
+          throw new Error(`Unknown --target '${targetKind}'; expected 'js' or 'wasm-gc'`);
+        }
+        const runtimeImport =
+          getFlag(argv, "--runtime") ?? (targetKind === "wasm-gc" ? "spl-lang/wasm-runtime" : "spl-lang/runtime");
 
         if (target.mode === "file") {
           const outDir = path.resolve(getFlag(argv, "--out") ?? "dist-spl");
           const source = fs.readFileSync(target.filePath, "utf8");
-          const { js, dts, effectsManifest } = compile(source, { runtimeImport });
           const stem = path.basename(target.filePath, path.extname(target.filePath));
           fs.mkdirSync(outDir, { recursive: true });
+          if (targetKind === "wasm-gc") {
+            const { wasm, loaderJs, dts, effectsManifest } = compileWasm(source, { runtimeImport });
+            const wasmOut = path.join(outDir, `${stem}.wasm`);
+            const loaderOut = path.join(outDir, `${stem}.wasm.mjs`);
+            const dtsOut = path.join(outDir, `${stem}.d.ts`);
+            const effOut = path.join(outDir, `${stem}.effects.json`);
+            fs.writeFileSync(wasmOut, wasm);
+            fs.writeFileSync(loaderOut, loaderJs, "utf8");
+            fs.writeFileSync(dtsOut, dts, "utf8");
+            fs.writeFileSync(effOut, JSON.stringify(effectsManifest, null, 2), "utf8");
+            console.log(`Built (wasm-gc):\n  ${wasmOut}\n  ${loaderOut}\n  ${dtsOut}\n  ${effOut}`);
+            return;
+          }
+          const { js, dts, effectsManifest } = compile(source, { runtimeImport });
           const jsOut = path.join(outDir, `${stem}.js`);
           const dtsOut = path.join(outDir, `${stem}.d.ts`);
           const effOut = path.join(outDir, `${stem}.effects.json`);
@@ -278,9 +316,26 @@ async function main(): Promise<void> {
         }
 
         const outDir = path.resolve(getFlag(argv, "--out") ?? path.join(target.rootDir, "dist"));
+        fs.mkdirSync(outDir, { recursive: true });
+        if (targetKind === "wasm-gc") {
+          const loaded = await compileAndLoadPackageWasm(target.rootDir, { runtimeImport });
+          const stem = loaded.linked.graph.root.name.replace(/[^A-Za-z0-9_-]/g, "_");
+          const wasmOut = path.join(outDir, `${stem}.wasm`);
+          const loaderOut = path.join(outDir, `${stem}.wasm.mjs`);
+          const dtsOut = path.join(outDir, `${stem}.d.ts`);
+          const effOut = path.join(outDir, `${stem}.effects.json`);
+          fs.writeFileSync(wasmOut, loaded.compiled.wasm);
+          fs.writeFileSync(loaderOut, loaded.compiled.loaderJs, "utf8");
+          fs.writeFileSync(dtsOut, loaded.compiled.dts, "utf8");
+          fs.writeFileSync(effOut, JSON.stringify(loaded.compiled.effectsManifest, null, 2), "utf8");
+          console.log(
+            `Built package '${loaded.linked.graph.root.name}' (wasm-gc):\n  ${wasmOut}\n  ${loaderOut}\n  ${dtsOut}\n  ${effOut}`
+          );
+          return;
+        }
+
         const loaded = await compileAndLoadPackage(target.rootDir, { runtimeImport });
         const stem = loaded.linked.graph.root.name.replace(/[^A-Za-z0-9_-]/g, "_");
-        fs.mkdirSync(outDir, { recursive: true });
         const jsOut = path.join(outDir, `${stem}.js`);
         const dtsOut = path.join(outDir, `${stem}.d.ts`);
         const effOut = path.join(outDir, `${stem}.effects.json`);
@@ -297,10 +352,14 @@ async function main(): Promise<void> {
         const fnName = fnFlag ?? "main";
         const rawArgs = getFlag(argv, "--args");
         const args = rawArgs ? (JSON.parse(rawArgs) as unknown[]) : [];
+        const targetKind = getFlag(argv, "--target") ?? "js";
+        if (targetKind !== "js" && targetKind !== "wasm-gc") {
+          throw new Error(`Unknown --target '${targetKind}'; expected 'js' or 'wasm-gc'`);
+        }
 
         if (target.mode === "file") {
           const source = fs.readFileSync(target.filePath, "utf8");
-          const mod = compileAndLoad(source);
+          const mod = targetKind === "wasm-gc" ? await compileAndLoadWasm(source) : compileAndLoad(source);
           const fn = mod.exports[fnName] ?? mod.internal[fnName];
           if (!fn) {
             console.error(`Function '${fnName}' not found in '${target.filePath}'`);
@@ -312,7 +371,10 @@ async function main(): Promise<void> {
           return;
         }
 
-        const loaded = await compileAndLoadPackage(target.rootDir);
+        const loaded =
+          targetKind === "wasm-gc"
+            ? await compileAndLoadPackageWasm(target.rootDir)
+            : await compileAndLoadPackage(target.rootDir);
         const rootPkg = loaded.linked.graph.root;
         if (rootPkg.kind === "lib" && !fnFlag) {
           console.error(

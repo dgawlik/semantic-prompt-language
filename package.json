@@ -5,6 +5,11 @@
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": "./dist/src/index.js",
+    "./runtime": "./dist/src/runtime.js",
+    "./wasm-runtime": "./dist/src/wasm_runtime.js"
+  },
   "bin": {
     "spl": "./dist/src/cli.js"
   },
