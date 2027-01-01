@@ -1,0 +1,62 @@
+// Example 09: Zero-Wrapper Runtime Reflection & Type-Checked Constructors
+// Covers SPEC §7.1, §7.2
+
+module runtime_reflection;
+
+pub struct Profile {
+  username: string,
+  level: number,
+  active: boolean,
+}
+
+pub enum Role {
+  Guest,
+  Member(string),
+}
+
+pub fn inspect_primitives() -> Array[string] {
+  [
+    42.meta().name,
+    "hello".meta().name,
+    true.meta().name,
+    99n.meta().name,
+    null.meta().name,
+  ]
+}
+
+pub fn empty_generic_array_type() -> string {
+  // Even an empty Array[Profile] carries its reified element descriptor via [SPL_META]!
+  let profiles: Array[Profile] = [];
+  profiles.meta().name
+}
+
+pub fn struct_field_names() -> Array[string] {
+  let info = meta[Profile]();
+  map(info.fields, (f: FieldInfo) => f.name)
+}
+
+pub fn dynamic_construct_demo(valid: boolean) -> boolean {
+  let info = meta[Profile]();
+  let res = if valid {
+    info.construct(["ada", 99, true])
+  } else {
+    // Runtime type validation rejects wrong field type safely with Result::Err!
+    info.construct(["ada", "not-a-number", true])
+  };
+  res.is_ok()
+}
+
+pub fn main() -> string {
+  let info = meta[Profile]();
+  `${info.module}::${info.name} (${info.kind})`
+}
+
+test "runtime reflection on primitives, empty arrays, fields, and dynamic constructors" {
+  assert_eq(inspect_primitives(), ["number", "string", "boolean", "bigint", "Null"]);
+  assert_eq(empty_generic_array_type(), "Array[Profile]");
+  assert_eq(struct_field_names(), ["username", "level", "active"]);
+  assert_eq(dynamic_construct_demo(true), true);
+  assert_eq(dynamic_construct_demo(false), false);
+  let r = Role::Member("ops");
+  assert_eq(r.type_name(), "Role");
+}

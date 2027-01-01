@@ -1,0 +1,143 @@
+// Example 11: Full Mini-Application — Order Pricing & Fulfillment Pipeline
+// Combines ADTs, structs, traits, row polymorphism, UFCS, `?`, effects, JSON & reflection.
+
+module order_pipeline;
+
+pub struct LineItem {
+  sku: string,
+  qty: number,
+  unit_price: number,
+}
+
+pub struct Order {
+  id: string,
+  customer: string,
+  items: Array[LineItem],
+}
+
+pub enum Discount {
+  None,
+  Percent(number),
+  Flat { amount: number },
+}
+
+pub enum Fulfillment {
+  Accepted { order_id: string, total: number, timestamp_ms: number },
+  Rejected { order_id: string, reason: string },
+}
+
+pub async effect OrderRepo {
+  fn save(id: string, payload_json: string) -> Result[Null, Error];
+}
+
+trait Priced {
+  fn line_total(self) -> number;
+}
+
+impl Priced for LineItem {
+  fn line_total(self) -> number {
+    self.qty * self.unit_price
+  }
+}
+
+// Row-polymorphic helper accepting any object with a readable `id: string`
+fn format_ref(entity: { readonly id: string, .. }) -> string {
+  `#${entity.id}`
+}
+
+fn subtotal(items: Array[LineItem]) -> number {
+  let sum = 0;
+  for item in items {
+    sum = sum + item.line_total();
+  }
+  sum
+}
+
+fn apply_discount(amount: number, discount: Discount) -> number {
+  let after = match discount {
+    Discount::None => amount,
+    Discount::Percent(pct) => amount - ((amount * pct) / 100),
+    Discount::Flat { amount: flat } => amount - flat,
+  };
+  if after < 0 { 0 } else { after }
+}
+
+pub fn process_order(order: Order, discount: Discount) -[clock, OrderRepo]-> Result[Fulfillment, Error] {
+  if order.items.len() == 0 {
+    return Ok(Fulfillment::Rejected {
+      order_id: order.id,
+      reason: `Order ${order.format_ref()} has no items`,
+    });
+  }
+
+  let total = order.items |> subtotal() |> apply_discount(discount);
+  let ts = clock.now_ms();
+  let receipt = Fulfillment::Accepted {
+    order_id: order.id,
+    total: total,
+    timestamp_ms: ts,
+  };
+  let encoded = json_stringify(receipt)?;
+  OrderRepo.save(order.id, encoded)?;
+  Ok(receipt)
+}
+
+pub fn main() -> number {
+  let items = [
+    LineItem { sku: "BOOK-1", qty: 2, unit_price: 25 },
+    LineItem { sku: "PEN-9", qty: 5, unit_price: 2 },
+  ];
+  items |> subtotal() |> apply_discount(Discount::Percent(10))
+}
+
+test "order pipeline accepts valid order and persists JSON via mocked effects" {
+  let saved = Map[string, string]();
+  let order = Order {
+    id: "ORD-100",
+    customer: "Ada",
+    items: [
+      LineItem { sku: "GPU", qty: 1, unit_price: 200 },
+      LineItem { sku: "CABLE", qty: 2, unit_price: 25 },
+    ],
+  };
+
+  with_effects {
+    clock: {
+      now_ms: () => 1700000000000,
+    },
+    OrderRepo: {
+      save: (id: string, payload: string) => {
+        saved.set(id, payload);
+        Ok(null)
+      },
+    },
+  } {
+    let res = process_order(order, Discount::Flat { amount: 50 });
+    assert_eq(
+      res,
+      Ok(Fulfillment::Accepted {
+        order_id: "ORD-100",
+        total: 200,
+        timestamp_ms: 1700000000000,
+      })
+    );
+    assert_eq(saved.has("ORD-100"), true);
+  }
+}
+
+test "order pipeline rejects empty order without touching repo" {
+  let empty = Order { id: "ORD-EMPTY", customer: "Bob", items: [] };
+  with_effects {
+    clock: { now_ms: () => 0 },
+    OrderRepo: { save: (_id: string, _p: string) => Ok(null) },
+  } {
+    let res = process_order(empty, Discount::None);
+    assert_eq(
+      res,
+      Ok(Fulfillment::Rejected {
+        order_id: "ORD-EMPTY",
+        reason: "Order #ORD-EMPTY has no items",
+      })
+    );
+  }
+}

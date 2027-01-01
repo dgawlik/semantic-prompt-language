@@ -1,0 +1,62 @@
+// Example 06: Conversions (From/To, TryFrom/TryTo), Option/Result, ? & Safe Indexing
+// Covers SPEC §3.2, §6
+
+module conversions_and_error_handling;
+
+// Safe parsing & `?` early-return propagation with Result
+pub fn parse_and_sum(a_raw: string, b_raw: string) -> Result[number, Error] {
+  let a = a_raw.try_to[number]()?;
+  let b = b_raw.try_to[number]()?;
+  Ok(a + b)
+}
+
+// Fallible bigint <-> number conversion
+pub fn number_to_bigint_safe(n: number) -> Result[bigint, Error] {
+  n.try_to[bigint]()
+}
+
+// Safe Option `?` propagation + nested-null indexing (Array[number | Null])
+pub fn get_first_plus_second(nums: Array[number]) -> Option[number] {
+  let first = nums[0]?;
+  let second = nums[1]?;
+  Some(first + second)
+}
+
+pub fn probe_nullable_array(idx: number) -> string {
+  let items: Array[number | Null] = [null, 99];
+  match items[idx] {
+    Some(v) => match v {
+      n: number => "value:" + n.to[string](),
+      null => "stored-null",
+    },
+    None => "out-of-bounds",
+  }
+}
+
+pub fn safe_write(items: Array[number], idx: number, val: number) -> boolean {
+  // Fallible `.set(idx, val)` returns Result[Null, BoundsError] instead of trapping!
+  items.set(idx, val).is_ok()
+}
+
+pub fn main() -> string {
+  match parse_and_sum("19", "23") {
+    Ok(n) => `sum=${n.to[string]()}`,
+    Err(e) => `err=${e.message}`,
+  }
+}
+
+test "conversions, ? propagation, and safe indexing" {
+  assert_eq(parse_and_sum("10", "32"), Ok(42));
+  assert_eq(parse_and_sum("10", "nope").is_err(), true);
+  assert_eq(number_to_bigint_safe(42), Ok(42n));
+  assert_eq(number_to_bigint_safe(3.5).is_err(), true);
+  assert_eq(get_first_plus_second([10, 20]), Some(30));
+  assert_eq(get_first_plus_second([10]), None);
+  assert_eq(probe_nullable_array(0), "stored-null");
+  assert_eq(probe_nullable_array(1), "value:99");
+  assert_eq(probe_nullable_array(5), "out-of-bounds");
+  let arr = [1, 2, 3];
+  assert_eq(safe_write(arr, 1, 99), true);
+  assert_eq(arr[1], Some(99));
+  assert_eq(safe_write(arr, 99, 0), false);
+}

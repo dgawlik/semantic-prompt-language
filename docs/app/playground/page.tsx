@@ -3,9 +3,9 @@ import { ArrowLeft } from "lucide-react";
 import { InteractiveTranslator } from "@/components/InteractiveTranslator";
 
 export const metadata = {
-  title: "SPL v5 Playground — Translate Natural Language to Verified SPL",
+  title: "SPL v6 Playground — Typecheck, Audit, Compile & Run SPL Live",
   description:
-    "Interactive SPL v5 playground powered by gpt-6-luna Lark CFG, live web search & fetch, direct Node.js AST interpretation, and deterministic strict replay.",
+    "Interactive SPL v6 compiler playground: test Algebraic Subtyping, Pony/Pyret flat operators, inferred effects, with_effects unit tests, and inspect emitted ESM JS & TypeScript .d.ts.",
 };
 
 export default function PlaygroundPage() {
@@ -22,20 +22,18 @@ export default function PlaygroundPage() {
               Back to Overview
             </Link>
             <h1 className="text-3xl font-black tracking-tight text-neutral-950 sm:text-4xl">
-              SPL v5 <span className="text-red-600">Playground</span>
+              SPL v6 <span className="text-red-600">Playground</span>
             </h1>
             <p className="mt-2 max-w-2xl text-sm text-neutral-600">
-              Write plain-English workflow instructions, translate live via{" "}
-              <code className="font-semibold text-neutral-950">gpt-6-luna</code> catalog-specialized Lark CFG, inspect
-              the statically verified <code className="font-semibold text-neutral-950">.spl</code> source &amp;
-              capabilities, and interpret the AST directly in Node.js with live{" "}
-              <code className="font-semibold text-neutral-950">web.search</code> &amp;{" "}
-              <code className="font-semibold text-neutral-950">web.fetch</code>.
+              Edit SPL v6 source live, inspect Algebraic Subtyping signatures and inferred effect manifests, view
+              generated <code className="font-semibold text-neutral-950">ESM JS + .d.ts</code>, and execute{" "}
+              <code className="font-semibold text-neutral-950">main()</code> + embedded{" "}
+              <code className="font-semibold text-neutral-950">test</code> blocks in a denied-by-default effect sandbox.
             </p>
           </div>
           <div className="font-mono text-[11px] uppercase tracking-wider text-neutral-500">
-            Sandbox: <span className="font-bold text-neutral-950">Web + LLM</span> ·{" "}
-            <span className="font-bold text-red-600">FS &amp; Shell Restricted</span>
+            Runtime: <span className="font-bold text-neutral-950">Zero-Dep SPL v6</span> ·{" "}
+            <span className="font-bold text-red-600">No API Key Required</span>
           </div>
         </div>
 

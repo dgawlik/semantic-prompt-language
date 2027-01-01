@@ -1,0 +1,1172 @@
+import {
+  BlockExpr,
+  EnumDecl,
+  Expr,
+  FnDecl,
+  MatchArm,
+  Pattern,
+  Stmt,
+  StructDecl,
+  TypeAst,
+} from "./ast.js";
+import { CheckedFnInfo, CheckedProgram } from "./checker.js";
+import { Ty, formatTy } from "./types.js";
+
+export interface CompileOptions {
+  runtimeImport?: string;
+}
+
+export interface EffectManifestEntry {
+  isPub: boolean;
+  isAsync: boolean;
+  isEffectPolymorphic: boolean;
+  effects: string[];
+}
+
+export interface CompileOutput {
+  js: string;
+  bodyJs: string;
+  dts: string;
+  effectsManifest: Record<string, EffectManifestEntry>;
+}
+
+export function compileProgram(checked: CheckedProgram, options: CompileOptions = {}): CompileOutput {
+  const runtimeImport = options.runtimeImport ?? "spl-lang/runtime";
+  const lines: string[] = [];
+  const dtsLines: string[] = [];
+  const effectsManifest: Record<string, EffectManifestEntry> = {};
+
+  let tmpId = 0;
+  const freshTmp = (prefix = "__t"): string => `${prefix}${++tmpId}`;
+
+  const isAsyncExpr = (expr: Expr): boolean => {
+    switch (expr.kind) {
+      case "method_call": {
+        const info = checked.exprInfo.get(expr);
+        if (info?.methodCall?.kind === "effect" && info.methodCall.isAsyncEffect) return true;
+        if (info?.methodCall?.kind === "ufcs") {
+          const fn = checked.functions.get(info.methodCall.targetName);
+          if (fn?.isAsync) return true;
+        }
+        if (isAsyncExpr(expr.object)) return true;
+        if (expr.args.some(isAsyncExpr)) return true;
+        if (info?.methodCall?.targetName === "arr.map" || info?.methodCall?.targetName === "arr.filter") {
+          if (expr.args[0] && callbackIsAsync(expr.args[0])) return true;
+        }
+        return false;
+      }
+      case "call": {
+        if (expr.callee.kind === "ident") {
+          const fn = checked.functions.get(expr.callee.name);
+          if (fn?.isAsync) return true;
+          if (fn?.isEffectPolymorphic && expr.args.some(callbackIsAsync)) return true;
+          if ((expr.callee.name === "map" || expr.callee.name === "filter") && expr.args[1] && callbackIsAsync(expr.args[1])) {
+            return true;
+          }
+          const ext = checked.externs.get(expr.callee.name);
+          if (ext?.isAsync) return true;
+        }
+        return isAsyncExpr(expr.callee) || expr.args.some(isAsyncExpr);
+      }
+      case "block":
+        return expr.stmts.some(isAsyncStmt) || Boolean(expr.tail && isAsyncExpr(expr.tail));
+      case "if_expr":
+        return isAsyncExpr(expr.cond) || isAsyncExpr(expr.thenBranch) || Boolean(expr.elseBranch && isAsyncExpr(expr.elseBranch));
+      case "match_expr":
+        return isAsyncExpr(expr.scrutinee) || expr.arms.some((a) => isAsyncExpr(a.body) || Boolean(a.guard && isAsyncExpr(a.guard)));
+      case "loop_expr":
+        return isAsyncExpr(expr.body);
+      case "while_expr":
+        return isAsyncExpr(expr.cond) || isAsyncExpr(expr.body);
+      case "for_expr":
+        return isAsyncExpr(expr.iter) || isAsyncExpr(expr.body);
+      case "with_effects":
+        return isAsyncExpr(expr.body);
+      case "binary":
+        return isAsyncExpr(expr.left) || isAsyncExpr(expr.right);
+      case "unary":
+        return isAsyncExpr(expr.operand);
+      case "pipe":
+        return isAsyncExpr(expr.left) || isAsyncExpr(expr.right);
+      case "try_prop":
+        return isAsyncExpr(expr.expr);
+      case "return_expr":
+        return Boolean(expr.value && isAsyncExpr(expr.value));
+      case "array_lit":
+      case "tuple_lit":
+        return expr.elems.some(isAsyncExpr);
+      case "record_lit":
+      case "struct_lit":
+        return expr.fields.some((f) => isAsyncExpr(f.value));
+      case "field":
+        return isAsyncExpr(expr.object);
+      case "index":
+        return isAsyncExpr(expr.object) || isAsyncExpr(expr.index);
+      case "template_str":
+        return expr.parts.some((p) => p.kind === "expr" && isAsyncExpr(p.expr));
+      default:
+        return false;
+    }
+  };
+
+  const isAsyncStmt = (s: Stmt): boolean => {
+    if (s.kind === "let_stmt") return isAsyncExpr(s.init);
+    if (s.kind === "assign_stmt") return isAsyncExpr(s.value);
+    return isAsyncExpr(s.expr);
+  };
+
+  const callbackIsAsync = (expr: Expr): boolean => {
+    if (expr.kind === "lambda") return isAsyncExpr(expr.body);
+    if (expr.kind === "ident") {
+      const fn = checked.functions.get(expr.name);
+      if (fn?.isAsync) return true;
+      const ext = checked.externs.get(expr.name);
+      if (ext?.isAsync) return true;
+    }
+    const info = checked.exprInfo.get(expr);
+    if (info) {
+      for (const eff of info.effects) {
+        if (checked.effects.get(eff)?.isAsync) return true;
+      }
+      const res = checked.solver.resolvePositive(info.type);
+      if (res.kind === "fn") {
+        for (const eff of res.effects.fixed) {
+          if (checked.effects.get(eff)?.isAsync) return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  // --- Type Descriptor Emission (§7.1) ---
+
+  const emitTypeAstDesc = (ast: TypeAst, typeParamNames = new Set<string>()): string => {
+    switch (ast.kind) {
+      case "t_prim":
+        switch (ast.name) {
+          case "number":
+            return "__rt.DESC_NUMBER";
+          case "string":
+            return "__rt.DESC_STRING";
+          case "boolean":
+            return "__rt.DESC_BOOLEAN";
+          case "bigint":
+            return "__rt.DESC_BIGINT";
+          case "symbol":
+            return "__rt.DESC_SYMBOL";
+          case "Null":
+            return "__rt.DESC_NULL";
+          case "Object":
+            return "__rt.DESC_OBJECT";
+          case "Never":
+            return "__rt.DESC_NEVER";
+          case "JsValue":
+            return "__rt.DESC_JS_VALUE";
+        }
+      case "t_array":
+        return `__rt.makeArrayDesc(${emitTypeAstDesc(ast.elem, typeParamNames)})`;
+      case "t_tuple":
+        return `__rt.makeTupleDesc([${ast.elems.map((e) => emitTypeAstDesc(e, typeParamNames)).join(", ")}])`;
+      case "t_union":
+        return `__rt.makeUnionDesc([${ast.members.map((m) => emitTypeAstDesc(m, typeParamNames)).join(", ")}])`;
+      case "t_intersection":
+        return "__rt.DESC_OBJECT";
+      case "t_record":
+        return `__rt.makeRecordDesc([${ast.fields
+          .map(
+            (f) =>
+              `{ name: ${JSON.stringify(f.name)}, type: ${emitTypeAstDesc(f.type, typeParamNames)}, mutable: ${f.mode !== "readonly"} }`
+          )
+          .join(", ")}])`;
+      case "t_fn":
+        return "__rt.DESC_FUNCTION";
+      case "t_named": {
+        if (typeParamNames.has(ast.name)) return `__type_${ast.name}`;
+        if (ast.name === "Option") {
+          return `__rt.DESC_OPTION(${ast.typeArgs[0] ? emitTypeAstDesc(ast.typeArgs[0], typeParamNames) : "__rt.DESC_OBJECT"})`;
+        }
+        if (ast.name === "Result") {
+          return `__rt.DESC_RESULT(${ast.typeArgs[0] ? emitTypeAstDesc(ast.typeArgs[0], typeParamNames) : "__rt.DESC_OBJECT"}, ${ast.typeArgs[1] ? emitTypeAstDesc(ast.typeArgs[1], typeParamNames) : "__rt.DESC_OBJECT"})`;
+        }
+        if (ast.name === "Ordering") return "__rt.DESC_ORDERING";
+        if (checked.structs.has(ast.name) || checked.enums.has(ast.name)) {
+          return `__DESC_${ast.name}`;
+        }
+        return "__rt.DESC_OBJECT";
+      }
+    }
+  };
+
+  const emitTyDesc = (ty: Ty, typeParamNames = new Set<string>()): string => {
+    const r = checked.solver.resolvePositive(ty);
+    switch (r.kind) {
+      case "prim":
+        return `__rt.DESC_${r.name.toUpperCase()}`;
+      case "top":
+        return "__rt.DESC_OBJECT";
+      case "bot":
+        return "__rt.DESC_NEVER";
+      case "js_value":
+        return "__rt.DESC_JS_VALUE";
+      case "array":
+        return `__rt.makeArrayDesc(${emitTyDesc(r.elem, typeParamNames)})`;
+      case "tuple":
+        return `__rt.makeTupleDesc([${r.elems.map((e) => emitTyDesc(e, typeParamNames)).join(", ")}])`;
+      case "union":
+        return `__rt.makeUnionDesc([${r.members.map((m) => emitTyDesc(m, typeParamNames)).join(", ")}])`;
+      case "struct":
+        if (checked.structs.has(r.name)) return `__DESC_${r.name}`;
+        return "__rt.DESC_OBJECT";
+      case "enum":
+        if (r.name === "Option") return `__rt.DESC_OPTION(${r.typeArgs[0] ? emitTyDesc(r.typeArgs[0], typeParamNames) : "__rt.DESC_OBJECT"})`;
+        if (r.name === "Result") return `__rt.DESC_RESULT(${r.typeArgs[0] ? emitTyDesc(r.typeArgs[0], typeParamNames) : "__rt.DESC_OBJECT"}, ${r.typeArgs[1] ? emitTyDesc(r.typeArgs[1], typeParamNames) : "__rt.DESC_OBJECT"})`;
+        if (r.name === "Ordering") return "__rt.DESC_ORDERING";
+        if (checked.enums.has(r.name)) return `__DESC_${r.name}`;
+        return "__rt.DESC_OBJECT";
+      case "record": {
+        const fs: string[] = [];
+        for (const [k, fp] of r.fields.entries()) {
+          const ft = fp.read ?? fp.write ?? { kind: "top" as const };
+          fs.push(`{ name: ${JSON.stringify(k)}, type: ${emitTyDesc(ft, typeParamNames)}, mutable: ${Boolean(fp.write)} }`);
+        }
+        return `__rt.makeRecordDesc([${fs.join(", ")}])`;
+      }
+      case "param":
+        return typeParamNames.has(r.name) ? `__type_${r.name}` : "__rt.DESC_OBJECT";
+      case "fn":
+        return "__rt.DESC_FUNCTION";
+      default:
+        return "__rt.DESC_OBJECT";
+    }
+  };
+
+  // --- Emit Struct & Enum Descriptors (Two-phase init for recursive/mutually-recursive types!) ---
+  const emittedDescs: string[] = [];
+  for (const s of checked.structs.values()) {
+    emittedDescs.push(s.name);
+    lines.push(
+      `const __DESC_${s.name} = __rt.createPendingDesc(${JSON.stringify(checked.moduleName)}, ${JSON.stringify(s.name)}, "Struct");`
+    );
+  }
+  for (const [name] of checked.enums.entries()) {
+    if (name === "Option" || name === "Result" || name === "Ordering") continue;
+    emittedDescs.push(name);
+    lines.push(
+      `const __DESC_${name} = __rt.createPendingDesc(${JSON.stringify(checked.moduleName)}, ${JSON.stringify(name)}, "Enum");`
+    );
+  }
+
+  for (const s of checked.structs.values()) {
+    const fieldsJs = s.fields
+      .map((f) => `{ name: ${JSON.stringify(f.name)}, type: ${emitTypeAstDesc(f.type)}, mutable: true }`)
+      .join(", ");
+    lines.push(`__rt.finalizeStructDesc(__DESC_${s.name}, [${fieldsJs}]);`);
+    if (s.isPub) {
+      dtsLines.push(
+        `export interface ${s.name}${s.typeParams.length ? `<${s.typeParams.map((tp) => tp.name).join(", ")}>` : ""} { ${s.fields
+          .map((f) => `${f.name}: ${typeAstToTs(f.type)};`)
+          .join(" ")} }`
+      );
+    }
+  }
+
+  for (const [name, e] of checked.enums.entries()) {
+    if (name === "Option" || name === "Result" || name === "Ordering") continue;
+    const variantsJs = e.variants
+      .map((v) => {
+        if (v.payload.kind === "unit") {
+          return `{ name: ${JSON.stringify(v.name)}, payloadKind: "unit" }`;
+        }
+        if (v.payload.kind === "tuple") {
+          return `{ name: ${JSON.stringify(v.name)}, payloadKind: "tuple", tupleTypes: [${v.payload.types
+            .map((t) => emitTypeAstDesc(t))
+            .join(", ")}] }`;
+        }
+        return `{ name: ${JSON.stringify(v.name)}, payloadKind: "struct", fields: [${v.payload.fields
+          .map((f) => `{ name: ${JSON.stringify(f.name)}, type: ${emitTypeAstDesc(f.type)}, mutable: false }`)
+          .join(", ")}] }`;
+      })
+      .join(", ");
+    lines.push(`__rt.finalizeEnumDesc(__DESC_${name}, [${variantsJs}]);`);
+    if (e.isPub) {
+      const variantsTs = e.variants
+        .map((v) => {
+          if (v.payload.kind === "unit") return `{ tag: ${JSON.stringify(v.name)} }`;
+          if (v.payload.kind === "tuple") {
+            return `{ tag: ${JSON.stringify(v.name)}; values: [${v.payload.types.map(typeAstToTs).join(", ")}] }`;
+          }
+          return `{ tag: ${JSON.stringify(v.name)}; fields: { ${v.payload.fields
+            .map((f) => `${f.name}: ${typeAstToTs(f.type)}`)
+            .join("; ")} } }`;
+        })
+        .join(" | ");
+      dtsLines.push(
+        `export type ${name}${e.typeParams.length ? `<${e.typeParams.map((tp) => tp.name).join(", ")}>` : ""} = ${variantsTs};`
+      );
+    }
+  }
+
+  // --- Expression & Statement Codegen ---
+
+  interface EmitCtx {
+    asyncMode: boolean;
+    polyParamNames: Set<string>;
+    typeParamNames: Set<string>;
+  }
+
+  const emitBlockBody = (block: BlockExpr, ectx: EmitCtx, returnTail: boolean): string => {
+    const out: string[] = [];
+    for (const st of block.stmts) {
+      out.push(emitStmt(st, ectx));
+    }
+    if (block.tail) {
+      if (!returnTail) {
+        out.push(emitExprAsStmt(block.tail, ectx));
+      } else if (block.tail.kind === "return_expr") {
+        out.push(`return ${block.tail.value ? emitExpr(block.tail.value, ectx) : "null"};`);
+      } else if (block.tail.kind === "break_expr") {
+        out.push("break;");
+      } else if (block.tail.kind === "continue_expr") {
+        out.push("continue;");
+      } else {
+        out.push(`return ${emitExpr(block.tail, ectx)};`);
+      }
+    } else if (returnTail) {
+      out.push("return null;");
+    }
+    return out.join("\n");
+  };
+
+  const emitExprAsStmt = (expr: Expr, ectx: EmitCtx): string => {
+    switch (expr.kind) {
+      case "break_expr":
+        return "break;";
+      case "continue_expr":
+        return "continue;";
+      case "return_expr":
+        return `throw new __rt.SplEarlyReturn(${expr.value ? emitExpr(expr.value, ectx) : "null"});`;
+      case "if_expr": {
+        const cond = emitExpr(expr.cond, ectx);
+        const thenJs = emitBlockBody(expr.thenBranch, ectx, false);
+        if (!expr.elseBranch) return `if (${cond}) {\n${thenJs}\n}`;
+        const elseJs =
+          expr.elseBranch.kind === "block"
+            ? `{\n${emitBlockBody(expr.elseBranch, ectx, false)}\n}`
+            : emitExprAsStmt(expr.elseBranch, ectx);
+        return `if (${cond}) {\n${thenJs}\n} else ${elseJs}`;
+      }
+      case "loop_expr":
+        return `while (true) {\n${emitBlockBody(expr.body, ectx, false)}\n}`;
+      case "while_expr":
+        return `while (${emitExpr(expr.cond, ectx)}) {\n${emitBlockBody(expr.body, ectx, false)}\n}`;
+      case "for_expr":
+        return `for (let ${expr.binding} of ${emitExpr(expr.iter, ectx)}) {\n${emitBlockBody(expr.body, ectx, false)}\n}`;
+      case "block":
+        return `{\n${emitBlockBody(expr, ectx, false)}\n}`;
+      default:
+        return `${emitExpr(expr, ectx)};`;
+    }
+  };
+
+  const emitStmt = (st: Stmt, ectx: EmitCtx): string => {
+    if (st.kind === "let_stmt") {
+      return `let ${st.name} = ${emitExpr(st.init, ectx)};`;
+    }
+    if (st.kind === "assign_stmt") {
+      const val = emitExpr(st.value, ectx);
+      if (st.target.kind === "lv_ident") return `${st.target.name} = ${val};`;
+      if (st.target.kind === "lv_field") return `${emitExpr(st.target.object, ectx)}.${st.target.field} = ${val};`;
+      return `__rt.splIndexSetTrap(${emitExpr(st.target.object, ectx)}, ${emitExpr(st.target.index, ectx)}, ${val});`;
+    }
+    return emitExprAsStmt(st.expr, ectx);
+  };
+
+  const emitPatternConditionAndBindings = (
+    pat: Pattern,
+    scrutVar: string,
+    ectx: EmitCtx
+  ): { cond: string; bindings: string[] } => {
+    switch (pat.kind) {
+      case "pat_wild":
+        return { cond: "true", bindings: [] };
+      case "pat_ident": {
+        if (pat.type) {
+          const desc = emitTypeAstDesc(pat.type, ectx.typeParamNames);
+          return {
+            cond: `__rt.splRuntimeMatches(${scrutVar}, ${desc})`,
+            bindings: [`const ${pat.name} = ${scrutVar};`],
+          };
+        }
+        return { cond: "true", bindings: [`const ${pat.name} = ${scrutVar};`] };
+      }
+      case "pat_lit": {
+        const lit = pat.litKind === "bigint" ? `${pat.value}n` : JSON.stringify(pat.value);
+        return { cond: `__rt.splEq(${scrutVar}, ${lit})`, bindings: [] };
+      }
+      case "pat_tuple": {
+        const conds = [`Array.isArray(${scrutVar}) && ${scrutVar}.length === ${pat.elems.length}`];
+        const bindings: string[] = [];
+        pat.elems.forEach((p, idx) => {
+          const sub = emitPatternConditionAndBindings(p, `${scrutVar}[${idx}]`, ectx);
+          if (sub.cond !== "true") conds.push(sub.cond);
+          bindings.push(...sub.bindings);
+        });
+        return { cond: conds.join(" && "), bindings };
+      }
+      case "pat_record": {
+        const conds = [`typeof ${scrutVar} === "object" && ${scrutVar} !== null`];
+        const bindings: string[] = [];
+        for (const f of pat.fields) {
+          const sub = emitPatternConditionAndBindings(f.pattern, `${scrutVar}[${JSON.stringify(f.name)}]`, ectx);
+          if (sub.cond !== "true") conds.push(sub.cond);
+          bindings.push(...sub.bindings);
+        }
+        return { cond: conds.join(" && "), bindings };
+      }
+      case "pat_variant": {
+        let enumName = pat.enumName;
+        if (!enumName) {
+          if (pat.variantName === "Some" || pat.variantName === "None") enumName = "Option";
+          else if (pat.variantName === "Ok" || pat.variantName === "Err") enumName = "Result";
+          else if (pat.variantName === "Less" || pat.variantName === "Equal" || pat.variantName === "Greater") enumName = "Ordering";
+        }
+        const conds = [
+          enumName
+            ? `__rt.isEnumTag(${scrutVar}, ${JSON.stringify(enumName)}, ${JSON.stringify(pat.variantName)})`
+            : `(${scrutVar} && ${scrutVar}[__rt.SPL_ENUM_TAG] === ${JSON.stringify(pat.variantName)})`,
+        ];
+        const bindings: string[] = [];
+        if (pat.args) {
+          pat.args.forEach((p, i) => {
+            const sub = emitPatternConditionAndBindings(p, `${scrutVar}._values[${i}]`, ectx);
+            if (sub.cond !== "true") conds.push(sub.cond);
+            bindings.push(...sub.bindings);
+          });
+        }
+        if (pat.fields) {
+          for (const f of pat.fields) {
+            const sub = emitPatternConditionAndBindings(f.pattern, `${scrutVar}._fields[${JSON.stringify(f.name)}]`, ectx);
+            if (sub.cond !== "true") conds.push(sub.cond);
+            bindings.push(...sub.bindings);
+          }
+        }
+        return { cond: conds.join(" && "), bindings };
+      }
+      case "pat_or": {
+        const subs = pat.patterns.map((p) => emitPatternConditionAndBindings(p, scrutVar, ectx));
+        return {
+          cond: `(${subs.map((s) => `(${s.cond})`).join(" || ")})`,
+          bindings: subs[0]?.bindings ?? [],
+        };
+      }
+    }
+  };
+
+  const emitExpr = (expr: Expr, ectx: EmitCtx): string => {
+    const info = checked.exprInfo.get(expr);
+    switch (expr.kind) {
+      case "num_lit":
+        return String(expr.value);
+      case "bigint_lit":
+        return `${expr.value}n`;
+      case "str_lit":
+        return JSON.stringify(expr.value);
+      case "bool_lit":
+        return expr.value ? "true" : "false";
+      case "null_lit":
+        return "null";
+
+      case "template_str": {
+        const chunks = expr.parts.map((p) =>
+          p.kind === "text" ? JSON.stringify(p.value) : `__rt.splToString(${emitExpr(p.expr, ectx)})`
+        );
+        return chunks.length === 0 ? '""' : `(${chunks.join(" + ")})`;
+      }
+
+      case "ident": {
+        if (expr.name === "None") return "__rt.None";
+        if (expr.name === "Some") return "__rt.Some";
+        if (expr.name === "Ok") return "__rt.Ok";
+        if (expr.name === "Err") return "__rt.Err";
+        if (checked.functions.has(expr.name)) return `__spl_${expr.name}`;
+        return expr.name;
+      }
+
+      case "path_expr": {
+        if (expr.segments.length === 2) {
+          const [head, tail] = expr.segments;
+          if (head === "Option" && tail === "None") return "__rt.None";
+          if (head === "Option" && tail === "Some") return "__rt.Some";
+          if (head === "Result" && tail === "Ok") return "__rt.Ok";
+          if (head === "Result" && tail === "Err") return "__rt.Err";
+          if (head === "Ordering") return `__rt.Ordering.${tail}`;
+          if (checked.enums.has(head)) {
+            const v = checked.enums.get(head)!.variants.find((x) => x.name === tail);
+            if (v?.payload.kind === "unit") {
+              return `__rt.splEnumUnit(__DESC_${head}, ${JSON.stringify(head)}, ${JSON.stringify(tail)})`;
+            }
+            return `((...__a) => __rt.splEnumTuple(__DESC_${head}, ${JSON.stringify(head)}, ${JSON.stringify(tail)}, __a))`;
+          }
+          if (checked.traits.has(head)) {
+            return `((__self, ...__a) => __dispatchTrait(${JSON.stringify(head)}, ${JSON.stringify(tail)}, __self, __a, __fx))`;
+          }
+        }
+        return expr.segments.join(".");
+      }
+
+      case "array_lit": {
+        const elemDesc = info && info.type.kind === "array" ? emitTyDesc(info.type.elem, ectx.typeParamNames) : "__rt.DESC_OBJECT";
+        return `__rt.splArray(${elemDesc}, [${expr.elems.map((e) => emitExpr(e, ectx)).join(", ")}])`;
+      }
+
+      case "tuple_lit": {
+        const descs =
+          info && info.type.kind === "tuple"
+            ? info.type.elems.map((e) => emitTyDesc(e, ectx.typeParamNames)).join(", ")
+            : expr.elems.map(() => "__rt.DESC_OBJECT").join(", ");
+        return `__rt.splTuple([${descs}], [${expr.elems.map((e) => emitExpr(e, ectx)).join(", ")}])`;
+      }
+
+      case "record_lit":
+        return `__rt.splRecord({ ${expr.fields.map((f) => `${JSON.stringify(f.name)}: ${emitExpr(f.value, ectx)}`).join(", ")} })`;
+
+      case "struct_lit": {
+        const obj = `{ ${expr.fields.map((f) => `${JSON.stringify(f.name)}: ${emitExpr(f.value, ectx)}`).join(", ")} }`;
+        if (expr.variant) {
+          return `__rt.splEnumStruct(__DESC_${expr.name}, ${JSON.stringify(expr.name)}, ${JSON.stringify(expr.variant)}, ${obj})`;
+        }
+        return `__rt.splStruct(__DESC_${expr.name}, ${obj})`;
+      }
+
+      case "unary": {
+        const opnd = emitExpr(expr.operand, ectx);
+        const dict = info?.operatorImpl
+          ? `{ ${info.operatorImpl.methodName}: __trait_${info.operatorImpl.traitName}__${info.operatorImpl.typeName}__${info.operatorImpl.methodName} }`
+          : "undefined";
+        if (expr.op === "-") return `__rt.splNeg(${opnd}, ${dict})`;
+        if (expr.op === "!") return `__rt.splNot(${opnd}, ${dict})`;
+        return `__rt.splBitNot(${opnd}, ${dict})`;
+      }
+
+      case "binary": {
+        if (expr.op === "and") return `(${emitExpr(expr.left, ectx)} && ${emitExpr(expr.right, ectx)})`;
+        if (expr.op === "or") return `(${emitExpr(expr.left, ectx)} || ${emitExpr(expr.right, ectx)})`;
+        const l = emitExpr(expr.left, ectx);
+        const r = emitExpr(expr.right, ectx);
+        const dict = info?.operatorImpl
+          ? `{ ${info.operatorImpl.methodName}: __trait_${info.operatorImpl.traitName}__${info.operatorImpl.typeName}__${info.operatorImpl.methodName} }`
+          : "undefined";
+        switch (expr.op) {
+          case "+":
+            return `__rt.splAdd(${l}, ${r}, ${dict})`;
+          case "-":
+            return `__rt.splSub(${l}, ${r}, ${dict})`;
+          case "*":
+            return `__rt.splMul(${l}, ${r}, ${dict})`;
+          case "/":
+            return `__rt.splDiv(${l}, ${r}, ${dict})`;
+          case "%":
+            return `__rt.splRem(${l}, ${r}, ${dict})`;
+          case "**":
+            return `__rt.splPow(${l}, ${r}, ${dict})`;
+          case "==":
+            return `__rt.splEq(${l}, ${r}, ${dict})`;
+          case "!=":
+            return `!__rt.splEq(${l}, ${r}, ${dict})`;
+          case "<":
+            return `__rt.splLt(${l}, ${r}, ${dict})`;
+          case "<=":
+            return `__rt.splLte(${l}, ${r}, ${dict})`;
+          case ">":
+            return `__rt.splGt(${l}, ${r}, ${dict})`;
+          case ">=":
+            return `__rt.splGte(${l}, ${r}, ${dict})`;
+          case "&":
+          case "|":
+          case "^":
+          case "<<":
+          case ">>":
+          case ">>>":
+            return `__rt.splBitOp(${JSON.stringify(expr.op)}, ${l}, ${r})`;
+        }
+      }
+
+      case "pipe": {
+        const l = emitExpr(expr.left, ectx);
+        if (expr.right.kind === "call") {
+          const synthetic: Expr = {
+            kind: "call",
+            callee: expr.right.callee,
+            typeArgs: expr.right.typeArgs,
+            args: [expr.left, ...expr.right.args],
+            span: expr.span,
+          };
+          return emitExpr(synthetic, ectx);
+        }
+        return `(${emitExpr(expr.right, ectx)})(${l})`;
+      }
+
+      case "is_expr":
+        return `__rt.splRuntimeMatches(${emitExpr(expr.expr, ectx)}, ${emitTypeAstDesc(expr.type, ectx.typeParamNames)})`;
+
+      case "try_prop":
+        return `__rt.splTryProp(${emitExpr(expr.expr, ectx)})`;
+
+      case "field":
+        if (/^[0-9]+$/.test(expr.field)) return `${emitExpr(expr.object, ectx)}[${expr.field}]`;
+        return `${emitExpr(expr.object, ectx)}.${expr.field}`;
+
+      case "index":
+        return `__rt.splIndexGet(${emitExpr(expr.object, ectx)}, ${emitExpr(expr.index, ectx)})`;
+
+      case "method_call": {
+        const mc = info?.methodCall;
+        const args = expr.args.map((a) => emitExpr(a, ectx));
+
+        if (mc?.kind === "effect") {
+          const effCall = `__rt.splRequireEffect(__fx, ${JSON.stringify(mc.effectName)}).${mc.targetName}(${args.join(", ")})`;
+          return mc.isAsyncEffect ? `(await ${effCall})` : effCall;
+        }
+
+        const obj = emitExpr(expr.object, ectx);
+        if (mc?.kind === "inherent") {
+          return `__inh_${mc.targetName}(${[obj, ...args, "__fx"].join(", ")})`;
+        }
+        if (mc?.kind === "trait") {
+          const recvTy = checked.exprInfo.get(expr.object)?.type;
+          const res = recvTy ? checked.solver.resolvePositive(recvTy) : undefined;
+          const tName = res && (res.kind === "struct" || res.kind === "enum") ? res.name : "";
+          return `__trait_${mc.traitName}__${tName}__${mc.targetName}(${[obj, ...args, "__fx"].join(", ")})`;
+        }
+        if (mc?.kind === "ufcs") {
+          const fnInfo = checked.functions.get(mc.targetName);
+          const call = `__spl_${mc.targetName}(${[obj, ...args, "__fx"].join(", ")})`;
+          return fnInfo?.isAsync ? `(await ${call})` : call;
+        }
+        if (mc?.kind === "builtin_iface") {
+          return emitBuiltinMethodCall(mc.targetName, obj, expr.typeArgs, args, expr.args, ectx);
+        }
+        return `${obj}.${expr.method}(${args.join(", ")})`;
+      }
+
+      case "call": {
+        const args = expr.args.map((a) => emitExpr(a, ectx));
+        if (expr.callee.kind === "ident") {
+          const name = expr.callee.name;
+          if (name === "meta") {
+            return expr.typeArgs?.[0] ? emitTypeAstDesc(expr.typeArgs[0], ectx.typeParamNames) : "__rt.DESC_OBJECT";
+          }
+          if (name === "from_js") {
+            const d = expr.typeArgs?.[0] ? emitTypeAstDesc(expr.typeArgs[0], ectx.typeParamNames) : "__rt.DESC_OBJECT";
+            return `__rt.splFromJs(${d}, ${args[0]})`;
+          }
+          if (name === "to_js") return `__rt.splToJs(${args[0]})`;
+          if (name === "Map") {
+            const k = expr.typeArgs?.[0] ? emitTypeAstDesc(expr.typeArgs[0], ectx.typeParamNames) : "__rt.DESC_OBJECT";
+            const v = expr.typeArgs?.[1] ? emitTypeAstDesc(expr.typeArgs[1], ectx.typeParamNames) : "__rt.DESC_OBJECT";
+            return `new __rt.SplMap(${k}, ${v})`;
+          }
+          if (name === "Set") {
+            const t = expr.typeArgs?.[0] ? emitTypeAstDesc(expr.typeArgs[0], ectx.typeParamNames) : "__rt.DESC_OBJECT";
+            return `new __rt.SplSet(${t})`;
+          }
+          if (name === "JsRef") return `new __rt.JsRef(${args[0]})`;
+          if (name === "panic") return `__rt.splPanic(${args[0]})`;
+          if (name === "assert") return `__rt.splAssert(${args.join(", ")})`;
+          if (name === "assert_eq") return `__rt.splAssertEq(${args.join(", ")})`;
+          if (name === "len") return `${args[0]}.length`;
+          if (name === "json_parse") return `__rt.stdJson.parse(${args[0]})`;
+          if (name === "json_stringify") return `__rt.stdJson.stringify(${args[0]})`;
+          if (name.startsWith("checked_")) {
+            const sub = name.slice("checked_".length);
+            if (sub === "sqrt") return `__rt.stdMath.checked_sqrt(${args[0]})`;
+            return `__rt.checkedNum.${sub}(${args.join(", ")})`;
+          }
+          if (name === "Some") return `__rt.Some(${args[0]})`;
+          if (name === "Ok") return `__rt.Ok(${args[0]})`;
+          if (name === "Err") return `__rt.Err(${args[0]})`;
+          if (name === "map") {
+            const useAsync = (ectx.asyncMode && expr.args[1]?.kind === "ident" && ectx.polyParamNames.has(expr.args[1].name)) ||
+              (expr.args[1] && callbackIsAsync(expr.args[1]));
+            if (useAsync) {
+              return `(await (async (__arr, __fn) => { const __out = __rt.splArray(__rt.DESC_OBJECT, []); for (const __el of __arr) __out.push(await __fn(__el)); return __out; })(${args[0]}, ${args[1]}))`;
+            }
+            return `__rt.splArray(__rt.DESC_OBJECT, ${args[0]}.map(${args[1]}))`;
+          }
+          if (name === "filter") {
+            const useAsync = (ectx.asyncMode && expr.args[1]?.kind === "ident" && ectx.polyParamNames.has(expr.args[1].name)) ||
+              (expr.args[1] && callbackIsAsync(expr.args[1]));
+            if (useAsync) {
+              return `(await (async (__arr, __fn) => { const __out = __rt.splArray(__rt.DESC_OBJECT, []); for (const __el of __arr) { if (await __fn(__el)) __out.push(__el); } return __out; })(${args[0]}, ${args[1]}))`;
+            }
+            return `__rt.splArray(__rt.DESC_OBJECT, ${args[0]}.filter(${args[1]}))`;
+          }
+
+          const ext = checked.externs.get(name);
+          if (ext) {
+            const retDesc = emitTypeAstDesc(ext.retType, ectx.typeParamNames);
+            if (ext.isAsync) {
+              return `(await __rt.splCallJsAsync(${retDesc}, __rt.splRequireEffect(__fx, "ffi_async")[${JSON.stringify(ext.jsName)}], [${args.join(", ")}]))`;
+            }
+            return `__rt.splCallJs(${retDesc}, __rt.splRequireEffect(__fx, "ffi")[${JSON.stringify(ext.jsName)}], [${args.join(", ")}])`;
+          }
+
+          const fnInfo = checked.functions.get(name);
+          if (fnInfo) {
+            const needsAsyncCompanion =
+              fnInfo.isEffectPolymorphic &&
+              (expr.args.some(callbackIsAsync) ||
+                (ectx.asyncMode && expr.args.some((a) => a.kind === "ident" && ectx.polyParamNames.has(a.name))));
+            const target = needsAsyncCompanion ? `__spl_${name}$async` : `__spl_${name}`;
+            const call = `${target}(${[...args, "__fx"].join(", ")})`;
+            return fnInfo.isAsync || needsAsyncCompanion ? `(await ${call})` : call;
+          }
+
+          // Calling a callback parameter inside an async companion of an effect-polymorphic HOF!
+          if (ectx.asyncMode && ectx.polyParamNames.has(name)) {
+            return `(await ${name}(${args.join(", ")}))`;
+          }
+        }
+        return `(${emitExpr(expr.callee, ectx)})(${args.join(", ")})`;
+      }
+
+      case "block": {
+        const asyncBlock = ectx.asyncMode && isAsyncExpr(expr);
+        const body = emitBlockBody(expr, ectx, true);
+        return asyncBlock ? `(await (async () => {\n${body}\n})())` : `((() => {\n${body}\n})())`;
+      }
+
+      case "if_expr": {
+        const asyncIf = ectx.asyncMode && isAsyncExpr(expr);
+        const cond = emitExpr(expr.cond, ectx);
+        const thenBody = emitBlockBody(expr.thenBranch, ectx, true);
+        const elseBody = expr.elseBranch
+          ? expr.elseBranch.kind === "block"
+            ? emitBlockBody(expr.elseBranch, ectx, true)
+            : `return ${emitExpr(expr.elseBranch, ectx)};`
+          : "return null;";
+        const fnWrap = `if (${cond}) {\n${thenBody}\n} else {\n${elseBody}\n}`;
+        return asyncIf ? `(await (async () => {\n${fnWrap}\n})())` : `((() => {\n${fnWrap}\n})())`;
+      }
+
+      case "match_expr": {
+        const asyncMatch = ectx.asyncMode && isAsyncExpr(expr);
+        const scrutVar = freshTmp("__m");
+        const scrutJs = emitExpr(expr.scrutinee, ectx);
+        const armsJs = expr.arms
+          .map((arm: MatchArm) => {
+            const { cond, bindings } = emitPatternConditionAndBindings(arm.pattern, scrutVar, ectx);
+            const guardCheck = arm.guard ? `if (${emitExpr(arm.guard, ectx)}) ` : "";
+            return `if (${cond}) {\n${bindings.join("\n")}\n${guardCheck}return ${emitExpr(arm.body, ectx)};\n}`;
+          })
+          .join("\n");
+        const body = `const ${scrutVar} = ${scrutJs};\n${armsJs}\nthrow new __rt.SplTrap("InternalInvariant", "Non-exhaustive match at runtime");`;
+        return asyncMatch ? `(await (async () => {\n${body}\n})())` : `((() => {\n${body}\n})())`;
+      }
+
+      case "loop_expr": {
+        const asyncLoop = ectx.asyncMode && isAsyncExpr(expr);
+        const body = emitBlockBody(expr.body, ectx, false);
+        const code = `while (true) {\n${body}\n}\nreturn null;`;
+        return asyncLoop ? `(await (async () => {\n${code}\n})())` : `((() => {\n${code}\n})())`;
+      }
+
+      case "while_expr": {
+        const asyncWhile = ectx.asyncMode && isAsyncExpr(expr);
+        const cond = emitExpr(expr.cond, ectx);
+        const body = emitBlockBody(expr.body, ectx, false);
+        const code = `while (${cond}) {\n${body}\n}\nreturn null;`;
+        return asyncWhile ? `(await (async () => {\n${code}\n})())` : `((() => {\n${code}\n})())`;
+      }
+
+      case "for_expr": {
+        const asyncFor = ectx.asyncMode && isAsyncExpr(expr);
+        const iter = emitExpr(expr.iter, ectx);
+        const body = emitBlockBody(expr.body, ectx, false);
+        const code = `for (let ${expr.binding} of ${iter}) {\n${body}\n}\nreturn null;`;
+        return asyncFor ? `(await (async () => {\n${code}\n})())` : `((() => {\n${code}\n})())`;
+      }
+
+      case "return_expr":
+        return `(() => { throw new __rt.SplEarlyReturn(${expr.value ? emitExpr(expr.value, ectx) : "null"}); })()`;
+
+      case "break_expr":
+        return "break";
+
+      case "continue_expr":
+        return "continue";
+
+      case "lambda": {
+        const lamAsync = isAsyncExpr(expr.body);
+        const lamCtx: EmitCtx = { asyncMode: lamAsync, polyParamNames: new Set(), typeParamNames: ectx.typeParamNames };
+        const pList = expr.params.map((p) => p.name).join(", ");
+        const bodyJs = emitExpr(expr.body, lamCtx);
+        return `(${lamAsync ? "async " : ""}(${pList}) => (${bodyJs}))`;
+      }
+
+      case "with_effects": {
+        const asyncWith = ectx.asyncMode || isAsyncExpr(expr.body);
+        const overrides = `{ ${expr.handlers.map((h) => `${JSON.stringify(h.effectName)}: ${emitExpr(h.handlerExpr, ectx)}`).join(", ")} }`;
+        const bodyJs = emitBlockBody(expr.body, { ...ectx, asyncMode: asyncWith }, true);
+        if (asyncWith) {
+          return `(await __rt.splWithEffects(__fx, ${overrides}, async (__fx) => {\n${bodyJs}\n}))`;
+        }
+        return `__rt.splWithEffects(__fx, ${overrides}, (__fx) => {\n${bodyJs}\n})`;
+      }
+    }
+  };
+
+  const emitBuiltinMethodCall = (
+    id: string,
+    obj: string,
+    typeArgs: TypeAst[] | undefined,
+    args: string[],
+    rawArgs: Expr[],
+    ectx: EmitCtx
+  ): string => {
+    switch (id) {
+      case "object.meta":
+        return `__rt.splMeta(${obj})`;
+      case "object.type_name":
+        return `__rt.splTypeName(${obj})`;
+      case "object.to_string":
+        return `__rt.splToString(${obj})`;
+      case "ffi.to_js":
+        return `__rt.splToJs(${obj})`;
+      case "conv.to": {
+        const td = typeArgs?.[0] ? emitTypeAstDesc(typeArgs[0], ectx.typeParamNames) : "__rt.DESC_STRING";
+        return `__rt.splFrom(${td}, ${obj})`;
+      }
+      case "conv.try_to": {
+        const td = typeArgs?.[0] ? emitTypeAstDesc(typeArgs[0], ectx.typeParamNames) : "__rt.DESC_NUMBER";
+        return `__rt.splTryFrom(${td}, ${obj})`;
+      }
+      case "numeric.is_zero":
+        return `__rt.splIsZero(${obj})`;
+      case "numeric.sign":
+        return `__rt.splSign(${obj})`;
+      case "numeric.abs":
+        return `__rt.splAbs(${obj})`;
+      case "num.checked_add":
+      case "num.checked_sub":
+      case "num.checked_mul":
+      case "num.checked_div":
+      case "num.checked_rem":
+      case "num.checked_pow":
+        return `__rt.checkedNum.${id.slice("num.checked_".length)}(${obj}, ${args[0]})`;
+      case "num.checked_sqrt":
+        return `__rt.stdMath.checked_sqrt(${obj})`;
+      case "num.floor":
+      case "num.ceil":
+      case "num.round":
+      case "num.sqrt":
+        return `__rt.stdMath.${id.slice("num.".length)}(${obj})`;
+      case "str.len":
+        return `${obj}.length`;
+      case "str.trim":
+        return `${obj}.trim()`;
+      case "str.to_upper":
+        return `${obj}.toUpperCase()`;
+      case "str.to_lower":
+        return `${obj}.toLowerCase()`;
+      case "str.split":
+        return `__rt.splArray(__rt.DESC_STRING, ${obj}.split(${args[0]}))`;
+      case "str.contains":
+        return `${obj}.includes(${args[0]})`;
+      case "str.starts_with":
+        return `${obj}.startsWith(${args[0]})`;
+      case "str.ends_with":
+        return `${obj}.endsWith(${args[0]})`;
+      case "arr.len":
+        return `${obj}.length`;
+      case "arr.push":
+        return `(${obj}.push(${args[0]}), null)`;
+      case "arr.pop":
+        return `(${obj}.length === 0 ? __rt.None : __rt.Some(${obj}.pop()))`;
+      case "arr.get":
+        return `__rt.splIndexGet(${obj}, ${args[0]})`;
+      case "arr.set":
+        return `__rt.splIndexSet(${obj}, ${args[0]}, ${args[1]})`;
+      case "arr.map": {
+        const useAsync = rawArgs[0] && callbackIsAsync(rawArgs[0]);
+        if (useAsync) {
+          return `(await (async (__arr, __fn) => { const __out = __rt.splArray(__rt.DESC_OBJECT, []); for (const __el of __arr) __out.push(await __fn(__el)); return __out; })(${obj}, ${args[0]}))`;
+        }
+        return `__rt.splArray(__rt.DESC_OBJECT, ${obj}.map(${args[0]}))`;
+      }
+      case "arr.filter": {
+        const useAsync = rawArgs[0] && callbackIsAsync(rawArgs[0]);
+        if (useAsync) {
+          return `(await (async (__arr, __fn) => { const __out = __rt.splArray(__rt.DESC_OBJECT, []); for (const __el of __arr) { if (await __fn(__el)) __out.push(__el); } return __out; })(${obj}, ${args[0]}))`;
+        }
+        return `__rt.splArray(__rt.DESC_OBJECT, ${obj}.filter(${args[0]}))`;
+      }
+      case "opt.is_some":
+        return `__rt.isEnumTag(${obj}, "Option", "Some")`;
+      case "opt.is_none":
+        return `__rt.isEnumTag(${obj}, "Option", "None")`;
+      case "opt.unwrap_or":
+        return `(__rt.isEnumTag(${obj}, "Option", "Some") ? ${obj}._values[0] : ${args[0]})`;
+      case "res.is_ok":
+        return `__rt.isEnumTag(${obj}, "Result", "Ok")`;
+      case "res.is_err":
+        return `__rt.isEnumTag(${obj}, "Result", "Err")`;
+      case "res.unwrap_or":
+        return `(__rt.isEnumTag(${obj}, "Result", "Ok") ? ${obj}._values[0] : ${args[0]})`;
+      case "map.get":
+        return `${obj}.get(${args[0]})`;
+      case "map.set":
+        return `${obj}.set(${args[0]}, ${args[1]})`;
+      case "map.has":
+        return `${obj}.has(${args[0]})`;
+      case "map.len":
+        return `${obj}.len()`;
+      case "set.add":
+        return `${obj}.add(${args[0]})`;
+      case "set.has":
+        return `${obj}.has(${args[0]})`;
+      case "set.len":
+        return `${obj}.len()`;
+      case "reflect.construct":
+        return `${obj}.constructors[0].construct(${args[0]})`;
+      default:
+        return `${obj}.${id}(${args.join(", ")})`;
+    }
+  };
+
+  // --- Emit Inherent & Trait Impl Methods ---
+
+  const emitFnWrapperBody = (body: BlockExpr, ectx: EmitCtx): string => {
+    const inner = emitBlockBody(body, ectx, true);
+    return `try {\n${inner}\n} catch (__err) {\n  if (__err instanceof __rt.SplEarlyReturn) return __err.value;\n  throw __err;\n}`;
+  };
+
+  for (const [typeName, methods] of checked.inherentMethods.entries()) {
+    for (const [mName, fn] of methods.entries()) {
+      const pNames = [...(fn.hasSelf ? ["self"] : []), ...fn.params.map((p) => p.name), "__fx = __rt.createDefaultFx()"];
+      const asyncFlag = isAsyncExpr(fn.body);
+      const bodyJs = emitFnWrapperBody(fn.body, { asyncMode: asyncFlag, polyParamNames: new Set(), typeParamNames: new Set() });
+      lines.push(`${asyncFlag ? "async " : ""}function __inh_${typeName}__${mName}(${pNames.join(", ")}) {\n${bodyJs}\n}`);
+    }
+  }
+
+  const traitDispatchEntries: string[] = [];
+  for (const ti of checked.traitImpls) {
+    for (const fn of ti.impl.methods) {
+      const fnId = `__trait_${ti.traitName}__${ti.targetName}__${fn.name}`;
+      const pNames = [...(fn.hasSelf ? ["self"] : []), ...fn.params.map((p) => p.name), "__fx = __rt.createDefaultFx()"];
+      const asyncFlag = isAsyncExpr(fn.body);
+      const bodyJs = emitFnWrapperBody(fn.body, { asyncMode: asyncFlag, polyParamNames: new Set(), typeParamNames: new Set() });
+      lines.push(`${asyncFlag ? "async " : ""}function ${fnId}(${pNames.join(", ")}) {\n${bodyJs}\n}`);
+      traitDispatchEntries.push(
+        `  ${JSON.stringify(`${ti.traitName}::${fn.name}::${ti.targetName}`)}: ${fnId},`
+      );
+    }
+  }
+
+  lines.push(`const __TRAIT_TABLE = {\n${traitDispatchEntries.join("\n")}\n};`);
+  lines.push(
+    `function __dispatchTrait(traitName, methodName, self, args, __fx) { const tn = __rt.splTypeName(self).split("[")[0]; const fn = __TRAIT_TABLE[\`\${traitName}::\${methodName}::\${tn}\`]; if (!fn) throw new __rt.SplTrap("InternalInvariant", \`No impl of \${traitName}::\${methodName} for \${tn}\`); return fn(self, ...args, __fx); }`
+  );
+
+  // --- Emit Functions (with Dual Sync/$async Companions for Effect-Polymorphic HOFs §5.2) ---
+
+  const exportedNames: string[] = [];
+  const internalNames: string[] = [];
+
+  for (const info of checked.functions.values()) {
+    const fn = info.decl!;
+    internalNames.push(info.name);
+    const paramNames = fn.params.map((p) => p.name);
+    const polyParamNames = new Set(
+      info.params.filter((p) => p.type.kind === "fn" || p.type.kind === "var").map((p) => p.name)
+    );
+    const typeParamNames = new Set(info.typeParams);
+
+    const effsSorted = Array.from(info.inferredEffects).sort();
+    effectsManifest[info.name] = {
+      isPub: info.isPub,
+      isAsync: info.isAsync,
+      isEffectPolymorphic: info.isEffectPolymorphic,
+      effects: effsSorted,
+    };
+
+    const sigParams = [...paramNames, "__fx = __rt.createDefaultFx()"].join(", ");
+    const syncBody = emitFnWrapperBody(fn.body, {
+      asyncMode: info.isAsync,
+      polyParamNames,
+      typeParamNames,
+    });
+    lines.push(`${info.isAsync ? "async " : ""}function __spl_${info.name}(${sigParams}) {\n${syncBody}\n}`);
+
+    // Dual-mode async companion for effect-polymorphic HOFs (§5.2)
+    if (info.isEffectPolymorphic && !info.isAsync) {
+      const asyncBody = emitFnWrapperBody(fn.body, {
+        asyncMode: true,
+        polyParamNames,
+        typeParamNames,
+      });
+      lines.push(`async function __spl_${info.name}$async(${sigParams}) {\n${asyncBody}\n}`);
+    }
+
+    // Exported pub fn wrapped with FFI boundary validation (§8.1)
+    if (info.isPub) {
+      exportedNames.push(info.name);
+      const paramDescs = info.params.map((p) => emitTyDesc(p.type)).join(", ");
+      lines.push(
+        `const ${info.name} = __rt.splExportWrap(${JSON.stringify(info.name)}, [${paramDescs}], ${info.isAsync}, (...__args) => __spl_${info.name}(...__args, typeof __defaultFx !== "undefined" ? __defaultFx : __rt.createDefaultFx()));`
+      );
+      if (info.isEffectPolymorphic && !info.isAsync) {
+        exportedNames.push(`${info.name}$async`);
+        lines.push(
+          `const ${info.name}$async = __rt.splExportWrap(${JSON.stringify(`${info.name}$async`)}, [${paramDescs}], true, (...__args) => __spl_${info.name}$async(...__args, typeof __defaultFx !== "undefined" ? __defaultFx : __rt.createDefaultFx()));`
+        );
+      }
+
+      // .d.ts declaration
+      const tpTs = info.typeParams.length > 0 ? `<${info.typeParams.join(", ")}>` : "";
+      const paramsTs = info.params.map((p) => `${p.name}: ${tyToTs(p.type, checked)}`).join(", ");
+      const retTs = tyToTs(info.retType, checked);
+      dtsLines.push(`export function ${info.name}${tpTs}(${paramsTs}): ${info.isAsync ? `Promise<${retTs}>` : retTs};`);
+      if (info.isEffectPolymorphic && !info.isAsync) {
+        dtsLines.push(`export function ${info.name}$async${tpTs}(${paramsTs}): Promise<${retTs}>;`);
+      }
+    }
+  }
+
+  // --- Emit Registered Tests (§5.3) ---
+  lines.push("const __tests = [");
+  for (const t of checked.tests) {
+    const bodyJs = emitFnWrapperBody(t.body, { asyncMode: true, polyParamNames: new Set(), typeParamNames: new Set() });
+    lines.push(
+      `  { name: ${JSON.stringify(t.name)}, run: async (__fx = __rt.createDeniedTestFx()) => {\n${bodyJs}\n  } },`
+    );
+  }
+  lines.push("];");
+
+  const coreBody = lines.join("\n\n");
+
+  const esmJs = [
+    `// Generated by SPL v6 Compiler (module: ${checked.moduleName})`,
+    `import * as __rt from ${JSON.stringify(runtimeImport)};`,
+    "",
+    coreBody,
+    "",
+    exportedNames.length > 0 ? `export { ${exportedNames.join(", ")} };` : "",
+    "export { __tests };",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const bodyJs = [
+    coreBody,
+    `return {`,
+    `  exports: { ${exportedNames.join(", ")} },`,
+    `  internal: { ${internalNames.map((n) => `${n}: __spl_${n}`).join(", ")} },`,
+    `  descriptors: { ${emittedDescs.map((n) => `${n}: __DESC_${n}`).join(", ")} },`,
+    `  tests: __tests,`,
+    `};`,
+  ].join("\n\n");
+
+  const dts = [
+    `// Generated by SPL v6 Compiler (module: ${checked.moduleName})`,
+    ...dtsLines,
+    "",
+  ].join("\n");
+
+  return { js: esmJs, bodyJs, dts, effectsManifest };
+}
+
+function typeAstToTs(ast: TypeAst): string {
+  switch (ast.kind) {
+    case "t_prim":
+      switch (ast.name) {
+        case "Null":
+          return "null";
+        case "Object":
+          return "unknown";
+        case "Never":
+          return "never";
+        case "JsValue":
+          return "unknown";
+        default:
+          return ast.name;
+      }
+    case "t_array":
+      return `Array<${typeAstToTs(ast.elem)}>`;
+    case "t_tuple":
+      return `[${ast.elems.map(typeAstToTs).join(", ")}]`;
+    case "t_union":
+      return ast.members.map(typeAstToTs).join(" | ");
+    case "t_intersection":
+      return ast.members.map(typeAstToTs).join(" & ");
+    case "t_record":
+      return `{ ${ast.fields.map((f) => `${f.mode === "readonly" ? "readonly " : ""}${f.name}: ${typeAstToTs(f.type)}`).join("; ")} }`;
+    case "t_fn":
+      return `(${ast.params.map((p, i) => `arg${i}: ${typeAstToTs(p)}`).join(", ")}) => ${typeAstToTs(ast.ret)}`;
+    case "t_named":
+      if (ast.name === "Option") {
+        const inner = ast.typeArgs[0] ? typeAstToTs(ast.typeArgs[0]) : "unknown";
+        return `{ tag: "Some"; values: [${inner}] } | { tag: "None" }`;
+      }
+      if (ast.name === "Result") {
+        const ok = ast.typeArgs[0] ? typeAstToTs(ast.typeArgs[0]) : "unknown";
+        const err = ast.typeArgs[1] ? typeAstToTs(ast.typeArgs[1]) : "unknown";
+        return `{ tag: "Ok"; values: [${ok}] } | { tag: "Err"; values: [${err}] }`;
+      }
+      return ast.typeArgs.length > 0 ? `${ast.name}<${ast.typeArgs.map(typeAstToTs).join(", ")}>` : ast.name;
+  }
+}
+
+function tyToTs(ty: Ty, checked: CheckedProgram): string {
+  const r = checked.solver.resolvePositive(ty);
+  switch (r.kind) {
+    case "top":
+      return "unknown";
+    case "bot":
+      return "never";
+    case "js_value":
+      return "unknown";
+    case "js_ref":
+      return tyToTs(r.inner, checked);
+    case "prim":
+      return r.name === "Null" ? "null" : r.name;
+    case "iface":
+      return r.name === "Numeric" ? "number | bigint" : "unknown";
+    case "array":
+      return `Array<${tyToTs(r.elem, checked)}>`;
+    case "tuple":
+      return `[${r.elems.map((e) => tyToTs(e, checked)).join(", ")}]`;
+    case "union":
+      return r.members.map((m) => tyToTs(m, checked)).join(" | ");
+    case "inter":
+      return r.members.map((m) => tyToTs(m, checked)).join(" & ");
+    case "struct":
+      return r.typeArgs.length > 0 ? `${r.name}<${r.typeArgs.map((a) => tyToTs(a, checked)).join(", ")}>` : r.name;
+    case "enum":
+      if (r.name === "Option") {
+        const inner = r.typeArgs[0] ? tyToTs(r.typeArgs[0], checked) : "unknown";
+        return `{ tag: "Some"; values: [${inner}] } | { tag: "None" }`;
+      }
+      if (r.name === "Result") {
+        const ok = r.typeArgs[0] ? tyToTs(r.typeArgs[0], checked) : "unknown";
+        const err = r.typeArgs[1] ? tyToTs(r.typeArgs[1], checked) : "unknown";
+        return `{ tag: "Ok"; values: [${ok}] } | { tag: "Err"; values: [${err}] }`;
+      }
+      return r.name;
+    case "record": {
+      const fs: string[] = [];
+      for (const [k, fp] of r.fields.entries()) {
+        const ft = fp.read ?? fp.write ?? { kind: "top" as const };
+        fs.push(`${fp.write ? "" : "readonly "}${k}: ${tyToTs(ft, checked)}`);
+      }
+      return `{ ${fs.join("; ")} }`;
+    }
+    case "fn":
+      return `(${r.params.map((p, i) => `arg${i}: ${tyToTs(p, checked)}`).join(", ")}) => ${tyToTs(r.ret, checked)}`;
+    case "param":
+      return r.name;
+    default:
+      return formatTy(r) === "Object" ? "unknown" : "unknown";
+  }
+}

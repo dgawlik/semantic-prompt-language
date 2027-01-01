@@ -1,0 +1,161 @@
+// Paddle Bounce Arcade — Stateful SPL Game Engine & ASCII Renderer
+// Built on top of the pure WASM-compilable numeric kernel (`src/kernel.spl`).
+
+module engine;
+
+import self::types::{GameState, InputDir, TickOutcome};
+import self::kernel::{
+  step_ball_x,
+  step_ball_y,
+  move_paddle_x,
+  bounce_wall_vx,
+  bounce_ceiling_vy,
+  paddle_hit,
+  compute_deflect_vx,
+  next_score,
+  next_lives,
+};
+
+pub fn new_game() -> GameState {
+  GameState {
+    ball_x: 10,
+    ball_y: 4,
+    ball_vx: 1,
+    ball_vy: 1,
+    paddle_x: 8,
+    paddle_w: 5,
+    board_w: 20,
+    board_h: 12,
+    score: 0,
+    lives: 3,
+    ticks: 0,
+  }
+}
+
+pub fn dir_to_code(dir: InputDir) -> number {
+  match dir {
+    InputDir::Left => -1,
+    InputDir::Stay => 0,
+    InputDir::Right => 1,
+  }
+}
+
+pub fn step_game(state: GameState, dir: InputDir) -> TickOutcome {
+  if state.lives <= 0 {
+    return TickOutcome::GameOver;
+  }
+
+  let max_paddle = state.board_w - state.paddle_w;
+  state.paddle_x = move_paddle_x(state.paddle_x, dir_to_code(dir), 2, max_paddle);
+
+  let raw_x = step_ball_x(state.ball_x, state.ball_vx);
+  let raw_y = step_ball_y(state.ball_y, state.ball_vy);
+  let right_wall = state.board_w - 1;
+
+  // Clamp ball horizontally inside walls and bounce vx
+  let clamped_x = if raw_x < 0 {
+    0
+  } else if raw_x > right_wall {
+    right_wall
+  } else {
+    raw_x
+  };
+  state.ball_vx = bounce_wall_vx(clamped_x, state.ball_vx, state.board_w);
+
+  // Clamp ceiling and bounce vy
+  let clamped_y = if raw_y < 0 { 0 } else { raw_y };
+  state.ball_vy = bounce_ceiling_vy(clamped_y, state.ball_vy);
+
+  state.ball_x = clamped_x;
+  state.ball_y = clamped_y;
+  state.ticks = state.ticks + 1;
+
+  let paddle_y = state.board_h - 1;
+  let hit = paddle_hit(state.ball_x, state.ball_y, state.paddle_x, state.paddle_w, paddle_y);
+  if hit == 1 {
+    state.ball_vy = -1;
+    state.ball_vx = compute_deflect_vx(state.ball_x, state.paddle_x, state.paddle_w, state.ball_vx);
+    state.score = next_score(state.score, 1);
+    return TickOutcome::Scored(state.score);
+  }
+
+  if state.ball_y >= state.board_h {
+    state.lives = next_lives(state.lives, 1);
+    if state.lives <= 0 {
+      return TickOutcome::GameOver;
+    }
+    // Reset ball to center for next serve
+    state.ball_x = 10;
+    state.ball_y = 4;
+    state.ball_vx = 1;
+    state.ball_vy = 1;
+    return TickOutcome::MissedLife;
+  }
+
+  TickOutcome::Playing
+}
+
+pub fn run_script(inputs: Array[InputDir]) -> GameState {
+  let state = new_game();
+  for dir in inputs {
+    let _outcome = step_game(state, dir);
+  }
+  state
+}
+
+pub fn render_ascii(state: GameState) -> string {
+  let out = "";
+  let y = 0;
+  let paddle_y = state.board_h - 1;
+  let paddle_end = state.paddle_x + state.paddle_w;
+  while y < state.board_h {
+    let row = "";
+    let x = 0;
+    while x < state.board_w {
+      let is_ball = (x == state.ball_x) and (y == state.ball_y);
+      let is_paddle = (y == paddle_y) and ((x >= state.paddle_x) and (x < paddle_end));
+      if is_ball {
+        row = row + "O";
+      } else if is_paddle {
+        row = row + "=";
+      } else {
+        row = row + ".";
+      }
+      x = x + 1;
+    }
+    out = `${out}${row}\n`;
+    y = y + 1;
+  }
+  out
+}
+
+test "engine scores when ball hits paddle and deducts life on miss" {
+  // Ball starts at (10, 4) moving (+1, +1) -> reaches y=11 at x=17 after 7 ticks.
+  let inputs = [
+    InputDir::Right,
+    InputDir::Right,
+    InputDir::Right,
+    InputDir::Right,
+    InputDir::Stay,
+    InputDir::Stay,
+    InputDir::Stay,
+  ];
+  let st = run_script(inputs);
+  assert_eq(st.ticks, 7);
+  assert_eq(st.score, 10);
+  assert_eq(st.lives, 3);
+  assert_eq(st.ball_vy, -1);
+
+  // Now move paddle far left so ball misses at bottom!
+  let miss_game = new_game();
+  miss_game.ball_x = 18;
+  miss_game.ball_y = 11;
+  miss_game.paddle_x = 0;
+  let outcome = step_game(miss_game, InputDir::Left);
+  let missed = match outcome {
+    TickOutcome::MissedLife => true,
+    _ => false,
+  };
+  assert_eq(missed, true);
+  assert_eq(miss_game.lives, 2);
+}

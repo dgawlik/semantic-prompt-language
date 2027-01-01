@@ -1,0 +1,101 @@
+// Example 05: Traits, Inherent Impls, Operator Overloading & Disambiguation
+// Covers SPEC §3.1, §3.3, §4.3
+
+module traits_and_operator_overloading;
+
+pub struct Vec2 {
+  x: number,
+  y: number,
+}
+
+// Inherent methods on Vec2
+impl Vec2 {
+  pub fn dot(self, other: Vec2) -> number {
+    (self.x * other.x) + (self.y * other.y)
+  }
+
+  pub fn length_sq(self) -> number {
+    (self.x * self.x) + (self.y * self.y)
+  }
+}
+
+// Operator traits: Add, Sub, Neg, Eq (derives !=), Ord: Eq (derives <, <=, >, >=)
+impl Add for Vec2 {
+  fn add(self, other: Vec2) -> Vec2 {
+    Vec2 { x: self.x + other.x, y: self.y + other.y }
+  }
+}
+
+impl Sub for Vec2 {
+  fn sub(self, other: Vec2) -> Vec2 {
+    Vec2 { x: self.x - other.x, y: self.y - other.y }
+  }
+}
+
+impl Neg for Vec2 {
+  fn neg(self) -> Vec2 {
+    Vec2 { x: -self.x, y: -self.y }
+  }
+}
+
+impl Eq for Vec2 {
+  fn eq(self, other: Vec2) -> boolean {
+    (self.x == other.x) and (self.y == other.y)
+  }
+}
+
+impl Ord for Vec2 {
+  fn cmp(self, other: Vec2) -> Ordering {
+    let a = self.length_sq();
+    let b = other.length_sq();
+    if a < b {
+      Ordering::Less
+    } else if a > b {
+      Ordering::Greater
+    } else {
+      Ordering::Equal
+    }
+  }
+}
+
+// Custom traits with explicit Trait::method disambiguation when names collide
+trait JsonLabel {
+  fn label(self) -> string;
+}
+
+trait HumanLabel {
+  fn label(self) -> string;
+}
+
+impl JsonLabel for Vec2 {
+  fn label(self) -> string {
+    `{"x":${self.x},"y":${self.y}}`
+  }
+}
+
+impl HumanLabel for Vec2 {
+  fn label(self) -> string {
+    `(${self.x}, ${self.y})`
+  }
+}
+
+pub fn main() -> string {
+  let a = Vec2 { x: 3, y: 4 };
+  let b = Vec2 { x: 1, y: 2 };
+  let sum = a + b;
+  HumanLabel::label(sum)
+}
+
+test "operator traits, derived !=/Ord, and explicit trait disambiguation" {
+  let a = Vec2 { x: 3, y: 4 };
+  let b = Vec2 { x: 1, y: 2 };
+  assert_eq(a + b, Vec2 { x: 4, y: 6 });
+  assert_eq(a - b, Vec2 { x: 2, y: 2 });
+  assert_eq(-b, Vec2 { x: -1, y: -2 });
+  assert_eq(a != b, true);
+  assert_eq(b < a, true);
+  assert_eq(a >= b, true);
+  assert_eq(a.dot(b), 11);
+  assert_eq(HumanLabel::label(a), "(3, 4)");
+  assert_eq(JsonLabel::label(b), "{\"x\":1,\"y\":2}");
+}

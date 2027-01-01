@@ -1,7 +1,7 @@
 {
-  "name": "spl-lang-v5",
-  "version": "5.0.0",
-  "description": "Semantic Prompt Language (SPL) v5 parser, static checker, direct Node.js AST interpreter, and OpenAI SDK runtime",
+  "name": "spl-lang",
+  "version": "6.0.0",
+  "description": "SPL v6 — Sound Algebraic-Subtyping Language compiling to TypeScript/JavaScript with inferred mockable effects and runtime reflection",
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
@@ -16,9 +16,7 @@
     "install:vscode": "node vscode-spl/install.mjs",
     "uninstall:vscode": "node vscode-spl/install.mjs --uninstall"
   },
-  "dependencies": {
-    "openai": "^6.0.0"
-  },
+  "dependencies": {},
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.8.0"

@@ -1,106 +1,93 @@
-# Semantic Prompt Language (SPL) v5
+# SPL v6 — Sound Algebraic-Subtyping Language for TS/JS & WebAssembly
 
-SPL is:
-* programming language particularly easy for LLMs to generate 
-* natural language to SPL converter
-* deterministic runtime with full effects sandboxing and auditing 
+SPL v6 is a **100% sound**, minimal, LLM-friendly programming language compiling to idiomatic **ESM JavaScript, TypeScript `.d.ts`, and WebAssembly** with zero runtime npm dependencies.
 
-## Why it exists 
+## Highlights
 
-Harnesses give full control of the tools to the model. Due to high variability 
-you are not guaranteed to get same results on consecutive workflow runs. 
+- **Algebraic Subtyping Lattice** (`SPEC.md`): Global principal type inference via Simple-sub/MLsub biunification over `Object` (⊤), `Never` (⊥), built-in interfaces (`Primitive`, `Numeric`, `Callable`, `Composite`), nominal `struct`s, structural/row-polymorphic records (covariant `readonly` reads, invariant `mut` writes), invariant `Array[T]`, HM Value Restriction, and nominally tagged ADTs (`enum`).
+- **Pony/Pyret Flat Binary Operators**: Mixing distinct binary operators (`1 + 2 * 3`) or chaining comparisons (`a < b < c`) without parentheses is a compile-time error (`E_FLAT_OP`).
+- **100% Safe Core Runtime**: Strictly finite `number` (`NaN`/`±Infinity` forbidden, `-0` normalized to `0`, div-by-zero traps, `checked_*` helpers), no `undefined`, safe `arr[i] -> Option[T]`, zero-wrapper `[SPL_META]` reflection with type-checked `ctor.construct(args) -> Result`, and cycle-safe deep-cloning `FromJs`/`ToJs` FFI wrappers.
+- **Compiler-Inferred Mockable Effects & Auto-Async**: Core effects (`fs`, `net`, `proc`, `env`, `clock`, `rand`, `io`, `ffi`, `ffi_async`) and custom `[async] effect` traits are inferred transitively with automatic `async` lowering and dual sync/`$async` HOF companions. Tests deny unmocked effects by default (`with_effects` scoped mocks).
+- **Packages, Hardened Zips & Auto-Bound JS/TS Dependencies** (`RUNTIME.md`): Point `spl.toml` dependencies at folders, GitHub repos, or `.zip` archives (with zip-slip, symlink & zip-bomb guards and `spl.lock`), and import `.d.ts`/`.ts`/`.js` packages with automatically synthesized sound SPL FFI bindings.
+- **Repository LLM Skill**: Includes [skills/spl-lang/SKILL.md](skills/spl-lang/SKILL.md) + `spl context` so LLMs write sound SPL grounded in [grammar/spl_v6.ebnf](grammar/spl_v6.ebnf) and live dependency definitions.
 
-SPL solves this problem by compiling the natural language workflow to code  -
-once this step is done each step runs exactly the same.
+## Quick Sample
 
-When you run harness you have either allow all tools usage or click through 
-permissions each time model wants to do something with the tool.
+```spl
+module order_pipeline;
 
-SPL allows to limit access to all tools up front. Since you have access to 
-generated code, you know exactly which tools the model will use and give 
-appropirate permissions to them.
+pub struct Order { id: string, total: number }
 
-## Syntax sample 
-
-```text
-module number_utilities;
-
-pub fn is_prime(value: Int) -> Bool {
-  if value < 2 {
-    return false;
-  }
-  let mut divisor: Int = 2;
-  loop {
-    if divisor * divisor > value {
-      break;
-    }
-    if value % divisor == 0 {
-      return false;
-    }
-    divisor = divisor + 1;
-  }
-  return true;
+pub enum Status {
+  Pending,
+  Paid(number),
+  Failed { reason: string },
 }
 
-pub fn closest_prime(number: Int) -> Int {
-  if number < 2 {
-    let mut candidate: Int = 2;
-    loop {
-      if is_prime(candidate) {
-        return candidate;
-      }
-      candidate = candidate + 1;
-    }
-  }
-  let mut distance: Int = 0;
-  loop {
-    let lower: Int = number - distance;
-    let upper: Int = number + distance;
-    if lower >= 2 and is_prime(lower) {
-      return lower;
-    }
-    if is_prime(upper) {
-      return upper;
-    }
-    distance = distance + 1;
-  }
+pub async effect OrderRepo {
+  fn save(id: string, payload_json: string) -> Result[Null, Error];
 }
 
-fn double(number: Int) -> Int {
-  return number * 2;
+pub fn record_order(o: { readonly id: string, .. }, st: Status) -[OrderRepo]-> Result[string, Error] {
+  let msg = match st {
+    Status::Pending => "pending",
+    Status::Paid(amt) => `paid ${amt.to[string]()}`,
+    Status::Failed { reason } => `failed: ${reason}`,
+  };
+  OrderRepo.save(o.id, msg)?;
+  Ok(`#${o.id}: ${msg}`)
+}
+
+test "mocks async OrderRepo cleanly" {
+  with_effects {
+    OrderRepo: { save: (_id: string, _p: string) => Ok(null) },
+  } {
+    let o = Order { id: "A1", total: 42 };
+    assert_eq(record_order(o, Status::Paid(o.total)), Ok("#A1: paid 42"));
+  }
 }
 ```
 
-## Usage 
+## Quick Start
 
-Install locally:
-
-```bash 
-npm install 
+```bash
+npm install
 npm run build
-npm link
+npm test
 ```
 
-Run commands:
+## CLI Usage
 
 ```bash
-spl translate ./examples/numbers/catalog.toml
-spl run ./examples/numbers/workflow.spl -c ./examples/numbers/catalog.toml
+# Scaffold an app or library package
+node dist/src/cli.js init my_app --app
+
+# Typecheck + run all root unit tests offline
+node dist/src/cli.js check examples/wasm-game --all-tests
+
+# Audit transitive package effects (or diff against spl.lock)
+node dist/src/cli.js audit examples/wasm-game --diff
+
+# Generate live LLM context (EBNF + invariants + stdlib + resolved SPL & JS/TS deps)
+node dist/src/cli.js context examples/wasm-game --deps-only
+
+# Run app or compile to ESM JS + .d.ts + .effects.json
+node dist/src/cli.js run   examples/wasm-game
+node dist/src/cli.js build examples/wasm-game --out examples/wasm-game/dist
+
+# Build the SPL -> JS -> WebAssembly arcade game (dist/game.wasm + index.html)
+node examples/wasm-game/scripts/build_wasm.mjs
 ```
 
-## Editors
+## Repository Map
 
-Install vscode syntax coloring:
+- [SPEC.md](SPEC.md) — Formal SPL v6 language & soundness specification
+- [RUNTIME.md](RUNTIME.md) — Package manager, JS/TS auto-binder, auditor & LLM skill specification
+- [grammar/spl_v6.ebnf](grammar/spl_v6.ebnf) — Authoritative ISO/IEC 14977-style EBNF grammar
+- [skills/spl-lang/SKILL.md](skills/spl-lang/SKILL.md) — Agent Skill for LLM authoring
+- [examples/](examples/README.md) — 11 progressive core examples + [examples/wasm-game/](examples/wasm-game/README.md)
+- [docs/](docs/) — Next.js documentation site and live SPL v6 Playground (`npm --prefix docs run dev`)
 
-```bash
-npm run install:vscode
-```
+## License
 
-## Contributing
-
-This repository is Apache 2.0 License. 
-
-The help is needed for discovering corner cases, thorough testing 
-and implementing new functionality.
-
-If you have anything on your mind, just raise Issue or PR.
+Apache 2.0

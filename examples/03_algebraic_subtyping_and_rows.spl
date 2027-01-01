@@ -1,0 +1,78 @@
+// Example 03: Algebraic Subtyping Lattice, Interfaces, Nominal & Row Polymorphism
+// Covers SPEC §2.1, §2.3, §2.4, §2.5
+
+module algebraic_subtyping_and_rows;
+
+pub struct User {
+  name: string,
+  score: number,
+}
+
+pub struct Bot {
+  name: string,
+  score: number,
+  model: string,
+}
+
+// Top type `Object`: accepts primitives, structs, arrays, enums, functions uniformly.
+pub fn describe_any(x: Object) -> string {
+  `${x.type_name()}: ${x.to_string()}`
+}
+
+// Built-in `Numeric` interface accepts both `number` and `bigint`.
+pub fn is_zero_numeric(n: Numeric) -> boolean {
+  n.is_zero()
+}
+
+// Read-only row polymorphism: covariant in `name` (accepts User, Bot, or anonymous records).
+pub fn read_label(entity: { readonly name: Object, .. }) -> string {
+  entity.name.to_string()
+}
+
+// Mutable row polymorphism: invariant in `score`, works on both User and Bot safely!
+pub fn add_bonus(entity: { mut score: number, .. }, delta: number) -> number {
+  entity.score = entity.score + delta;
+  entity.score
+}
+
+// Bottom type `Never` unifies with any expected return type.
+fn fail_fast(msg: string) -> Never {
+  panic(msg)
+}
+
+pub fn positive_or_fail(n: number) -> number {
+  if n >= 0 {
+    n
+  } else {
+    fail_fast("negative number not allowed")
+  }
+}
+
+pub fn heterogeneous_types() -> Array[string] {
+  let values: Array[Object] = [42, "spl", true, null, 9n];
+  map(values, (v: Object) => v.type_name())
+}
+
+pub fn main() -> string {
+  let u = User { name: "Ada", score: 10 };
+  let b = Bot { name: "Luna", score: 20, model: "v6" };
+  let _u_new = add_bonus(u, 5);
+  let _b_new = add_bonus(b, 7);
+  `${read_label(u)}=${u.score}, ${read_label(b)}=${b.score}`
+}
+
+test "subtyping, interfaces, and row polymorphism" {
+  let u = User { name: "Ada", score: 10 };
+  let b = Bot { name: "Luna", score: 20, model: "v6" };
+  assert_eq(read_label(u), "Ada");
+  assert_eq(read_label(b), "Luna");
+  assert_eq(read_label({ name: "Anon", extra: 1 }), "Anon");
+  assert_eq(add_bonus(u, 5), 15);
+  assert_eq(add_bonus(b, 10), 30);
+  assert_eq(is_zero_numeric(0), true);
+  assert_eq(is_zero_numeric(0n), true);
+  assert_eq(is_zero_numeric(5n), false);
+  assert_eq(describe_any(42), "number: 42");
+  assert_eq(positive_or_fail(7), 7);
+  assert_eq(heterogeneous_types(), ["number", "string", "boolean", "Null", "bigint"]);
+}

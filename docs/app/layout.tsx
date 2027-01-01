@@ -16,9 +16,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "SPL v5 — Semantic Prompt Language",
+  title: "SPL v6 — Sound Algebraic-Subtyping Language for TS/JS & WebAssembly",
   description:
-    "Deterministic, natural-language, replayable workflows for Node.js. Translate prose via OpenAI Lark CFG into statically verified SPL and interpret the AST directly in Node.js.",
+    "A 100% sound, LLM-friendly language with Algebraic Subtyping, Pony/Pyret flat operators, compiler-inferred mockable effects, runtime reflection, and seamless TypeScript/JavaScript & WebAssembly interop.",
 };
 
 export default function RootLayout({
@@ -35,13 +35,13 @@ export default function RootLayout({
           <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-6 sm:flex-row">
             <div className="flex items-center gap-3">
               <span className="inline-flex h-6 w-6 items-center justify-center bg-neutral-950 font-mono text-[11px] font-bold text-white">
-                S5
+                S6
               </span>
-              <span className="font-semibold text-neutral-950">Semantic Prompt Language v5</span>
+              <span className="font-semibold text-neutral-950">SPL v6</span>
               <span className="text-neutral-300">/</span>
-              <span className="font-mono text-neutral-500">Node.js AST Interpreter</span>
+              <span className="font-mono text-neutral-500">Algebraic Subtyping · TS/JS · WASM</span>
             </div>
-            <div className="flex items-center gap-6 font-mono text-neutral-600">
+            <div className="flex flex-wrap items-center gap-6 font-mono text-neutral-600">
               <a href="/" className="transition hover:text-red-600">
                 Overview
               </a>
@@ -58,6 +58,14 @@ export default function RootLayout({
                 className="transition hover:text-red-600"
               >
                 SPEC.md
+              </a>
+              <a
+                href="https://github.com/dgawlik/semantic-prompt-language/blob/main/RUNTIME.md"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="transition hover:text-red-600"
+              >
+                RUNTIME.md
               </a>
               <a
                 href="https://github.com/dgawlik/semantic-prompt-language"

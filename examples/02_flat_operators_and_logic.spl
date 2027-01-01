@@ -1,0 +1,54 @@
+// Example 02: Pony/Pyret Flat Operators, Bitwise Ops & Short-Circuit Narrowing
+// Covers SPEC §3.3, §4.4
+
+module flat_operators_and_logic;
+
+pub fn flat_arithmetic(a: number, b: number, c: number) -> number {
+  // Same associative operator chains left-to-right without parens:
+  let sum = a + b + c;
+  // Mixing distinct operators requires explicit parentheses (no precedence traps):
+  let weighted = (a * 2) + (b * 3);
+  // Unary operators bind tightly to their operand:
+  let adjusted = -sum + weighted;
+  adjusted
+}
+
+pub fn bitwise_flags(mask: number, bit: number) -> boolean {
+  let shifted = 1 << bit;
+  let masked = mask & shifted;
+  masked != 0
+}
+
+pub fn bigint_bits(a: bigint, b: bigint) -> bigint {
+  (a | b) ^ (a & b)
+}
+
+pub fn short_circuit_guard(x: number) -> boolean {
+  // Short-circuit `and` never evaluates RHS when LHS is false (avoids division by zero!)
+  (x != 0) and ((100 / x) > 10)
+}
+
+pub fn flow_narrowing(input: string | Null) -> number {
+  // `input != null` narrows `input` to `string` on the RHS of `and` and inside `if`!
+  if (input != null) and (input.len() > 0) {
+    input.len()
+  } else {
+    0
+  }
+}
+
+pub fn main() -> number {
+  flat_arithmetic(2, 3, 4)
+}
+
+test "flat operators, bitwise, and short-circuit narrowing" {
+  assert_eq(flat_arithmetic(2, 3, 4), 4);
+  assert_eq(bitwise_flags(0x0A, 1), true);
+  assert_eq(bitwise_flags(0x0A, 0), false);
+  assert_eq(bigint_bits(0xFFn, 0x0Fn), 0xF0n);
+  assert_eq(short_circuit_guard(0), false);
+  assert_eq(short_circuit_guard(5), true);
+  assert_eq(flow_narrowing(null), 0);
+  assert_eq(flow_narrowing(""), 0);
+  assert_eq(flow_narrowing("hello"), 5);
+}

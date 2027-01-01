@@ -14,12 +14,12 @@ export function Navbar() {
       <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-6">
         <Link href="/" className="group flex items-center gap-3">
           <span className="inline-flex h-8 w-8 items-center justify-center bg-neutral-950 font-mono text-xs font-bold tracking-tight text-white transition group-hover:bg-red-600">
-            S5
+            S6
           </span>
           <div className="flex items-baseline gap-2">
             <span className="text-sm font-bold tracking-tight text-neutral-950">SPL</span>
             <span className="border border-red-600 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-red-600">
-              v5
+              v6
             </span>
           </div>
         </Link>

@@ -1,528 +1,404 @@
-import { Span, SplCompileError, SplDiagnostic } from "./types.js";
+import { Span, SplCompileError } from "./ast.js";
 
 export type TokenKind =
   | "IDENT"
-  | "INT"
-  | "FLOAT"
+  | "NUMBER"
+  | "BIGINT"
   | "STRING"
   | "TEMPLATE_START"
   | "TEMPLATE_TEXT"
   | "TEMPLATE_EXPR_START"
-  | "TEMPLATE_EXPR_END"
   | "TEMPLATE_END"
+  | "KW"
   | "PUNCT"
+  | "OP"
   | "EOF";
 
 export interface Token {
   kind: TokenKind;
   value: string;
-  intValue?: bigint;
-  floatValue?: number;
   span: Span;
 }
 
 export const KEYWORDS = new Set([
-  "and",
-  "as",
-  "async",
-  "await",
-  "break",
-  "case",
-  "catch",
-  "continue",
-  "default",
-  "else",
-  "false",
-  "fn",
-  "for",
-  "if",
-  "in",
-  "input",
-  "is",
-  "let",
-  "loop",
   "module",
-  "mut",
-  "null",
-  "or",
+  "import",
+  "as",
   "pub",
-  "return",
-  "state",
-  "switch",
-  "true",
-  "try",
+  "fn",
+  "struct",
+  "enum",
+  "trait",
+  "impl",
+  "for",
+  "in",
+  "effect",
+  "async",
   "type",
-  "use",
+  "let",
+  "if",
+  "else",
+  "match",
+  "loop",
   "while",
+  "return",
+  "break",
+  "continue",
+  "and",
+  "or",
+  "is",
+  "true",
+  "false",
+  "null",
+  "test",
+  "with_effects",
+  "extern",
+  "readonly",
+  "mut",
+  "where",
 ]);
 
-const MULTI_CHAR_PUNCTS = [
+const MULTI_OPS = [
   ">>>",
-  "?.[",
-  "...",
-  "..=",
-  "?.",
-  "??",
-  "|>",
-  "=>",
-  "..",
-  "#{",
-  "::",
-  "||",
-  "&&",
+  "**",
   "==",
   "!=",
   "<=",
   ">=",
   "<<",
   ">>",
+  "|>",
+  "=>",
   "->",
+  "::",
+  "..",
 ];
 
-const SINGLE_CHAR_PUNCTS = new Set([
-  "(",
-  ")",
-  "{",
-  "}",
-  "[",
-  "]",
-  "<",
-  ">",
-  ",",
-  ":",
-  ";",
-  ".",
-  "?",
-  "=",
-  "+",
-  "-",
-  "*",
-  "/",
-  "%",
-  "!",
-  "~",
-  "&",
-  "|",
-  "^",
-]);
+const SINGLE_OPS = new Set(["+", "-", "*", "/", "%", "<", ">", "&", "|", "^", "!", "~", "=", "?"]);
+const PUNCTS = new Set(["(", ")", "{", "}", "[", "]", ",", ";", ":", "."]);
 
-interface TemplateState {
-  braceDepth: number;
-}
-
-export function lex(rawSource: string): Token[] {
-  const diagnostics: SplDiagnostic[] = [];
-  if (rawSource.charCodeAt(0) === 0xfeff) {
-    diagnostics.push({
-      code: "E_LEX_BOM",
-      message: "SPL source must be UTF-8 without BOM",
-      span: { line: 1, col: 1, offset: 0, endOffset: 1 },
-    });
-    throw new SplCompileError(diagnostics);
-  }
-
-  // §3.1 Normalize CRLF and CR to LF
-  const src = rawSource.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  const len = src.length;
-  let pos = 0;
+export function tokenize(source: string): Token[] {
+  const tokens: Token[] = [];
+  let i = 0;
   let line = 1;
   let col = 1;
 
-  const tokens: Token[] = [];
-  const templateStack: TemplateState[] = [];
-
-  function advance(count = 1): void {
-    for (let i = 0; i < count; i++) {
-      if (src[pos] === "\n") {
-        line++;
-        col = 1;
-      } else {
-        col++;
-      }
-      pos++;
-    }
-  }
-
-  function makeSpan(startLine: number, startCol: number, startOff: number): Span {
-    return { line: startLine, col: startCol, offset: startOff, endOffset: pos };
-  }
-
-  function parseEscape(isTemplate: boolean, startLine: number, startCol: number, startOff: number): string {
-    advance(); // skip '\'
-    if (pos >= len) {
-      diagnostics.push({
-        code: "E_LEX_UNTERMINATED_STRING",
-        message: "Unterminated escape sequence",
-        span: makeSpan(startLine, startCol, startOff),
-      });
-      return "";
-    }
-    const ch = src[pos];
-    advance();
-    if (ch === "\\") return "\\";
-    if (ch === "n") return "\n";
-    if (ch === "r") return "\r";
-    if (ch === "t") return "\t";
-    if (!isTemplate && ch === '"') return '"';
-    if (isTemplate && (ch === "`" || ch === "$")) return ch;
-    if (ch === "u") {
-      if (src[pos] !== "{") {
-        diagnostics.push({
-          code: "E_LEX_INVALID_ESCAPE",
-          message: "Unicode escape must use \\u{HEX} syntax",
-          span: makeSpan(startLine, startCol, startOff),
-        });
-        return "";
-      }
-      advance(); // '{'
-      const hexStart = pos;
-      while (pos < len && /[0-9a-fA-F]/.test(src[pos])) advance();
-      const hex = src.slice(hexStart, pos);
-      if (src[pos] !== "}" || hex.length < 1 || hex.length > 6) {
-        diagnostics.push({
-          code: "E_LEX_INVALID_ESCAPE",
-          message: `Invalid unicode escape \\u{${hex}}`,
-          span: makeSpan(startLine, startCol, startOff),
-        });
-        if (src[pos] === "}") advance();
-        return "";
-      }
-      advance(); // '}'
-      const cp = parseInt(hex, 16);
-      if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
-        diagnostics.push({
-          code: "E_LEX_INVALID_UNICODE",
-          message: `Invalid Unicode scalar value U+${hex.toUpperCase()}`,
-          span: makeSpan(startLine, startCol, startOff),
-        });
-        return "";
-      }
-      return String.fromCodePoint(cp);
-    }
-    diagnostics.push({
-      code: "E_LEX_INVALID_ESCAPE",
-      message: `Invalid escape sequence \\${ch}`,
-      span: makeSpan(startLine, startCol, startOff),
-    });
-    return ch;
-  }
-
-  function lexTemplateBody(): void {
-    while (pos < len) {
-      const startLine = line;
-      const startCol = col;
-      const startOff = pos;
-
-      if (src[pos] === "`") {
-        advance();
-        tokens.push({
-          kind: "TEMPLATE_END",
-          value: "`",
-          span: makeSpan(startLine, startCol, startOff),
-        });
-        return;
-      }
-      if (src[pos] === "$" && src[pos + 1] === "{") {
-        advance(2);
-        tokens.push({
-          kind: "TEMPLATE_EXPR_START",
-          value: "${",
-          span: makeSpan(startLine, startCol, startOff),
-        });
-        templateStack.push({ braceDepth: 0 });
-        return;
-      }
-
-      // Accumulate TEMPLATE_TEXT chunk
-      let text = "";
-      while (pos < len) {
-        if (src[pos] === "`") break;
-        if (src[pos] === "$" && src[pos + 1] === "{") break;
-        if (src[pos] === "\\") {
-          text += parseEscape(true, startLine, startCol, startOff);
-        } else {
-          text += src[pos];
-          advance();
-        }
-      }
-      tokens.push({
-        kind: "TEMPLATE_TEXT",
-        value: text,
-        span: makeSpan(startLine, startCol, startOff),
-      });
-    }
-
-    diagnostics.push({
-      code: "E_LEX_UNTERMINATED_TEMPLATE",
-      message: "Unterminated template string",
-      span: { line, col, offset: pos, endOffset: pos },
-    });
-  }
-
-  while (pos < len) {
-    // Skip whitespace
-    const ch = src[pos];
-    if (ch === " " || ch === "\t" || ch === "\n") {
-      advance();
-      continue;
-    }
-
-    // Comments
-    if (ch === "/" && src[pos + 1] === "/") {
-      while (pos < len && src[pos] !== "\n") advance();
-      continue;
-    }
-    if (ch === "/" && src[pos + 1] === "*") {
-      const sLine = line;
-      const sCol = col;
-      const sOff = pos;
-      advance(2);
-      let closed = false;
-      while (pos < len) {
-        if (src[pos] === "*" && src[pos + 1] === "/") {
-          advance(2);
-          closed = true;
-          break;
-        }
-        advance();
-      }
-      if (!closed) {
-        diagnostics.push({
-          code: "E_LEX_UNTERMINATED_COMMENT",
-          message: "Unterminated block comment",
-          span: makeSpan(sLine, sCol, sOff),
-        });
-      }
-      continue;
-    }
-
-    const startLine = line;
-    const startCol = col;
-    const startOff = pos;
-
-    // Template start
-    if (ch === "`") {
-      advance();
-      tokens.push({
-        kind: "TEMPLATE_START",
-        value: "`",
-        span: makeSpan(startLine, startCol, startOff),
-      });
-      lexTemplateBody();
-      continue;
-    }
-
-    // Check closing brace of template interpolation
-    if (ch === "}" && templateStack.length > 0) {
-      const top = templateStack[templateStack.length - 1];
-      if (top.braceDepth === 0) {
-        advance();
-        templateStack.pop();
-        tokens.push({
-          kind: "TEMPLATE_EXPR_END",
-          value: "}",
-          span: makeSpan(startLine, startCol, startOff),
-        });
-        lexTemplateBody();
-        continue;
-      } else {
-        top.braceDepth--;
-        advance();
-        tokens.push({
-          kind: "PUNCT",
-          value: "}",
-          span: makeSpan(startLine, startCol, startOff),
-        });
-        continue;
-      }
-    }
-
-    if (ch === "{" && templateStack.length > 0) {
-      templateStack[templateStack.length - 1].braceDepth++;
-      advance();
-      tokens.push({
-        kind: "PUNCT",
-        value: "{",
-        span: makeSpan(startLine, startCol, startOff),
-      });
-      continue;
-    }
-
-    // String literal
-    if (ch === '"') {
-      advance();
-      let val = "";
-      let closed = false;
-      while (pos < len) {
-        if (src[pos] === '"') {
-          advance();
-          closed = true;
-          break;
-        }
-        if (src[pos] === "\n") {
-          diagnostics.push({
-            code: "E_LEX_UNTERMINATED_STRING",
-            message: "Unescaped newline inside string literal",
-            span: makeSpan(startLine, startCol, startOff),
-          });
-          break;
-        }
-        if (src[pos] === "\\") {
-          val += parseEscape(false, startLine, startCol, startOff);
-        } else {
-          val += src[pos];
-          advance();
-        }
-      }
-      if (!closed) {
-        diagnostics.push({
-          code: "E_LEX_UNTERMINATED_STRING",
-          message: "Unterminated string literal",
-          span: makeSpan(startLine, startCol, startOff),
-        });
-      }
-      tokens.push({
-        kind: "STRING",
-        value: val,
-        span: makeSpan(startLine, startCol, startOff),
-      });
-      continue;
-    }
-
-    // Number literal (INT or FLOAT)
-    if (ch >= "0" && ch <= "9") {
-      // Hex int
-      if (ch === "0" && (src[pos + 1] === "x" || src[pos + 1] === "X")) {
-        advance(2);
-        const hexStart = pos;
-        while (pos < len && /[0-9a-fA-F_]/.test(src[pos])) advance();
-        const raw = src.slice(hexStart, pos).replace(/_/g, "");
-        if (raw.length === 0) {
-          diagnostics.push({
-            code: "E_LEX_INVALID_NUMBER",
-            message: "Invalid hex integer literal",
-            span: makeSpan(startLine, startCol, startOff),
-          });
-        } else {
-          tokens.push({
-            kind: "INT",
-            value: src.slice(startOff, pos),
-            intValue: BigInt("0x" + raw),
-            span: makeSpan(startLine, startCol, startOff),
-          });
-        }
-        continue;
-      }
-
-      while (pos < len && /[0-9_]/.test(src[pos])) advance();
-      let isFloat = false;
-      if (src[pos] === "." && src[pos + 1] >= "0" && src[pos + 1] <= "9") {
-        isFloat = true;
-        advance(); // '.'
-        while (pos < len && /[0-9_]/.test(src[pos])) advance();
-      }
-      if (src[pos] === "e" || src[pos] === "E") {
-        isFloat = true;
-        advance();
-        if (src[pos] === "+" || src[pos] === "-") advance();
-        const expStart = pos;
-        while (pos < len && /[0-9]/.test(src[pos])) advance();
-        if (pos === expStart) {
-          diagnostics.push({
-            code: "E_LEX_INVALID_NUMBER",
-            message: "Invalid float exponent",
-            span: makeSpan(startLine, startCol, startOff),
-          });
-        }
-      }
-
-      const rawText = src.slice(startOff, pos);
-      const clean = rawText.replace(/_/g, "");
-      if (isFloat) {
-        const fv = Number(clean);
-        if (!Number.isFinite(fv)) {
-          diagnostics.push({
-            code: "E_FLOAT_NON_FINITE",
-            message: `Float literal '${rawText}' is not finite`,
-            span: makeSpan(startLine, startCol, startOff),
-          });
-        }
-        tokens.push({
-          kind: "FLOAT",
-          value: rawText,
-          floatValue: Object.is(fv, -0) ? 0 : fv,
-          span: makeSpan(startLine, startCol, startOff),
-        });
-      } else {
-        tokens.push({
-          kind: "INT",
-          value: rawText,
-          intValue: BigInt(clean),
-          span: makeSpan(startLine, startCol, startOff),
-        });
-      }
-      continue;
-    }
-
-    // Identifier / Keyword
-    if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_") {
-      while (pos < len && /[A-Za-z0-9_]/.test(src[pos])) advance();
-      const ident = src.slice(startOff, pos);
-      tokens.push({
-        kind: "IDENT",
-        value: ident,
-        span: makeSpan(startLine, startCol, startOff),
-      });
-      continue;
-    }
-
-    // Multi-char punctuators
-    let matchedPunct: string | null = null;
-    for (const p of MULTI_CHAR_PUNCTS) {
-      if (src.startsWith(p, pos)) {
-        matchedPunct = p;
-        break;
-      }
-    }
-    if (matchedPunct) {
-      if (matchedPunct === "#{" && templateStack.length > 0) {
-        templateStack[templateStack.length - 1].braceDepth++;
-      }
-      advance(matchedPunct.length);
-      tokens.push({
-        kind: "PUNCT",
-        value: matchedPunct,
-        span: makeSpan(startLine, startCol, startOff),
-      });
-      continue;
-    }
-
-    if (SINGLE_CHAR_PUNCTS.has(ch)) {
-      advance();
-      tokens.push({
-        kind: "PUNCT",
-        value: ch,
-        span: makeSpan(startLine, startCol, startOff),
-      });
-      continue;
-    }
-
-    diagnostics.push({
-      code: "E_LEX_INVALID_CHAR",
-      message: `Unexpected character '${ch}'`,
-      span: makeSpan(startLine, startCol, startOff),
-    });
-    advance();
-  }
-
-  tokens.push({
-    kind: "EOF",
-    value: "",
-    span: { line, col, offset: pos, endOffset: pos },
+  const makeSpan = (startLine: number, startCol: number, startOff: number, endOff: number): Span => ({
+    line: startLine,
+    col: startCol,
+    offset: startOff,
+    endOffset: endOff,
   });
 
-  if (diagnostics.length > 0) {
-    throw new SplCompileError(diagnostics);
+  const fail = (message: string, startLine = line, startCol = col, startOff = i): never => {
+    throw new SplCompileError([
+      {
+        code: "E_LEX",
+        message,
+        span: makeSpan(startLine, startCol, startOff, Math.min(source.length, startOff + 1)),
+      },
+    ]);
+  };
+
+  const advance = (): string => {
+    const ch = source[i++];
+    if (ch === "\n") {
+      line++;
+      col = 1;
+    } else {
+      col++;
+    }
+    return ch;
+  };
+
+  const peek = (offset = 0): string => source[i + offset] ?? "";
+
+  const lexString = (): Token => {
+    const sl = line;
+    const sc = col;
+    const so = i;
+    advance(); // opening "
+    let out = "";
+    while (i < source.length) {
+      const ch = advance();
+      if (ch === '"') {
+        return { kind: "STRING", value: out, span: makeSpan(sl, sc, so, i) };
+      }
+      if (ch === "\n" || ch === "\r") {
+        fail("Unterminated string literal", sl, sc, so);
+      }
+      if (ch === "\\") {
+        if (i >= source.length) fail("Unterminated escape sequence", sl, sc, so);
+        const esc = advance();
+        switch (esc) {
+          case '"':
+            out += '"';
+            break;
+          case "\\":
+            out += "\\";
+            break;
+          case "n":
+            out += "\n";
+            break;
+          case "r":
+            out += "\r";
+            break;
+          case "t":
+            out += "\t";
+            break;
+          case "0":
+            out += "\0";
+            break;
+          default:
+            fail(`Invalid escape sequence '\\${esc}'`, line, col - 1, i - 1);
+        }
+      } else {
+        out += ch;
+      }
+    }
+    return fail("Unterminated string literal", sl, sc, so);
+  };
+
+  const lexTemplate = (): void => {
+    const sl = line;
+    const sc = col;
+    const so = i;
+    advance(); // opening `
+    tokens.push({ kind: "TEMPLATE_START", value: "`", span: makeSpan(sl, sc, so, i) });
+
+    let textStartLine = line;
+    let textStartCol = col;
+    let textStartOff = i;
+    let buf = "";
+
+    const flushText = () => {
+      if (buf.length > 0) {
+        tokens.push({ kind: "TEMPLATE_TEXT", value: buf, span: makeSpan(textStartLine, textStartCol, textStartOff, i) });
+        buf = "";
+      }
+    };
+
+    while (i < source.length) {
+      const ch = peek();
+      if (ch === "`") {
+        flushText();
+        const el = line;
+        const ec = col;
+        const eo = i;
+        advance();
+        tokens.push({ kind: "TEMPLATE_END", value: "`", span: makeSpan(el, ec, eo, i) });
+        return;
+      }
+      if (ch === "$" && peek(1) === "{") {
+        flushText();
+        const el = line;
+        const ec = col;
+        const eo = i;
+        advance();
+        advance();
+        tokens.push({ kind: "TEMPLATE_EXPR_START", value: "${", span: makeSpan(el, ec, eo, i) });
+        // Lex tokens inside ${ ... } tracking brace depth
+        let depth = 1;
+        while (i < source.length && depth > 0) {
+          skipWhitespaceAndComments();
+          if (i >= source.length) fail("Unterminated template expression", el, ec, eo);
+          if (peek() === "}") {
+            depth--;
+            if (depth === 0) {
+              const cl = line;
+              const cc = col;
+              const co = i;
+              advance();
+              tokens.push({ kind: "PUNCT", value: "}", span: makeSpan(cl, cc, co, i) });
+              break;
+            }
+          }
+          if (peek() === "{") {
+            depth++;
+          }
+          lexSingleToken();
+        }
+        textStartLine = line;
+        textStartCol = col;
+        textStartOff = i;
+        continue;
+      }
+      if (ch === "\\") {
+        advance();
+        if (i >= source.length) fail("Unterminated escape in template string", sl, sc, so);
+        const esc = advance();
+        switch (esc) {
+          case "`":
+            buf += "`";
+            break;
+          case "\\":
+            buf += "\\";
+            break;
+          case "$":
+            buf += "$";
+            break;
+          case "n":
+            buf += "\n";
+            break;
+          case "r":
+            buf += "\r";
+            break;
+          case "t":
+            buf += "\t";
+            break;
+          default:
+            fail(`Invalid escape '\\${esc}' in template string`, line, col - 1, i - 1);
+        }
+      } else {
+        buf += advance();
+      }
+    }
+    fail("Unterminated template string literal", sl, sc, so);
+  };
+
+  const skipWhitespaceAndComments = (): void => {
+    while (i < source.length) {
+      const ch = peek();
+      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+        advance();
+        continue;
+      }
+      if (ch === "/" && peek(1) === "/") {
+        while (i < source.length && peek() !== "\n") advance();
+        continue;
+      }
+      if (ch === "/" && peek(1) === "*") {
+        const sl = line;
+        const sc = col;
+        const so = i;
+        advance();
+        advance();
+        let closed = false;
+        while (i < source.length) {
+          if (peek() === "*" && peek(1) === "/") {
+            advance();
+            advance();
+            closed = true;
+            break;
+          }
+          advance();
+        }
+        if (!closed) fail("Unterminated block comment", sl, sc, so);
+        continue;
+      }
+      break;
+    }
+  };
+
+  const lexNumber = (): Token => {
+    const sl = line;
+    const sc = col;
+    const so = i;
+    let raw = "";
+    if (peek() === "0" && (peek(1) === "x" || peek(1) === "X")) {
+      raw += advance() + advance();
+      while (/[0-9a-fA-F_]/.test(peek())) raw += advance();
+      if (peek() === "n") {
+        raw += advance();
+        return { kind: "BIGINT", value: raw.replace(/_/g, ""), span: makeSpan(sl, sc, so, i) };
+      }
+      return { kind: "NUMBER", value: raw.replace(/_/g, ""), span: makeSpan(sl, sc, so, i) };
+    }
+
+    while (/[0-9_]/.test(peek())) raw += advance();
+    let isFloat = false;
+    if (peek() === "." && /[0-9]/.test(peek(1))) {
+      isFloat = true;
+      raw += advance();
+      while (/[0-9_]/.test(peek())) raw += advance();
+    }
+    if (peek() === "e" || peek() === "E") {
+      isFloat = true;
+      raw += advance();
+      if (peek() === "+" || peek() === "-") raw += advance();
+      if (!/[0-9]/.test(peek())) fail("Invalid exponent in number literal", sl, sc, so);
+      while (/[0-9_]/.test(peek())) raw += advance();
+    }
+    if (peek() === "n") {
+      if (isFloat) fail("BigInt literal cannot have decimal point or exponent", sl, sc, so);
+      raw += advance();
+      return { kind: "BIGINT", value: raw.replace(/_/g, ""), span: makeSpan(sl, sc, so, i) };
+    }
+    return { kind: "NUMBER", value: raw.replace(/_/g, ""), span: makeSpan(sl, sc, so, i) };
+  };
+
+  const lexSingleToken = (): void => {
+    const ch = peek();
+    if (!ch) return;
+
+    if (ch === '"') {
+      tokens.push(lexString());
+      return;
+    }
+    if (ch === "`") {
+      lexTemplate();
+      return;
+    }
+    if (/[0-9]/.test(ch)) {
+      tokens.push(lexNumber());
+      return;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const sl = line;
+      const sc = col;
+      const so = i;
+      let id = "";
+      while (/[A-Za-z0-9_]/.test(peek())) id += advance();
+      tokens.push({
+        kind: KEYWORDS.has(id) ? "KW" : "IDENT",
+        value: id,
+        span: makeSpan(sl, sc, so, i),
+      });
+      return;
+    }
+
+    for (const op of MULTI_OPS) {
+      if (source.startsWith(op, i)) {
+        const sl = line;
+        const sc = col;
+        const so = i;
+        for (let k = 0; k < op.length; k++) advance();
+        tokens.push({
+          kind: op === "=>" || op === "->" || op === "::" || op === ".." ? "PUNCT" : "OP",
+          value: op,
+          span: makeSpan(sl, sc, so, i),
+        });
+        return;
+      }
+    }
+
+    if (SINGLE_OPS.has(ch)) {
+      const sl = line;
+      const sc = col;
+      const so = i;
+      advance();
+      tokens.push({ kind: "OP", value: ch, span: makeSpan(sl, sc, so, i) });
+      return;
+    }
+
+    if (PUNCTS.has(ch)) {
+      const sl = line;
+      const sc = col;
+      const so = i;
+      advance();
+      tokens.push({ kind: "PUNCT", value: ch, span: makeSpan(sl, sc, so, i) });
+      return;
+    }
+
+    fail(`Unexpected character '${ch}'`);
+  };
+
+  while (i < source.length) {
+    skipWhitespaceAndComments();
+    if (i >= source.length) break;
+    lexSingleToken();
   }
+
+  tokens.push({ kind: "EOF", value: "", span: makeSpan(line, col, i, i) });
   return tokens;
 }

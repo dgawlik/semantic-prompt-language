@@ -1,2 +1,0 @@
-Answer what is the tenth fibonacci number.
-List primes from 2 to 100.

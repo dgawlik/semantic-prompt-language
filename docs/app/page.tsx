@@ -3,138 +3,162 @@ import { ArrowRight, Github, Play } from "lucide-react";
 import { CodeBlock } from "@/components/CodeBlock";
 import { PipelineDiagram, RuntimeSecurityDiagram } from "@/components/Diagrams";
 
-const PROSE_WALKTHROUGH = `[workflow]
-output = "ticket.spl"
-prompt = """
-Classify a refund ticket ({ id: Int, text: Str }) using classifier_default
-as "approve" or "reject" with min_confidence 0.8.
-- If uncertain (null), return "manual_review".
-- If "approve", ask default for a brief 1-sentence approval reply.
-- If "reject", return "rejected".
-"""
+const SPL_WALKTHROUGH = `module order_pipeline;
 
-[workflow.inputs]
-ticket = { id = 1042, text = "Charged twice on my April statement" }`;
+pub struct Order { id: string, total: number }
 
-const CATALOG_WALKTHROUGH = `[package]
-name = "refund_triage"
+pub enum Status {
+  Pending,
+  Paid(number),
+  Failed { reason: string },
+}
+
+pub async effect OrderRepo {
+  fn save(id: string, payload_json: string) -> Result[Null, Error];
+}
+
+// Read-only row polymorphism + auto-inferred async effects
+pub fn record_order(o: { readonly id: string, .. }, st: Status) -[OrderRepo]-> Result[string, Error] {
+  let msg = match st {
+    Status::Pending => "pending",
+    Status::Paid(amt) => \`paid \${amt.to[string]()}\`,
+    Status::Failed { reason } => \`failed: \${reason}\`,
+  };
+  OrderRepo.save(o.id, msg)?;
+  Ok(\`#\${o.id}: \${msg}\`)
+}
+
+test "mocks async OrderRepo cleanly" {
+  with_effects {
+    OrderRepo: { save: (_id: string, _p: string) => Ok(null) },
+  } {
+    let o = Order { id: "A1", total: 42 };
+    assert_eq(record_order(o, Status::Paid(o.total)), Ok("#A1: paid 42"));
+  }
+}`;
+
+const MANIFEST_WALKTHROUGH = `[package]
+name = "order_service"
 version = "0.1.0"
-spl_version = "5"
+kind = "app"
+entry = "src/main.spl"
 
-[models]
-default = "gpt-6-luna"
-
-[decisions]
-classifier_default = "gpt-4.1-mini"
+[test]
+timeout_ms = 5000
 
 [dependencies]
-text_clean = { path = "../text_clean" }   # pure — 0 capabilities by default`;
+pricing = { path = "../pricing_lib" }
+http_kit = { github = "acme/spl-http-kit", ref = "v1.2.0" }
+vendor = { zip = "./vendor/csv.zip", sha256 = "e3b0c44..." }
+wasm_bridge = { path = "./deps/wasm_bridge" }  # auto-bound JS/TS!`;
 
-const CLI_WALKTHROUGH = `# 1. Translate directly from a self-contained spl.toml / catalog.toml
-spl translate spl.toml
+const CLI_WALKTHROUGH = `# 1. Scaffold a runnable app or reusable library package
+spl init my_app --app
 
-# 2. Audit dependency capabilities & inspect SHA-256 + lock_sha256
-spl audit
-spl inspect ticket.spl -c spl.toml
+# 2. Generate live LLM context (EBNF + invariants + stdlib + SPL & JS/TS deps)
+spl context my_app --deps-only
 
-# 3. Run interactively (module function menu + JSON / @file args) or call directly
-spl run ticket.spl spl.toml --fn triage_ticket --arg ticket=@./ticket.json --trace-out trace.json
+# 3. Link, typecheck, and run all mocked unit tests offline
+spl check my_app
 
-# 4. Verify byte-identical execution offline (0 API calls; traps on REPLAY_DIVERGENCE)
-spl replay ticket.spl -c spl.toml --trace trace.json --strict
+# 4. Inspect full transitive effect tree & lockfile effect diffs
+spl install my_app
+spl audit my_app --diff --deny proc
 
-# 5. Transpile verified SPL + linked dependencies into standalone TypeScript or Python
-spl build . --target ts -o dist/ts
-spl build . --target py -o dist/py`;
+# 5. Run app, or build standalone ESM JS + .d.ts + .effects.json
+spl run my_app
+spl build my_app --out dist
+
+# 6. Compile the SPL Arcade Game via JS -> WebAssembly (dist/game.wasm)
+node examples/wasm-game/scripts/build_wasm.mjs`;
 
 const QUICKSTART_CLI = `git clone https://github.com/dgawlik/semantic-prompt-language.git
 cd semantic-prompt-language
 npm install && npm run build
-npm link
+npm test                        # 66/66 compiler, soundness, runtime & WASM tests
 
-# Scaffold a starter catalog.toml and workflow.txt
-spl init
-
-# Optional: install VS Code syntax highlighting for .spl
-npm run install:vscode`;
+# Try an example or the SPL -> JS -> WASM Paddle Bounce game
+node dist/src/cli.js check examples/wasm-game --all-tests
+node dist/src/cli.js run   examples/wasm-game
+node examples/wasm-game/scripts/build_wasm.mjs`;
 
 const COMPARISON_ROWS = [
   {
-    dim: "Control flow",
-    agent: "Model decides next step at runtime",
-    spl: "Node.js AST interpreter executes statically verified SPL deterministically",
+    dim: "Type Soundness",
+    raw: "TypeScript erases types at runtime; `any`, covariance & casts corrupt state",
+    spl: "100% sound Algebraic Subtyping (invariant Array[T], in/out fields, Value Restriction)",
   },
   {
-    dim: "Model outputs",
-    agent: "Often steer execution or shell commands",
-    spl: "Untrusted data validated against strict JSON Schemas at the boundary",
+    dim: "Null & Indexing",
+    raw: "`undefined` leaks on OOB `arr[99]`; null/undefined confusion",
+    spl: "No `undefined`; `arr[i]` returns `Option[T]` (`Some(null)` vs `None`)",
   },
   {
-    dim: "Permissions",
-    agent: "Ambient access to all registered tools",
-    spl: "Static capability audit + SHA-256 catalog hash verified before execution starts",
+    dim: "Numbers & Operators",
+    raw: "`NaN !== NaN`, silent `1/0 === Infinity`, operator-precedence bugs",
+    spl: "Strictly finite `number` (`-0`→`0`), Pony/Pyret flat binary operators, `checked_*`",
   },
   {
-    dim: "Reproducibility",
-    agent: "Non-deterministic; hard to debug",
-    spl: "SHA-256-addressed .spl source & strict offline trace replay",
+    dim: "Side Effects & Tests",
+    raw: "Ambient I/O, manual `async`/`await` coloring, brittle global mocks",
+    spl: "Compiler-inferred effects, automatic `async` + `$async` HOFs, scoped `with_effects`",
   },
   {
-    dim: "Failure & state",
-    agent: "Partial side effects on crashes",
-    spl: "Transactional state (atomic commit on exit, rollback on trap) + WAL recovery",
+    dim: "JS/TS Interop",
+    raw: "Unchecked external payloads & shared-mutation aliasing",
+    spl: "Auto-bound `.d.ts`/`.ts`/`.js`, cycle-safe `FromJs`/`ToJs` clones, `JsRef[T]`",
   },
 ];
 
 const FEATURES = [
   {
     num: "01",
-    title: "Virtual-Root Filesystem Sandboxing",
-    body: "Workflows only access explicitly mounted virtual roots (--mount workspace=./src). Path traversal (.., absolute paths) and symlink escapes are blocked unconditionally.",
+    title: "Algebraic Subtyping & Row Polymorphism",
+    body: "Simple-sub/MLsub biunification over Object (⊤), Never (⊥), unions, intersections, nominal structs, and structural row constraints with covariant reads and invariant writes.",
   },
   {
     num: "02",
-    title: "Leaf Decision & Generation APIs",
-    body: "model.decide runs logprob-scored softmax classification with min_confidence thresholds; model.ask<T> enforces plain text or strict JSON Schema validation at the runtime boundary.",
+    title: "Pony/Pyret Flat Operators & Traits",
+    body: "Mixing distinct binary operators or chaining comparisons without parentheses is a compile error (E_FLAT_OP). Operator traits follow strict coherence & orphan rules with derived != and Ord.",
   },
   {
     num: "03",
-    title: "Direct Verified AST Execution",
-    body: "Translate once into readable, statically verified .spl source (with catalog-specialized Lark CFG) and interpret the checked AST directly in Node.js with SHA-256 integrity.",
+    title: "Inferred Effects & Auto-Async Lowering",
+    body: "Effects (fs, net, proc, env, clock, rand, io, ffi, custom effects) are inferred from bodies. Async functions and dual sync/$async HOF companions are lowered automatically.",
   },
   {
     num: "04",
-    title: "Capability-Audited Packaging",
-    body: "Share modules with pub/use and spl.toml. Every dependency defaults to pure (0 capabilities) unless explicitly granted & remapped, verified statically by spl audit and pinned in spl.lock.",
+    title: "Zero-Wrapper Runtime Reflection",
+    body: "Primitives dispatch via typeof; SPL composites carry non-enumerable [SPL_META] descriptors exposing fields, variants, and type-checked ctor.construct(args) -> Result.",
   },
   {
     num: "05",
-    title: "Dual-Target TS & Python Build",
-    body: "Compile verified SPL modules and linked dependencies into standalone TypeScript (package.json + tsconfig) or Python 3.10+ (pyproject.toml + TypedDict) via spl build --target ts|py.",
+    title: "Packages, Hardened Zips & JS/TS Binding",
+    body: "Point spl.toml dependencies at folders, GitHub repos, or .zip archives with zip-slip/symlink/zip-bomb protection, spl.lock pinning, and auto-generated sound JS/TS FFI bindings.",
   },
   {
     num: "06",
-    title: "Strict Replay, WAL & Logical Limits",
-    body: "Recorded runs include lock_sha256, replay offline with zero live calls, commit durable state atomically, and trap with uncatchable REPLAY_DIVERGENCE or LIMIT_EXCEEDED on violations.",
+    title: "Repository LLM Skill & WASM Target",
+    body: "Ships skills/spl-lang/SKILL.md + live `spl context` so LLMs read exact EBNF grammar, typing invariants, stdlib, and live dependencies. Compiles to ESM JS, .d.ts, and WebAssembly.",
   },
 ];
 
-const USE_CASES = [
+const SHOWCASE_CARDS = [
   {
-    title: "Automated Triage & Routing",
-    body: "Combine deterministic business rules and host risk scorers with calibrated model.decide confidence thresholds and human-review fallbacks.",
+    title: "11 Self-Tested Core Examples (examples/01..11)",
+    body: "Progressive executable modules covering primitives, flat operators, Algebraic Subtyping, recursive ADTs, operator traits, ? propagation, UFCS/pipes, effect mocking, reflection, FFI, and a full order pipeline.",
   },
   {
-    title: "Strict Document Extraction",
-    body: "Extract typed records with bounded try/catch or try? retries and compute totals with checked 64-bit integer arithmetic inside the interpreter.",
+    title: "SPL → JS → WebAssembly Arcade (examples/wasm-game)",
+    body: "Multi-module SPL Paddle Bounce game whose pure numeric physics kernel compiles via `spl build` to JS and then to a validated 667-byte WebAssembly 1.0 binary (`dist/game.wasm`) playable directly in index.html.",
   },
   {
-    title: "Auditable Code & Security Reviews",
-    body: "Mount a read-only workspace root, inspect files with fs.list/fs.read, aggregate findings across files, and write reports to an isolated output root.",
+    title: "Informational Effect Auditing (spl audit)",
+    body: "Prints full package → module → function effect trees, detects newly added dependency effects with `--diff` against `spl.lock`, and supports CI gates with `--deny <effect>`.",
   },
   {
-    title: "Hybrid Tool & MCP Pipelines",
-    body: "Orchestrate GitHub/CRM MCP servers, local JS tools, and argv-safe shell profiles with a single auditable capability manifest and full replay traces.",
+    title: "Deterministic Offline Tests (spl check)",
+    body: "Links the full package graph, typechecks every module, and runs all root package tests under denied-by-default effects with per-test timeouts (`with_effects` required for mocks).",
   },
 ];
 
@@ -145,25 +169,27 @@ export default function LandingPage() {
       <section className="bg-swiss-grid border-b border-neutral-950">
         <div className="mx-auto max-w-6xl px-6 pb-16 pt-16 sm:pb-24 sm:pt-24">
           <div className="mb-6 flex flex-wrap items-center gap-3 font-mono text-xs font-semibold uppercase tracking-widest">
-            <span className="bg-red-600 px-2.5 py-1 text-white">SPL v5</span>
-            <span className="text-neutral-950">Deterministic</span>
+            <span className="bg-red-600 px-2.5 py-1 text-white">SPL v6</span>
+            <span className="text-neutral-950">100% Sound Type System</span>
             <span className="text-red-600">/</span>
-            <span className="text-neutral-950">Natural Language</span>
+            <span className="text-neutral-950">Inferred Effects</span>
             <span className="text-red-600">/</span>
-            <span className="text-neutral-950">Replayable Workflows for Node.js</span>
+            <span className="text-neutral-950">TS/JS &amp; WebAssembly</span>
           </div>
 
           <h1 className="max-w-4xl text-4xl font-black tracking-tight text-neutral-950 sm:text-6xl sm:leading-[1.03]">
-            Semantic Prompt Language.
+            SPL v6.
             <br />
-            <span className="text-red-600">The runtime owns control flow.</span>
+            <span className="text-red-600">Sound by construction. Built for LLMs &amp; JS.</span>
           </h1>
 
           <p className="mt-6 max-w-2xl text-base leading-relaxed text-neutral-700 sm:text-lg">
-            SPL converts plain-English workflows into readable, statically verified{" "}
-            <code className="font-semibold text-neutral-950">.spl</code> programs interpreted directly in Node.js.
-            Model calls are pushed down to explicit, schema-validated leaf effects, so every workflow is{" "}
-            <strong className="font-semibold text-neutral-950">auditable, sandboxed, and strictly replayable.</strong>
+            A minimal, LLM-friendly language with{" "}
+            <strong className="font-semibold text-neutral-950">Algebraic Subtyping</strong>, Pony/Pyret flat binary
+            operators, exhaustive ADTs, compiler-inferred mockable effects, and zero-wrapper runtime reflection—compiling
+            to idiomatic{" "}
+            <code className="font-semibold text-neutral-950">ESM JS + .d.ts</code> and{" "}
+            <code className="font-semibold text-neutral-950">WebAssembly</code> with zero runtime npm dependencies.
           </p>
 
           <div className="mt-9 flex flex-wrap items-center gap-3">
@@ -197,21 +223,29 @@ export default function LandingPage() {
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 px-4 py-3 font-mono text-xs font-semibold uppercase tracking-wider text-neutral-600 underline decoration-neutral-300 underline-offset-4 transition hover:text-red-600"
             >
-              Read SPEC.md
+              SPEC.md
+            </a>
+            <a
+              href="https://github.com/dgawlik/semantic-prompt-language/blob/main/RUNTIME.md"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-3 font-mono text-xs font-semibold uppercase tracking-wider text-neutral-600 underline decoration-neutral-300 underline-offset-4 transition hover:text-red-600"
+            >
+              RUNTIME.md
             </a>
           </div>
         </div>
       </section>
 
-      {/* How It Works + Pipeline SVG Diagram */}
+      {/* Architecture + Pipeline SVG Diagram */}
       <section className="mx-auto max-w-6xl px-6 py-16">
         <div className="mb-8 flex flex-col justify-between gap-2 border-b border-neutral-200 pb-4 sm:flex-row sm:items-end">
           <div>
             <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">01 / Architecture</div>
-            <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950 sm:text-3xl">How It Works</h2>
+            <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950 sm:text-3xl">How SPL v6 Works</h2>
           </div>
           <p className="font-mono text-xs text-neutral-500">
-            Natural Language → Lark CFG → Static Check → Verified .spl → Node.js AST Interpreter
+            SPL + JS/TS Deps → Biunification &amp; Effect Inference → ESM JS + .d.ts → Node / Browser / WASM
           </p>
         </div>
 
@@ -221,23 +255,23 @@ export default function LandingPage() {
           {[
             {
               n: "1",
-              t: "Prose + catalog.toml",
-              d: "Write the workflow in plain English alongside a compact catalog declaring allowed models, folders, web domains, shell profiles, JS tools, and MCP servers.",
+              t: "Packages & JS/TS Deps",
+              d: "Declare folder, GitHub, or .zip dependencies in spl.toml. JS/TS packages auto-generate sound SPL FFI bindings from .d.ts/.ts/.js exports.",
             },
             {
               n: "2",
-              t: "Catalog-Specialized Lark CFG",
-              d: "OpenAI llguidance masks token logits with SPL's Context-Free Grammar specialized to your catalog—locking profiles, FS roots, and option keys at decode time.",
+              t: "Algebraic Subtyping Check",
+              d: "Global biunification enforces invariant Array[T], read/write row polarity, Value Restriction, flat binary operators, and exhaustive pattern matching.",
             },
             {
               n: "3",
-              t: "Static Type & Caps Check",
-              d: "Typechecker verifies strict types, nullability, exhaustiveness, and catalog permissions (with a bounded check-repair loop), producing a readable .spl artifact.",
+              t: "Uniform JS + Auto-Async",
+              d: "Compiles single unmangled generic ESM functions, TypeScript .d.ts declarations, dual sync/$async HOF companions, and validating FFI export wrappers.",
             },
             {
               n: "4",
-              t: "AST Interpreter & Replay",
-              d: "Interprets the checked AST directly in Node.js with logical limits, runtime schema checks, atomic state commits, and zero-API-call strict offline replay.",
+              t: "Audit, Test & WASM",
+              d: "Run offline tests via spl check with with_effects mocks, inspect transitive effect trees via spl audit --diff, or compile pure kernels to .wasm.",
             },
           ].map((step) => (
             <div key={step.n} className="border border-neutral-950 bg-white p-5">
@@ -251,17 +285,17 @@ export default function LandingPage() {
         </div>
       </section>
 
-      {/* Why SPL Comparison Table */}
+      {/* Why SPL v6 Comparison Table */}
       <section className="border-y border-neutral-950 bg-neutral-50 py-16">
         <div className="mx-auto max-w-6xl px-6">
           <div className="mb-8">
-            <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">02 / Why SPL</div>
+            <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">02 / Why SPL v6</div>
             <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950 sm:text-3xl">
-              Traditional Agent Loops vs. SPL v5
+              TypeScript / Raw JS vs. SPL v6
             </h2>
             <p className="mt-2 max-w-2xl text-sm text-neutral-600">
-              Agent loops let an LLM improvise branching, retries, and tool calls on every run. Small prompt drifts
-              silently alter execution paths, hide permissions, and make bugs impossible to reproduce.
+              SPL v6 keeps zero-cost primitive interop with the JavaScript ecosystem while closing the classic runtime
+              and type-system soundness holes that trip up both humans and LLMs.
             </p>
           </div>
 
@@ -270,8 +304,8 @@ export default function LandingPage() {
               <thead className="border-b border-neutral-950 bg-neutral-950 font-mono text-xs uppercase tracking-wider text-white">
                 <tr>
                   <th className="px-5 py-3.5">Dimension</th>
-                  <th className="px-5 py-3.5 text-neutral-400">Traditional Agent Loop</th>
-                  <th className="px-5 py-3.5 text-red-400">Semantic Prompt Language (SPL v5)</th>
+                  <th className="px-5 py-3.5 text-neutral-400">TypeScript / Raw JS</th>
+                  <th className="px-5 py-3.5 text-red-400">SPL v6</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-neutral-200">
@@ -280,7 +314,7 @@ export default function LandingPage() {
                     <td className="whitespace-nowrap px-5 py-3.5 font-mono text-xs font-bold uppercase text-neutral-950">
                       {row.dim}
                     </td>
-                    <td className="px-5 py-3.5 text-neutral-500">{row.agent}</td>
+                    <td className="px-5 py-3.5 text-neutral-500">{row.raw}</td>
                     <td className="px-5 py-3.5 font-medium text-neutral-950">{row.spl}</td>
                   </tr>
                 ))}
@@ -298,38 +332,38 @@ export default function LandingPage() {
               03 / 30-Second Walkthrough
             </div>
             <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950 sm:text-3xl">
-              From Prose to Verified SPL
+              Minimal Syntax, Full Soundness
             </h2>
           </div>
           <Link
             href="/playground"
             className="inline-flex items-center gap-1.5 font-mono text-xs font-bold uppercase tracking-wider text-red-600 hover:text-neutral-950"
           >
-            Run live in Playground
+            Compile &amp; run in Playground
             <ArrowRight className="h-3.5 w-3.5" />
           </Link>
         </div>
 
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-          <div className="space-y-5 lg:col-span-5">
-            <CodeBlock code={PROSE_WALKTHROUGH} language="toml" title="1. [workflow] Embedded Prompt & Inputs" />
-            <CodeBlock code={CATALOG_WALKTHROUGH} language="toml" title="2. spl.toml (Permissions & Dependencies)" />
-          </div>
           <div className="lg:col-span-7">
-            <CodeBlock code={CLI_WALKTHROUGH} language="bash" title="3. Translate, Audit, Run, Replay & Build" />
+            <CodeBlock code={SPL_WALKTHROUGH} language="spl" title="1. src/main.spl — ADTs, Row Polymorphism & Mocked Effects" showLineNumbers />
+          </div>
+          <div className="space-y-5 lg:col-span-5">
+            <CodeBlock code={MANIFEST_WALKTHROUGH} language="toml" title="2. spl.toml — Folders, GitHub, Zips & JS/TS" />
+            <CodeBlock code={CLI_WALKTHROUGH} language="bash" title="3. Check, Audit, Run, Build & WASM" />
           </div>
         </div>
       </section>
 
-      {/* Security & Trust Model + SVG Diagram */}
+      {/* Soundness & FFI Boundary */}
       <section className="border-y border-neutral-950 bg-neutral-50 py-16">
         <div className="mx-auto max-w-6xl px-6">
           <div className="mb-8">
             <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
-              04 / Security &amp; Trust Model
+              04 / Soundness &amp; FFI Model
             </div>
             <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950 sm:text-3xl">
-              Catchable External Errors vs. Uncatchable Runtime Traps
+              Recoverable Option / Result vs. Uncatchable Traps
             </h2>
           </div>
 
@@ -338,29 +372,31 @@ export default function LandingPage() {
           <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2">
             <div className="border border-neutral-950 bg-white p-5">
               <div className="font-mono text-xs font-bold uppercase tracking-wider text-neutral-950">
-                Catchable Inside SPL (try / catch &amp; try?)
+                Explicit Recoverable Errors (Option[T] &amp; Result[T, E] + ?)
               </div>
               <p className="mt-2 text-xs leading-relaxed text-neutral-600">
-                Network errors, <code className="font-semibold text-neutral-950">POLICY_DENIED</code>,{" "}
-                <code className="font-semibold text-neutral-950">FS_NOT_FOUND</code>,{" "}
-                <code className="font-semibold text-neutral-950">MODEL_SCHEMA_ERROR</code>,{" "}
-                <code className="font-semibold text-neutral-950">MODEL_OUTPUT_TRUNCATED</code>, and{" "}
-                <code className="font-semibold text-neutral-950">TOOL_ERROR</code>—allowing workflows to retry or fall
-                back gracefully.
+                Safe array reads (<code className="font-semibold text-neutral-950">arr[i] -&gt; Option[T]</code>),
+                fallible writes (<code className="font-semibold text-neutral-950">arr.set(i, v)</code>), fallible
+                conversions (<code className="font-semibold text-neutral-950">.try_to[number]()</code>), JSON parsing,
+                dynamic <code className="font-semibold text-neutral-950">ctor.construct</code>, and every FFI call
+                return typed <code className="font-semibold text-neutral-950">Option</code> /{" "}
+                <code className="font-semibold text-neutral-950">Result</code> values with ergonomic{" "}
+                <code className="font-semibold text-neutral-950">?</code> propagation.
               </p>
             </div>
             <div className="border border-red-600 bg-red-50 p-5">
               <div className="font-mono text-xs font-bold uppercase tracking-wider text-red-700">
-                Uncatchable Runtime Traps (Immediate Halt + Rollback)
+                Uncatchable SplTrap &amp; FFI Boundary Protection
               </div>
               <p className="mt-2 text-xs leading-relaxed text-red-950">
-                <code className="font-semibold">LIMIT_EXCEEDED</code>, <code className="font-semibold">NUM_OVERFLOW</code>,{" "}
-                <code className="font-semibold">DIV_BY_ZERO</code>,{" "}
-                <code className="font-semibold">FLOAT_NON_FINITE</code>,{" "}
-                <code className="font-semibold">SHIFT_OUT_OF_RANGE</code>,{" "}
-                <code className="font-semibold">INDEX_OUT_OF_BOUNDS</code>, and{" "}
-                <code className="font-semibold">REPLAY_DIVERGENCE</code>. Generated code can never bypass budgets or
-                replay integrity.
+                <code className="font-semibold">DivisionByZero</code>,{" "}
+                <code className="font-semibold">NonFiniteNumber</code>,{" "}
+                <code className="font-semibold">IndexOutOfBounds</code> (on statement{" "}
+                <code className="font-semibold">arr[i] = v;</code>),{" "}
+                <code className="font-semibold">UnmockedEffect</code>, and{" "}
+                <code className="font-semibold">Panic</code> abort cleanly without untyped exception leaks. Exported{" "}
+                <code className="font-semibold">pub fn</code> wrappers validate untrusted JS callers via{" "}
+                <code className="font-semibold">FromJs</code>.
               </p>
             </div>
           </div>
@@ -372,7 +408,7 @@ export default function LandingPage() {
         <div className="mb-8">
           <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">05 / Core Features</div>
           <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950 sm:text-3xl">
-            Engineered for Determinism &amp; Auditability
+            18 Verified Soundness Invariants. Zero Runtime Dependencies.
           </h2>
         </div>
 
@@ -387,15 +423,17 @@ export default function LandingPage() {
         </div>
       </section>
 
-      {/* Built For + Quick Start */}
+      {/* Examples & Quick Start */}
       <section className="border-t border-neutral-950 bg-neutral-50 py-16">
         <div className="mx-auto max-w-6xl px-6">
           <div className="grid grid-cols-1 gap-10 lg:grid-cols-12">
             <div className="lg:col-span-6">
-              <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">06 / Built For</div>
-              <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">Real Production Workflows</h2>
+              <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
+                06 / Examples &amp; Toolchain
+              </div>
+              <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">Included in This Repository</h2>
               <div className="mt-6 space-y-3">
-                {USE_CASES.map((u) => (
+                {SHOWCASE_CARDS.map((u) => (
                   <div key={u.title} className="border-l-2 border-red-600 bg-white py-3 pl-4 pr-4">
                     <h3 className="text-sm font-bold text-neutral-950">{u.title}</h3>
                     <p className="mt-1 text-xs leading-relaxed text-neutral-600">{u.body}</p>
@@ -406,7 +444,7 @@ export default function LandingPage() {
 
             <div className="lg:col-span-6">
               <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">07 / Quick Start</div>
-              <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">Install CLI &amp; Start Building</h2>
+              <h2 className="mt-1 text-2xl font-black tracking-tight text-neutral-950">Build, Test &amp; Run Locally</h2>
               <div className="mt-6">
                 <CodeBlock code={QUICKSTART_CLI} language="bash" title="Local Setup (Node.js 22+)" />
               </div>
@@ -417,6 +455,13 @@ export default function LandingPage() {
                 >
                   <Play className="h-3.5 w-3.5 fill-current" />
                   Launch Live Playground
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Link>
+                <Link
+                  href="/docs"
+                  className="inline-flex items-center gap-2 border border-neutral-950 bg-white px-5 py-3 font-mono text-xs font-bold uppercase tracking-wider text-neutral-950 transition hover:bg-neutral-950 hover:text-white"
+                >
+                  Full Technical Reference
                   <ArrowRight className="h-3.5 w-3.5" />
                 </Link>
               </div>

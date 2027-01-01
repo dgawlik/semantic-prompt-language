@@ -1,978 +1,358 @@
-# Semantic Prompt Language (SPL) v5 Specification
+# SPL v6 Language Specification
 
-> **Status:** Normative Engineering Specification (Language v5.0 / Bytecode `SPLB 6`)
-> **Related:** [SPL Virtual Machine (`spl-vm`) Specification](VM-SPEC.md)
-> **Keywords:** The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `MAY`, and `OPTIONAL` in this document are to be interpreted as described in RFC 2119.
+> **Status**: Specification (v6 — Clean-slate redesign replacing SPL v5)  
+> **Compilation Target**: TypeScript / JavaScript (ESM, Node.js / Bun / Browser)  
+> **Core Guarantee**: 100% sound static type system and safe core runtime with zero undefined/type-confusion leaks across SPL and JS/TS FFI boundaries.
 
 ---
 
-## 1. Scope, Architecture, and Reproducibility
+## 1. Design Principles & Scope
 
-SPL v5 turns natural-language instructions into a minimal, statically typed Context-Free Language (CFL) via OpenAI Lark CFG constrained decoding, compiles the resulting AST against a host-supplied Signature Catalog into compact, human-readable canonical UTF-8 textual stack bytecode (`SPLB 6`), and executes that bytecode on a deterministic, statically verified stack VM (`spl-vm`, see [VM-SPEC.md](VM-SPEC.md)).
+1. **Clean-Slate Redesign**: SPL v6 replaces SPL v5 in this repository. It compiles to idiomatic TypeScript/JavaScript (with generated `.d.ts` declarations) rather than relying on a standalone VM.
+2. **100% Sound Core Runtime**: Well-typed SPL programs cannot exhibit type confusion, unguarded `null`/`undefined` dereferences, out-of-bounds `undefined` reads, `NaN`/`Infinity` corruption, or FFI-induced type violations.
+3. **Minimal, LLM-Friendly Syntax**: Brace-based, regular, low-ambiguity grammar with flat binary operators (no hidden precedence traps), expression-oriented blocks, UFCS, and exhaustive pattern matching.
+4. **Seamless TS/JS Interop**: Primitives map directly to native JS primitives; generic functions compile to single, unmangled JS functions via uniform runtime dispatch; the standard library is implemented as thin, sound shims over JS/TS natives.
+5. **Compiler-Inferred, Mockable Side Effects**: Effects are inferred automatically from function bodies (including automatic `async` lowering) and threaded via an implicit capability context that tests can mock locally without global monkey-patching.
 
-**Core invariants:**
-1. **The VM owns control flow.** Branching, looping, function calls, state updates, and error handling are executed exclusively by the VM.
-2. **Models are stateless leaf effects.** A model call (`model.ask` or `model.decide`) is an explicit effect for generation or judgment. Its output is untrusted data validated at the effect boundary—never executable code, dynamic control flow, or ambient authority.
-3. **Clean break (v5 / `SPLB 6`).** SPL v5 is a clean break from earlier SPL versions. It provides checked 64-bit integer arithmetic and bitwise operations, finite 64-bit floating-point arithmetic, boolean logic, UTF-8 strings and template strings, typed bindings, nullability checks, structural records, lists, maps, literal string unions, durable transactional state, `if`/`else`, `switch`, `while`, array `for`, top-level named functions, `try`/`catch`, leaf model generation and logprob/classifier-backed decisions, web search/fetch, shell profiles, virtual-root file I/O, and external/MCP tools. Bytecode `SPLB 6` adds a `TYPES` pool and typed function headers so the native Rust VM (`spl-vm`) statically verifies bytecode at load time.
-4. **Runtime & SDK independence.** The TypeScript frontend uses the official OpenAI SDK (`openai`) for prose-to-SPL translation, while the normative VM runtime (`spl-vm` in `./vm`) is a standalone Rust executable implementing all effects natively. SDK or HTTP client defaults (retries, timeouts, temperature, schema flags, response storage, etc.) MUST NOT define language behavior; every parameter affecting semantics MUST be specified explicitly by this spec, [VM-SPEC.md](VM-SPEC.md), or the host catalog/profile.
+---
 
-### 1.1 Pipeline and Reproducibility Contract
+## 2. Type System Foundation
+
+### 2.1 Algebraic Subtyping (MLsub / Simple-sub)
+
+SPL uses **Algebraic Subtyping** (global principal type inference via biunification) over a bounded distributive type lattice:
+
+- **Top Type (`Object`, $\top$)**: Every type `T` satisfies `T <: Object`.
+- **Bottom Type (`Never`, $\bot$)**: Every type `T` satisfies `Never <: T`. `Never` is uninhabited and is the type of diverging expressions (`return`, `break`, `continue`, `panic`, infinite `loop` without `break`, and exhaustive empty `match`).
+- **Structural Unions (`A | B`)**: Covariant least upper bound (join) in positive positions.
+- **Structural Intersections (`A & B`)**: Contravariant greatest lower bound (meet) in negative positions.
+- **Principal Inference**: Type annotations are optional on local bindings and private functions; the compiler infers principal types globally.
+
+> **Relationship to Monomorphization**: Because Algebraic Subtyping permits values widened to `Object`, interfaces, and unions (e.g., `Array[Object]`, `number | string`), SPL uses **uniform runtime dispatch** (trait dictionaries, vtables, and reified `TypeDescriptor`s) as its semantic model. Monomorphization / devirtualization is permitted strictly as a semantics-preserving backend optimization.
+
+### 2.2 Built-in Types
+
+#### Immutable Primitives (mapped directly to JS primitives)
+| SPL Type | JS Representation | Notes |
+| --- | --- | --- |
+| `number` | `number` | **Strictly finite** IEEE-754 float64 (`Number.isFinite(x)`). `NaN` and `±Infinity` are forbidden; `-0` is normalized to `0`. |
+| `string` | `string` | Immutable JS string. |
+| `boolean` | `boolean` | `true` or `false`. |
+| `bigint` | `bigint` | Arbitrary-precision signed integer. |
+| `symbol` | `symbol` | Unique opaque identity token. |
+| `Null` | `null` | Singleton unit type with sole value `null`. Not implicitly assignable to any other non-`Object` type. JS `undefined` does not exist in SPL. |
+
+#### Composite, Nominal & Algebraic Types
+- **Arrays (`Array[T]`)**: Mutable, homogeneous resizable sequence backed by JS `Array`. **Invariant** in `T`.
+- **Nominal Structs (`struct Name[T...] { ... }`)**: Nominal product types with named mutable fields. Two distinct `struct` declarations are never interchangeable even if their fields match identically.
+- **Structural / Row-Polymorphic Records (`{ a: T, b: U, .. }`)**: Structural product types supporting row polymorphism (width subtyping).
+- **Tuples (`(A, B, ...)`)**: Anonymous fixed-length immutable algebraic product types. **Covariant** in each element type.
+- **Algebraic Sum Types (`enum Name[T...] { VariantA(...), VariantB { ... } }`)**: Nominally tagged discriminated unions. Distinct from structural unions `A | B` so overlapping payloads (e.g., `Result[string, string]`) remain distinguishable via runtime tags. Variant payload fields are immutable (making `Option[T]` and `Result[T, E]` **covariant**; mutable state inside an enum is held via a mutable `struct` or `Array`).
+- **Functions (`(A1, ..., An) -[E]-> R`)**: First-class callable objects. **Contravariant** in parameters `Ai`, **covariant** in return type `R`, and **covariant** in effect set `E`.
+
+### 2.3 Built-in Interface Hierarchy
+
+Everything in SPL—including primitives—participates in a single interface hierarchy rooted at `Object`:
 
 ```text
-Natural-language prose
-   │  [Non-deterministic: OpenAI Lark CFG decoding + bounded compile-repair loop]
-   ▼
-SPL v5 Source ──► Deterministic Parser ──► Typed AST (+ Signature Catalog)
-   │  ═══════════════════════ DETERMINISM BOUNDARY ═══════════════════════
-   │  [Deterministic compiler (TypeScript frontend)]
-   ▼
-Canonical UTF-8 Textual Stack Bytecode (SPLB 6)
-   │  [Load-time Static Bytecode Verifier + Deterministic Rust VM (spl-vm)]
-   ▼
-Result + Atomic Durable State Commit + Logical Execution Trace
+Object  (⊤ — meta(), type_name(), to_string())
+├── Primitive  (immutable scalar values)
+│   ├── Numeric  (is_zero(), sign(), abs())
+│   │   ├── number
+│   │   └── bigint
+│   ├── string
+│   ├── boolean
+│   ├── symbol
+│   └── Null
+├── Callable  (function types)
+└── Composite  (structured values)
+    ├── Array[T]
+    ├── Record  (nominal structs & structural records)
+    ├── Tuple
+    └── Enum  (nominal ADT instances)
 ```
 
-- **Translation (outside determinism guarantee):** Converting prose to SPL source/AST—including Lark-constrained decoding and any compile-repair retries—MAY be non-deterministic.
-- **Bytecode determinism:** For a fixed parsed SPL v5 AST and a fixed canonical Signature Catalog, compilation MUST produce **byte-identical** UTF-8 textual bytecode.
-- **Canonicality:** Canonical encoding means exactly one encoding per language primitive and AST shape. The compiler MUST NOT perform algebraic equivalence rewrites (e.g., `x + 1` is never rewritten into `1 + x`).
-- **Execution determinism:** Given identical bytecode, identical canonical inputs, identical initial durable state snapshot, identical logical limits, and an identical ordered sequence of normalized effect outcomes, the VM MUST produce the identical return value (or trap code), identical durable state commit, and identical normative logical trace.
-- **Exclusions:** Live external calls, translation attempts, wall-clock timing, provider request metadata, and host process interruptions are outside the determinism guarantee.
+- **Soundness Rule for Interface Methods**: Methods on `Object` and supertypes must not place `Self` in contravariant argument positions. Binary operations (`+`, `==`, `<`) and conversions (`From`, `To`) belong to **traits**, not `Object`.
+
+### 2.4 Nominal Types & Row Polymorphism
+
+- **Nominal-to-Row Compatibility**: Any nominal `struct` automatically satisfies a structural row constraint `{ field: T, .. }` if it possesses those fields with compatible variance.
+- **Nominal Isolation**: A structural record `{ name: string }` is **not** assignable to `struct User { name: string }`, and `struct Admin { name: string }` is **not** assignable to `User`.
+- **Closed Object Shapes**: Once constructed, an object's field set is fixed—fields cannot be dynamically deleted or added through a narrower supertype view. This guarantees that width subtyping `{ a: number, b: string } <: { a: number }` never corrupts hidden fields.
+
+### 2.5 Mutability, Variance & Soundness Rules
+
+1. **Mutable-by-Default**: Variable bindings, `struct` fields, structural record fields, and `Array[T]` elements are mutable by default. Primitives, tuples, and ADT variant payloads are immutable values.
+2. **Field Polarity (Invariance on Write, Covariance on Read)**:
+   - Under Algebraic Subtyping, each mutable field `f: T` has a covariant read capability (`out T`) and a contravariant write capability (`in T`).
+   - A function that only **reads** `r.f` infers `{ readonly f: α, .. }` (covariant, allowing `User` where `{ readonly name: Object, .. }` is expected).
+   - A function that **writes** `r.f = v` infers `{ mut f: α, .. }` (invariant, forbidding `{ mut score: number }` from widening to `{ mut score: Object }`).
+3. **Invariant Arrays**: `Array[T]` is strictly invariant in `T`. `Array[number]` is never a subtype of `Array[Object]`.
+4. **Value Restriction**: Mutable allocations (`[]`, struct/record literals, and function calls returning mutable values) are **not** polymorphically generalized at `let` bindings; their type variables remain monomorphic until resolved by concrete usage (or explicit type annotation). This prevents the ML unsoundness bug (`let xs = []; xs.push(1); let s: string = xs[0]`).
+5. **Isorecursive Nominal Types**: Recursive `struct` and `enum` definitions are valid and unfolded at nominal constructor/pattern-match boundaries, ensuring decidable subtyping. Unguarded cyclic `type` aliases (`type Loop = Loop`) are compile errors.
+6. **Closures**: Closures capture mutable bindings by reference. Capturing/mutating local variables is heap mutation (not an external I/O effect) and respects the Value Restriction.
 
 ---
 
-## 2. Prose-to-SPL Translation Phase
+## 3. Traits, Conversions & Operators
 
-### 2.1 Constrained Decoding
-The translator converts user prose (plus a human-readable summary of available Signature Catalog entries, inputs, and durable state declarations) into SPL v5 source code using OpenAI's Lark CFG constrained decoding feature configured with the normative static grammar in **Section 3**.
+### 3.1 Uniform Runtime Dispatch & Coherence
 
-The translator prompt MUST instruct the model to push all open-ended reasoning, extraction, and classification into explicit leaf calls (`model.decide` for closed decisions; `model.ask` for text or JSON-schema-constrained generation) rather than attempting to emulate logic inside prompts.
+- **Traits & Associated Types**: Traits may declare methods (with an implicit `Self` type) and associated types (e.g., `type Err;`).
+- **Trait Dictionaries**: Generic functions constrained by traits receive implicit runtime trait dictionaries (and reified `TypeDescriptor`s when needed). No type-based name mangling is required.
+- **Binary Trait Rule**: Binary traits (`Add`, `Eq`, `Ord`, etc.) require operands of a matching concrete type (or a common trait-implementing type). Un-narrowed unions such as `(number | string) + (number | string)` are compile-time errors until narrowed with `match`.
+- **Coherence & Orphan Rules**:
+  - A trait `impl Trait for Type` is legal **only** in the module that defines `Trait` or the module that defines `Type`.
+  - Built-in trait implementations on primitive and standard types are **sealed** and cannot be overridden globally.
+  - Overlapping or duplicate implementations are compile-time errors.
 
-### 2.2 Bounded Compile-Repair Loop
-Because a Context-Free Grammar guarantees syntactic well-formedness but cannot enforce static typing, lexical binding resolution, or Signature Catalog validity, the translator executes a bounded repair loop:
+### 3.2 Conversions (`From`, `To`, `TryFrom`, `TryTo`)
 
-1. Generate SPL v5 source under the static Lark CFG (`attempt = 1`).
-2. Parse the source and run static type checking and Signature Catalog verification.
-3. If compilation succeeds, emit the canonical bytecode and terminate the translation phase.
-4. If compilation fails and `attempt < max_attempts` (host-configured, RECOMMENDED default `3`), feed structured compiler diagnostics (`code`, `span`, `message`, `expected`, `found`) back to the translator model and repeat.
-5. If `attempt == max_attempts` and compilation still fails, fail translation with the final diagnostics list.
+All type conversions are explicit via traits—there are **no** implicit numeric or string coercions:
 
-Translation diagnostics and retry counts MAY be logged by the host for observability, but are never part of the compiled bytecode or VM execution trace.
+- **Infallible Conversions**:
+  - `trait From[T] { fn from(value: T) -> Self }`
+  - `trait To[U] { fn to(self) -> U }` — automatically provided via a blanket implementation for all `T, U` where `U: From[T]`. Users implement `From[T]` only, preventing conflicting `From`/`To` pairs.
+  - Default built-in `From` impls include: `string: From[number]`, `string: From[boolean]`, `string: From[bigint]`, `string: From[Null]`, `From[T] for T` (reflexive identity).
+- **Fallible Conversions**:
+  - `trait TryFrom[T] { type Err; fn try_from(value: T) -> Result[Self, Self.Err] }`
+  - `trait TryTo[U] { type Err; fn try_to(self) -> Result[U, Self.Err] }` — blanket-implemented from `TryFrom[T]` (and every `From[T]` automatically provides `TryFrom[T]` with `Err = Never`).
+  - Default built-in `TryFrom` impls include: `number: TryFrom[string]`, `bigint: TryFrom[string]`, `number: TryFrom[bigint]` (fails on precision loss / non-finite overflow), `bigint: TryFrom[number]` (fails on non-integer `number`).
+
+### 3.3 Flat Operators & Operator Traits
+
+#### Flat Operator Precedence (Pony/Pyret Rule)
+To eliminate operator-precedence bugs for both humans and LLMs:
+1. **No Implicit Mixed Precedence**: Mixing two different binary operators in the same unparenthesized expression is a **compile-time error**.
+   - Invalid: `1 + 2 * 3`, `a + b == c`, `x < 10 and y > 0`
+   - Valid: `1 + (2 * 3)`, `(a + b) == c`, `(x < 10) and (y > 0)`
+2. **Same-Operator Chaining**:
+   - Associative/arithmetic/bitwise/logical operators chain left-to-right when repeated: `a + b + c` ≡ `(a + b) + c`; `a and b and c` ≡ `(a and b) and c`; `x |> f |> g` ≡ `g(f(x))`.
+   - **Comparison operators (`==`, `!=`, `<`, `<=`, `>`, `>=`) are non-associative**: chaining like `a < b < c` or `a == b == c` is a compile-time error.
+3. **Unary & Postfix Binding**:
+   - Postfix operators (`.field`, `.method()`, `[i]`, `?`) bind tighter than unary operators (`-x`, `!x`, `~x`), which bind tighter than binary operators (`-a + -b` is valid).
+   - Assignment (`=`) is a statement, not a binary expression operator (`x = a + b` needs no outer parens).
+
+#### Operator-to-Trait Mapping
+Every operator maps to a standard trait overridable for user types (except short-circuiting boolean control flow):
+
+| Category | Operator(s) | Trait / Mechanism | Notes |
+| --- | --- | --- | --- |
+| Arithmetic | `+`, `-`, `*`, `/`, `%`, `**` | `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Pow` | `string` implements `Add` (concat). `/`, `%` on `0` and non-finite `number` results trap (use `.checked_*` for `Option`). |
+| Unary | `-x`, `!x`, `~x` | `Neg`, `Not`, `BitNot` | |
+| Bitwise | `&`, `\|`, `^`, `<<`, `>>`, `>>>` | `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `Ushr` | On `bigint` and safe 32-bit `number` bit ops. |
+| Equality | `==`, `!=` | `Eq` (`fn eq(self, other: Self) -> boolean`) | `!=` is derived as `!self.eq(other)` and cannot contradict `==`. |
+| Ordering | `<`, `<=`, `>`, `>=` | `Ord: Eq` (`fn cmp(self, other: Self) -> Ordering`) | All four operators derive from `cmp`, guaranteeing total-order consistency. |
+| Indexing | `x[i]`, `x[i] = v` | `Index[K, V]` (`get -> Option[V]`), `IndexSet[K, V]` (`set -> Result[Null, BoundsError]`) | Read `x[i]` always returns `Option[V]`. Statement `x[i] = v;` unwraps `set` and traps on `Err`; call `x.set(i, v)` directly for fallible `Result` handling. |
+| Short-Circuit Logic | `and`, `or` | Built-in control flow on `boolean` | Lazy RHS evaluation; enables flow-sensitive type narrowing (e.g., `(x != null) and ...`). Not an eager trait method. |
+| Propagation | `expr?` | Built-in on `Option[T]` / `Result[T, E]` | Early-returns `None` / `Err(e)` from enclosing function. |
+| Pipe | `x \|> f(a)` | Syntactic desugaring to `f(x, a)` | Chains left-to-right; cannot mix unparenthesized with binary ops. |
 
 ---
 
-## 3. Lexical Structure and Surface Grammar (Lark CFG)
+## 4. Syntax, Expressions, UFCS & Pattern Matching
 
-### 3.1 Lexical Rules
-- **Encoding:** UTF-8 without BOM. Line endings `\r\n` and `\r` are normalized to `\n` before lexing.
-- **Comments:** Line comments `// ...` to end of line; block comments `/* ... */` (non-nesting). Comments are discarded and never appear in the AST or bytecode.
-- **Identifiers:** `[A-Za-z_][A-Za-z0-9_]*`, excluding reserved keywords.
-- **Reserved Keywords:**
-  `as`, `break`, `case`, `catch`, `continue`, `default`, `else`, `false`, `fn`, `for`, `if`, `in`, `input`, `let`, `mut`, `null`, `return`, `state`, `switch`, `true`, `try`, `type`, `while`
-- **Reserved Primitive Type Names:**
-  `bool`, `int`, `float`, `string`, `json`, `void`, `list`, `map`, `Error`
-- **Reserved Effect Namespace Roots:**
-  `model`, `web`, `fs`, `shell`, `tool`, `mcp`
-- **Integer Literals:** Decimal (`0`, `42`, `1_000`) or hexadecimal (`0xFF`, `0x10_00`). Must fit signed 64-bit two's complement range (`-9223372036854775808` to `9223372036854775807`). Note: `-9223372036854775808` is parsed specially as unary `-` applied to `9223372036854775808` as `INT64_MIN`.
-- **Float Literals:** Decimal with fraction and/or exponent (`0.0`, `3.14`, `1e-5`, `2.5E+3`). Must parse to a finite IEEE-754 binary64 value.
-- **String Literals:** Double-quoted `"..."` supporting escapes `\"`, `\\`, `\n`, `\r`, `\t`, `\u{HEX}` (valid Unicode scalar value). Raw unescaped newlines inside `"..."` are invalid.
-- **Template Strings:** Backtick-delimited `` `...${expr}...` `` supporting escapes `` \` ``, `\\`, `\$`, `\n`, `\r`, `\t`, `\u{HEX}`. Raw newlines are permitted and normalized to `\n`.
+### 4.1 Minimal Grammar Overview
 
-### 3.2 Normative Lark CFG
+SPL uses a minimal, brace-delimited, Rust/TypeScript-familiar syntax:
 
-The following `llguidance`-compatible Lark grammar (no regex lookarounds or lazy quantifiers) defines the exact Context-Free Language used for both OpenAI constrained decoding and the reference parser:
+```spl
+module orders;
 
-```lark
-start: program
+import std::fs;
 
-program: top_decl+ stmt* | stmt+
+struct Order {
+  id: string,
+  total: number,
+}
 
-top_decl: type_decl
-        | input_decl
-        | state_decl
-        | fn_decl
+enum PaymentStatus {
+  Pending,
+  Paid(number),
+  Failed { reason: string },
+}
 
-type_decl: "type" IDENT "=" type_expr ";"
-input_decl: "input" IDENT ":" type_expr ("=" expr)? ";"
-state_decl: "state" IDENT ":" type_expr "=" expr ";"
-fn_decl: "fn" IDENT "(" param_list? ")" "->" type_expr block
+trait Summarizable {
+  fn summary(self) -> string;
+}
 
-param_list: param ("," param)*
-param: IDENT ":" type_expr
+impl Summarizable for Order {
+  fn summary(self) -> string {
+    `Order ${self.id}: ${self.total.to[string]()}`
+  }
+}
 
-type_expr: union_type
-union_type: nullable_type ("|" nullable_type)*
-nullable_type: base_type "?"?
-
-base_type: "null"
-         | "bool"
-         | "int"
-         | "float"
-         | "string"
-         | "json"
-         | "void"
-         | "Error"
-         | "list" "<" type_expr ">"
-         | "map" "<" "string" "," type_expr ">"
-         | "{" field_type_list? "}"
-         | STRING
-         | IDENT
-
-field_type_list: field_type ("," field_type)* ","?
-field_type: IDENT ":" type_expr
-
-block: "{" stmt* "}"
-
-stmt: let_stmt
-    | assign_stmt
-    | if_stmt
-    | switch_stmt
-    | while_stmt
-    | for_stmt
-    | try_stmt
-    | return_stmt
-    | break_stmt
-    | continue_stmt
-    | expr_stmt
-
-let_stmt: "let" "mut"? IDENT (":" type_expr)? "=" expr ";"
-
-assign_stmt: lvalue "=" expr ";"
-lvalue: IDENT lvalue_seg*
-lvalue_seg: "." IDENT
-          | "[" expr "]"
-
-if_stmt: "if" "(" expr ")" block ("else" (if_stmt | block))?
-
-switch_stmt: "switch" "(" expr ")" "{" switch_case* switch_default? "}"
-switch_case: "case" case_lit ("," case_lit)* ":" block
-switch_default: "default" ":" block
-case_lit: STRING | INT | "true" | "false"
-
-while_stmt: "while" "(" expr ")" block
-for_stmt: "for" "(" IDENT "in" expr ")" block
-try_stmt: "try" block "catch" "(" IDENT ")" block
-
-return_stmt: "return" expr? ";"
-break_stmt: "break" ";"
-continue_stmt: "continue" ";"
-expr_stmt: expr ";"
-
-expr: coalesce_expr
-
-coalesce_expr: or_expr ("??" or_expr)*
-or_expr: and_expr ("||" and_expr)*
-and_expr: bitor_expr ("&&" bitor_expr)*
-bitor_expr: bitxor_expr ("|" bitxor_expr)*
-bitxor_expr: bitand_expr ("^" bitand_expr)*
-bitand_expr: eq_expr ("&" eq_expr)*
-eq_expr: rel_expr (EQ_OP rel_expr)*
-rel_expr: shift_expr (REL_OP shift_expr)*
-shift_expr: add_expr (SHIFT_OP add_expr)*
-add_expr: mul_expr (ADD_OP mul_expr)*
-mul_expr: cast_expr (MUL_OP cast_expr)*
-cast_expr: unary_expr ("as" type_expr)?
-
-unary_expr: UNARY_OP unary_expr
-          | postfix_expr
-
-postfix_expr: primary postfix_op*
-postfix_op: "." IDENT
-          | "?." IDENT
-          | "[" expr "]"
-          | "?.[" expr "]"
-          | "(" arg_list? ")"
-
-arg_list: expr ("," expr)* ","?
-
-primary: effect_expr
-       | literal
-       | template_str
-       | list_lit
-       | record_lit
-       | IDENT
-       | "(" expr ")"
-
-effect_expr: eff_ask
-           | eff_decide
-           | eff_web_search
-           | eff_web_fetch
-           | eff_fs
-           | eff_shell
-           | eff_js_tool
-           | eff_mcp_tool
-
-eff_ask: "model" "." "ask" "<" type_expr ">" "(" arg_list ")"
-eff_decide: "model" "." "decide" "(" arg_list ")"
-eff_web_search: "web" "." "search" "(" arg_list ")"
-eff_web_fetch: "web" "." "fetch" "(" arg_list ")"
-eff_fs: "fs" "." FS_OP "(" arg_list ")"
-eff_shell: "shell" "." "run" "(" arg_list ")"
-eff_js_tool: "tool" "." IDENT "(" expr ")"
-eff_mcp_tool: "mcp" "." IDENT "." IDENT "(" expr ")"
-
-FS_OP: "read" | "write" | "append" | "exists" | "list" | "stat"
-
-literal: "null"
-       | "true"
-       | "false"
-       | FLOAT
-       | INT
-       | STRING
-
-list_lit: "[" arg_list? "]"
-record_lit: "{" record_entry_list? "}"
-record_entry_list: record_entry ("," record_entry)* ","?
-record_entry: (IDENT | STRING) ":" expr
-
-template_str: "`" template_part* "`"
-template_part: TEMPLATE_TEXT
-             | "${" expr "}"
-
-EQ_OP: "==" | "!="
-REL_OP: "<=" | ">=" | "<" | ">"
-SHIFT_OP: ">>>" | "<<" | ">>"
-ADD_OP: "+" | "-"
-MUL_OP: "*" | "/" | "%"
-UNARY_OP: "!" | "-" | "~"
-
-IDENT: /[A-Za-z_][A-Za-z0-9_]*/
-FLOAT: /[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9]+)?|[0-9][0-9_]*[eE][+-]?[0-9]+/
-INT: /0[xX][0-9a-fA-F][0-9a-fA-F_]*|[0-9][0-9_]*/
-STRING: /"([^"\\\r\n]|\\["\\nrt]|\\u\{[0-9a-fA-F]{1,6}\})*"/
-TEMPLATE_TEXT: /([^`\\$]|\\[`\\$nrt]|\\u\{[0-9a-fA-F]{1,6}\})+/
-
-%ignore /[ \t\r\n]+/
+pub fn describe(status: PaymentStatus) -> string {
+  match status {
+    PaymentStatus::Pending => "pending",
+    PaymentStatus::Paid(amount) => `paid ${amount.to[string]()}`,
+    PaymentStatus::Failed { reason } => `failed: ${reason}`,
+  }
+}
 ```
 
-### 3.3 Module Entry Point Normalization
-A program MUST define execution via exactly one of two forms:
-1. **Explicit entry point:** Declares `fn main() -> R { ... }` and contains zero top-level executable statements (`stmt`).
-2. **Script shorthand:** Contains one or more top-level `stmt`s and declares no `fn main`. The compiler canonically lowers these statements into `fn main() -> R { <stmts> }`, where `R` is the unified type of top-level `return` statements (or `void` if none).
+### 4.2 Block Expressions
 
-Declaring both `fn main` and top-level statements is a compile-time error (`E_DUPLICATE_ENTRY`). Declaring neither is also a compile-time error (`E_MISSING_ENTRY`).
+- Every `{ ... }` block is an expression.
+- If the final item in a block is an expression without a trailing `;`, the block evaluates to that expression's value and type.
+- If a block is empty or ends with a statement (including an expression terminated with `;`), the block evaluates to `null` of type `Null`.
+- `if cond { a } else { b }` is an expression whose type is the union `Type(a) | Type(b)` (or `Type(a) | Null` if `else` is omitted).
+
+### 4.3 Uniform Function Call Syntax (UFCS)
+
+`x.foo(a, b)` is resolved deterministically in the following strict priority order:
+1. **Inherent / Interface / Trait Method**: Look up method `foo` on the static type (or implemented interfaces/in-scope traits) of `x`.
+2. **Free Function in Scope (UFCS)**: Look up function `foo` in lexical/imported scope and desugar to `foo(x, a, b)`.
+
+**Disambiguation & Error Rules**:
+- Calling a **closure stored in a field** requires explicit parentheses: `(x.foo)(a, b)`. Fields never silently shadow methods or UFCS functions.
+- If two traits in scope both define `foo` for `x`, or two imports define free function `foo`, resolution is a **compile-time ambiguity error**, resolved explicitly via `Trait::foo(x, a, b)` or `mod::foo(x, a, b)`.
+
+### 4.4 Exhaustive Pattern Matching
+
+`match expr { arm1, arm2, ... }` is an expression supporting:
+- Nominal ADT constructors (`Option::Some(v)`, `PaymentStatus::Failed { reason }`)
+- Structural union / type patterns (`n: number => ...`, `s: string => ...`, `null => ...`)
+- Literal patterns (`0`, `"ok"`, `true`, `false`, `1n`)
+- Structural record & tuple destructuring (`{ name, age } => ...`, `(a, b) => ...`)
+- Or-patterns (`1 | 2 | 3 => ...`), binding wildcards (`_`), and guards (`n: number if n > 0 => ...`)
+
+**Compile-Time Guarantees**:
+1. **Exhaustiveness**: Every possible runtime inhabitant of the scrutinee's static type must be covered; otherwise compilation fails with the exact missing witness(es).
+2. **Guards Do Not Satisfy Exhaustiveness**: Arms with `if` guards are assumed potentially false when checking exhaustiveness.
+3. **Unreachable Arms**: Any arm shadowed by earlier unguarded arms is a compile-time error.
+4. **Flow-Sensitive Narrowing**: `match` arms and `if` checks (`x is Type`, `x != null`) refine the local variable's type within the dominated branch.
 
 ---
 
-## 4. Type System and Value Model
+## 5. Side Effects, Async Lowering & Test Mocking
 
-SPL v5 is **statically typed at compile time** and **schema-validated at every external/effect boundary at runtime**.
+### 5.1 Effect Algebra & Inference
 
-### 4.1 Types and Runtime Representation
-
-| Type | Semantics | Canonical Runtime Representation |
-|---|---|---|
-| `null` | Singleton absence value | `null` |
-| `bool` | Boolean truth value | `true` or `false` |
-| `int` | Signed 64-bit two's-complement integer | `BigInt` / `i64` in `[-2^63, 2^63 - 1]` |
-| `float` | Finite IEEE-754 binary64 floating point | Finite `f64` (`-0.0` normalized to `0.0`); `NaN` and `±Infinity` are forbidden |
-| `string` | Valid UTF-8 string | Sequence of Unicode scalar values; `len()` and indexing count Unicode scalar values (code points) |
-| `list<T>` | Ordered homogeneous sequence | Value-semantic array of `T` |
-| `map<string, T>` | Homogeneous string-keyed dictionary | Value-semantic map with keys in canonical lexicographical Unicode code-point order |
-| `{ k1: T1, ... }` | Closed structural record | Value-semantic record; field names stored in canonical lexicographical order |
-| `"a" \| "b"` | Closed literal string union (enum) | `string` constrained to the declared literal members |
-| `T?` | Nullable type (`T \| null`) | Either a value of `T` or `null` (`T??` flattens to `T?`) |
-| `json` | Arbitrary finite JSON data | `null`, `bool`, finite number, `string`, array of `json`, or object with sorted string keys |
-| `Error` | Built-in error record | `{ code: string, message: string, retryable: bool, details: json? }` |
-| `void` | Absence of a return value (valid only as function return type) | Compiles to `null` return slot; cannot be assigned to variables |
-
-**Type aliases (`type Name = TypeExpr;`):**
-- Structural aliases expanded at compile time.
-- Recursive type aliases are forbidden in v5 (`E_RECURSIVE_TYPE`) so that every SPL type maps cleanly to a finite, non-recursive OpenAI strict JSON Schema.
-- General arbitrary unions (e.g., `int | string`) are NOT supported in v5. The `|` operator in `type_expr` is valid ONLY for:
-  1. Closed string literal unions: `"a" | "b" | ...` (at least 2 distinct literals), optionally nullable (`("a" | "b")?` or `"a" | "b" | null`).
-  2. Nullable sugar: `T | null` (equivalent to `T?`).
-
-### 4.2 Numeric, Bitwise, String, and Equality Semantics
-
-1. **No implicit numeric coercion:** Mixing `int` and `float` in any arithmetic or comparison operator is a compile-time error (`E_TYPE_MISMATCH`). Explicit casts are required:
-   - `int as float`: IEEE-754 round-to-nearest-even conversion to finite `f64`.
-   - `float as int`: Truncate toward zero; traps with `NUM_OVERFLOW` if outside `[-2^63, 2^63 - 1]`.
-2. **Checked `int` arithmetic:** `+`, `-`, `*`, unary `-` trap with `NUM_OVERFLOW` on signed 64-bit overflow (including `-INT64_MIN`). `/` and `%` truncate toward zero and trap with `DIV_BY_ZERO` on `0` divisor and `NUM_OVERFLOW` on `INT64_MIN / -1`.
-3. **Finite `float` arithmetic:** `+`, `-`, `*`, `/`, unary `-`. Any operation producing `NaN` or `±Infinity` (including division by `0.0`) traps with `FLOAT_NON_FINITE`. `-0.0` is canonicalized to `+0.0` immediately after every float operation. `%` is NOT defined on `float`.
-4. **Bitwise operations:** `&`, `|`, `^`, `~`, `<<`, `>>` (arithmetic right shift), `>>>` (logical zero-fill right shift) require `int` operands and produce `int`. Shift counts outside `[0, 63]` trap with `SHIFT_OUT_OF_RANGE`.
-5. **String operations:**
-   - `+` concatenates `string + string -> string`.
-   - Ordering `<`, `<=`, `>`, `>=` on `string` compares lexicographically by Unicode scalar value (code point).
-   - Indexing `s[i]` returns a 1-code-point `string` (traps with `INDEX_OUT_OF_BOUNDS` if `i < 0 || i >= len(s)`).
-   - Template interpolation `` `...${expr}...` `` accepts `string`, `int`, `float`, or `bool` expressions and formats them canonically (`int` base-10, `float` shortest round-trip decimal, `bool` `"true"`/`"false"`). Interpolating `null`, `T?`, `list`, `map`, `record`, or `json` is a compile-time error (`E_TEMPLATE_TYPE`); use `??` or `json.stringify(...)`.
-6. **Structural equality (`==`, `!=`):**
-   - Operands MUST have compatible types (`T` and `T`, or `T?` and `null`, or `T?` and `T`).
-   - Deep structural equality for lists, maps, records, and `json`.
-   - For `float`, `-0.0 == 0.0` is `true` (and `NaN` cannot exist).
-7. **Short-circuiting:** `&&`, `||`, and `??` MUST evaluate the right-hand operand only when required.
-
-### 4.3 Value Semantics, Mutability, and Scoping
-- **Lexical block scoping:** Variables declared with `let` or `let mut` are scoped to their enclosing block. Shadowing an outer-scope binding in an inner block is permitted; redeclaring the same name in the same block is a compile error (`E_DUPLICATE_BINDING`).
-- **Immutability by default:** Reassigning a `let` binding, `input` binding, function parameter, or mutating a field/index on an immutable binding is a compile-time error (`E_IMMUTABLE_BINDING`).
-- **Value semantics:** Lists, maps, and records have pure value semantics (implementations MAY use copy-on-write internally). Assigning `let mut b = a; b[0] = 9;` MUST NOT modify `a`. Passing values to functions or effects never aliases caller variables.
-- **Functions:** Top-level named functions only (`fn name(...) -> R`). Closures, lambdas, and first-class function values are NOT part of v5. Mutual and direct recursion are permitted up to `max_call_depth`. Functions MAY invoke effects.
-- **Type inference:** `let x = expr;` infers `x`'s type from `expr` when unambiguous. Empty literals `[]` and `{}` require either an explicit variable type annotation (`let xs: list<int> = [];`) or a contextual expected type (function parameter, return type, or `as` annotation).
-
-### 4.4 Nullability and Control-Flow Narrowing
-- Direct property access `x.field` or index access `x[i]` on `T?` is a compile-time error (`E_NULLABLE_ACCESS`).
-- Safe access operators:
-  - `x ?? fallback`: evaluates to `T` if `x: T?` and `fallback: T` (or `T?` if `fallback: T?`).
-  - `x?.field`: if `x: { field: U }?`, evaluates to `U?` (short-circuiting to `null` if `x == null`).
-  - `x?.[i]`: if `x: list<U>?` or `map<string, U>?`, evaluates to `U?`.
-- **Flow-sensitive narrowing:** Inside `if (x != null) { ... }` (and after an early-exit `if (x == null) { return ...; }` or `break`/`continue`), an immutable identifier `x: T?` is narrowed to `T`. Narrowing does not apply across assignments to a `let mut` variable or `state` variable.
-
-### 4.5 Control Flow and `switch` Rules
-- `if` and `while` conditions MUST have type `bool` (no truthiness coercion).
-- `for (item in expr)` requires `expr: list<T>`; `item` is an immutable `T` binding scoped to the loop body. The loop iterates over a snapshot of the list evaluated once before the loop starts.
-- `switch (expr)` supports `bool`, `int`, `string`, and closed string literal unions (`"a" | "b"`).
-  - Cases do NOT fall through; each `case` has an explicit `{ ... }` block.
-  - Duplicate case literals are a compile error (`E_DUPLICATE_CASE`).
-  - When switching on `bool` or a closed string literal union, the `switch` MUST be exhaustive (either cover every member or include `default`).
-
-### 4.6 Error Handling (`try` / `catch`)
-- Recoverable **effect errors** (e.g., network failure, schema validation failure from `model.ask`, file not found, non-existent map key in strict calls, dynamic policy denial, tool error, `json.parse` failure) raise a typed `Error` value:
+- **Built-in Core Effects**:
+  - **Synchronous effects**: `env` (environment variables), `clock` (wall/monotonic time), `rand` (randomness), `io` (console/stdout/stderr), `ffi` (synchronous JS interop).
+  - **Asynchronous effects**: `net` (HTTP/sockets), `fs` (filesystem), `proc` (child processes), `ffi_async` (Promise-returning JS interop).
+- **User-Defined Effect Traits**: Users may declare custom effect interfaces via `effect MyService { ... }` or `async effect RemoteDb { ... }`.
+- **Body Inference**: The compiler automatically infers the minimal effect set `E` of every function body as the union of all effects performed directly or transitively.
+- **Effect Polymorphism**: Higher-order functions infer an effect variable `E`:
   ```spl
-  type Error = {
-    code: string,
-    message: string,
-    retryable: bool,
-    details: json?
-  };
+  fn map[A, B, E](items: Array[A], f: (A) -[E]-> B) -[E]-> Array[B]
   ```
-- `try { ... } catch (err) { ... }` catches recoverable `Error`s raised anywhere in the `try` block (including inside nested function calls), binding `err: Error` in the `catch` block.
-- **Uncatchable VM traps:** Logical limit violations (`LIMIT_EXCEEDED`), numeric/bounds/invariant runtime faults (`NUM_OVERFLOW`, `DIV_BY_ZERO`, `FLOAT_NON_FINITE`, `SHIFT_OUT_OF_RANGE`, `INDEX_OUT_OF_BOUNDS`), and replay mismatches (`REPLAY_DIVERGENCE`) ALWAYS halt the VM immediately and CANNOT be caught by `try/catch`.
-- An uncaught recoverable `Error` that escapes `fn main` halts the VM as an unhandled error trap (`UNHANDLED_ERROR`), rolling back durable state.
+  Passing a pure callback yields a pure call; passing a `fs` callback propagates `fs`.
+- **Public Boundary Auditing**: Private functions rely purely on inference. Exported `pub fn` signatures may optionally declare an explicit effect cap (`pub fn run() -[fs, net]-> Result[...]`); if declared, the compiler rejects bodies that exceed the declared set. Build outputs also emit an inferred effect manifest for security auditing.
 
-### 4.7 Pure Deterministic Built-in Functions
-Pure built-ins are compiled to `CALL_BUILTIN` and do NOT produce effect log entries:
+### 5.2 Automatic `async` Lowering
 
-- `len(x: string | list<T> | map<string, T>) -> int`
-- `str.slice(s: string, start: int, end: int) -> string` (code-point indices; traps on invalid range)
-- `str.split(s: string, sep: string) -> list<string>`
-- `str.join(parts: list<string>, sep: string) -> string`
-- `str.trim(s: string) -> string`
-- `str.lower(s: string) -> string` / `str.upper(s: string) -> string` (Unicode simple case folding)
-- `str.contains(s: string, sub: string) -> bool`
-- `str.starts_with(s: string, prefix: string) -> bool` / `str.ends_with(s: string, suffix: string) -> bool`
-- `str.replace(s: string, from: string, to: string) -> string`
-- `list.push(xs: list<T>, val: T) -> list<T>`
-- `list.slice(xs: list<T>, start: int, end: int) -> list<T>`
-- `list.concat(a: list<T>, b: list<T>) -> list<T>`
-- `list.contains(xs: list<T>, val: T) -> bool`
-- `map.has(m: map<string, T>, key: string) -> bool`
-- `map.get(m: map<string, T>, key: string) -> T?`
-- `map.set(m: map<string, T>, key: string, val: T) -> map<string, T>`
-- `map.delete(m: map<string, T>, key: string) -> map<string, T>`
-- `map.keys(m: map<string, T>) -> list<string>` (always in canonical lexicographical order)
-- `map.values(m: map<string, T>) -> list<T>` (ordered by canonical key order)
-- `math.abs_i(x: int) -> int` / `math.abs_f(x: float) -> float`
-- `math.min_i(a: int, b: int) -> int` / `math.max_i(a: int, b: int) -> int`
-- `math.min_f(a: float, b: float) -> float` / `math.max_f(a: float, b: float) -> float`
-- `math.floor(x: float) -> float` / `math.ceil(x: float) -> float` / `math.round(x: float) -> float`
-- `json.stringify(val: AnyValue) -> string` (canonical JSON: sorted object keys, no extra whitespace, finite numbers)
-- `json.parse(text: string) -> json` (raises catchable `Error { code: "JSON_PARSE_ERROR", ... }` on invalid JSON)
-- `log(val1: AnyValue, ...rest: AnyValue) -> void` (eagerly emits formatted diagnostic log lines to stderr/host log hook without producing effect records or altering replay/state; forbidden in pure state/input initializers)
+SPL has **no manual `async`/`await` coloring** in user code:
+- Any function whose inferred effect set contains an async effect compiles to a JS `async function`, and calls to it automatically emit `await`.
+- Any function with only sync effects (or pure) compiles to a synchronous JS `function`.
+- **Effect-Polymorphic HOF Lowering**: An effect-polymorphic function like `map` compiles to a synchronous JS function `map` plus an async companion `map$async` (emitted whenever called with an async callback or exported as `pub`). Call sites statically select `map` or `await map$async` based on whether the callback's inferred effects include an async effect. This preserves exact, un-wrapped synchronous return types in TS/JS interop.
 
-### 4.8 Deterministic SPL Type to JSON Schema Mapping
-When generating JSON Schemas for `model.ask<T>`, `cast_json`, or validating catalog tool schemas, the compiler applies this deterministic mapping (compatible with OpenAI strict structured outputs):
+### 5.3 Scoped Effect Context & Test Mocking
 
-| SPL Type | Canonical JSON Schema |
-|---|---|
-| `null` | `{"type":"null"}` |
-| `bool` | `{"type":"boolean"}` |
-| `int` | `{"type":"integer"}` (runtime also enforces 64-bit signed integer bounds) |
-| `float` | `{"type":"number"}` (runtime also enforces finite binary64) |
-| `string` | `{"type":"string"}` |
-| `"a" \| "b"` | `{"enum":["a","b"],"type":"string"}` (enum sorted lexicographically) |
-| `T?` | `{"anyOf":[<Schema(T)>,{"type":"null"}]}` |
-| `list<T>` | `{"items":<Schema(T)>,"type":"array"}` |
-| `map<string, T>` | `{"additionalProperties":<Schema(T)>,"type":"object"}` *(Note: OpenAI strict mode forbids dynamic-key objects at top-level; `model.ask<T>` MUST reject `map<string, T>` or `json` unless wrapped/configured in a profile explicitly permitting non-strict JSON mode, or the compiler rejects them with `E_SCHEMA_NOT_STRICT`.)* |
-| `{ b: T2, a: T1 }` | `{"additionalProperties":false,"properties":{"a":<Schema(T1)>,"b":<Schema(T2)>},"required":["a","b"],"type":"object"}` |
-
-Note: If `model.ask<T>` has a non-object, non-string top-level type (e.g., `int`, `list<string>`, `T?`), the host wraps the OpenAI strict JSON Schema in `{"additionalProperties":false,"properties":{"value":<Schema(T)>},"required":["value"],"type":"object"}` and unwraps `value` after validation.
+- Every effectful function receives a compiler-threaded implicit effect context parameter (`__fx`) containing handler implementations for the active effect capabilities.
+- Pure functions receive **no** `__fx` parameter.
+- **Scoped Mocking in Tests**: Tests (and sandboxed runners) override any subset of effects lexically and concurrency-safely via `with_effects`:
+  ```spl
+  test "reads config without touching disk" {
+    with_effects {
+      fs: MockFs { files: { "/app.cfg": "port=8080" } },
+      clock: FixedClock { now_ms: 1700000000000 },
+    } {
+      let cfg = load_config("/app.cfg")?;
+      assert_eq(cfg.port, 8080);
+    }
+  }
+  ```
+- Unmocked effects inside a `test` block are **denied by default** (failing at compile time or via test policy) unless explicitly mocked or permitted by the test harness.
 
 ---
 
-## 5. Signature Catalog and Capability Model
+## 6. Runtime Safety, Traps & Error Model
 
-The **Signature Catalog** is a host-supplied canonical JSON document provided at compile time and verified at runtime via its SHA-256 digest (`catalog_sha256`).
+1. **Recoverable Errors**: Represented explicitly via `Option[T]` and `Result[T, E]` with `?` early-return propagation. SPL has no untyped `try`/`throw` exception control flow.
+2. **Safe Indexing**: `arr[i]` returns `Option[T]` (`None` for out-of-bounds or non-integer/negative indices), preventing nested-null ambiguity on `Array[Null]` or `Array[number | null]`. Fallible writes use `arr.set(i, v) -> Result[Null, BoundsError]`, while statement syntax `arr[i] = v;` traps with `SplTrap::IndexOutOfBounds` if `set` fails (so bounds errors can never be silently discarded).
+3. **Finite `number` Safety**:
+   - Every arithmetic operation on `number` validates `Number.isFinite(res)` and normalizes `-0` to `0`.
+   - Integer/float division or remainder by `0`, or any operation producing `NaN` or `±Infinity`, raises a structured **`SplTrap`** (`DivisionByZero`, `NonFiniteNumber`).
+   - Non-trapping alternatives (`checked_add`, `checked_sub`, `checked_mul`, `checked_div`, `checked_rem`, `checked_pow`) return `Option[number]` / `Option[bigint]`.
+4. **Trap Semantics**: `SplTrap` (arithmetic faults, explicit `panic(msg)`, internal invariant failure) aborts the current execution cleanly. Traps are **uncatchable** inside normal SPL functions and may only be intercepted at top-level host/test-runner boundaries.
 
-### 5.1 Canonical JSON Serialization Rule
-Whenever this specification requires "canonical JSON" (for `catalog_sha256`, bytecode schemas, `json.stringify`, effect argument normalization, and trace hashing):
-- UTF-8 encoded, no insignificant whitespace.
-- Object keys sorted strictly by Unicode code-point order (UTF-8 byte order).
-- Numbers formatted via ECMAScript shortest round-trip representation; `-0.0` serialized as `0`; `int` serialized as exact base-10 integer without exponent; `NaN`/`±Infinity` forbidden.
-- Strings escaped minimally per RFC 8259 (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, and `\u00XX` lowercase hex for `U+0000..U+001F`).
+---
 
-### 5.2 Signature Catalog Schema
+## 7. Runtime Reflection & Metadata
 
-```json
-{
-  "spec_version": "5",
-  "models": {
-    "default": {
-      "provider": "openai",
-      "model": "gpt-4.1",
-      "max_output_tokens": 2048,
-      "temperature": 0.0,
-      "strict_schema": true
-    }
-  },
-  "decisions": {
-    "classifier_default": {
-      "adapter": "openai_logprobs",
-      "model": "gpt-4.1-mini",
-      "top_logprobs": 20,
-      "temperature": 0.0
-    }
-  },
-  "shell_profiles": {
-    "git_status": {
-      "executable": "/usr/bin/git",
-      "base_argv": ["status", "--porcelain"],
-      "cwd_root": "workspace",
-      "params_schema": {
-        "type": "object",
-        "properties": { "path": { "type": "string" } },
-        "required": [],
-        "additionalProperties": false
-      },
-      "argv_template": ["--", "${path}"],
-      "env_allowlist": ["LANG", "LC_ALL"],
-      "timeout_ms": 10000,
-      "max_stdout_bytes": 65536,
-      "max_stderr_bytes": 16384
-    }
-  },
-  "fs_roots": {
-    "workspace": {
-      "permissions": ["read", "list", "stat"],
-      "max_file_bytes": 1048576
-    },
-    "output": {
-      "permissions": ["read", "write", "append", "list", "stat"],
-      "max_file_bytes": 1048576
-    }
-  },
-  "web": {
-    "search": {
-      "enabled": true,
-      "max_results_cap": 10
-    },
-    "fetch": {
-      "enabled": true,
-      "allowed_methods": ["GET", "HEAD"],
-      "allowed_domains": ["example.com", "*.docs.org"],
-      "denied_domains": [],
-      "block_private_ips": true,
-      "max_redirects": 3,
-      "max_response_bytes": 524288
-    }
-  },
-  "js_tools": {
-    "parse_invoice": {
-      "params_schema": { "...": "..." },
-      "result_schema": { "...": "..." },
-      "timeout_ms": 5000
-    }
-  },
-  "mcp_tools": {
-    "github": {
-      "get_issue": {
-        "params_schema": { "...": "..." },
-        "result_schema": { "...": "..." },
-        "timeout_ms": 10000
-      }
-    }
-  }
+Every value in SPL—including primitives, arrays, records, structs, enums, and functions—exposes a uniform runtime metadata interface via `x.meta() -> TypeInfo` and `meta[T]() -> TypeInfo`:
+
+### 7.1 Zero-Wrapper Representation
+- **Primitives**: Resolved via fast `typeof x` (and `x === null`) dispatch to frozen singleton `TypeDescriptor` objects. Zero boxing overhead.
+- **SPL-Allocated Composites (Nominal Structs, Enums, Structural Records, Arrays, Tuples)**: Carry a **non-enumerable `Symbol` property** `obj[SPL_META]` referencing their frozen `TypeDescriptor`. Non-enumerable symbols are invisible to `JSON.stringify`, `Object.keys`, `for..in`, and JS array iteration, preserving seamless JS interop.
+- **Generic Functions**: Reified `TypeDescriptor` arguments (`__type_T`) are passed implicitly whenever a generic function inspects `meta[T]()` or constructs generic containers (`Array[T]`), ensuring even an empty `Array[User]` knows its exact element type `User` at runtime.
+
+### 7.2 `TypeInfo` Capabilities
+Querying `meta()` returns an immutable `TypeInfo` descriptor exposing:
+- **Type Identity**: `name: string`, `module: string`, `kind: TypeKind` (`Primitive | Struct | Record | Enum | Tuple | Array | Function | Union | Interface`), and generic `type_args: Array[TypeInfo]`.
+- **Fields**: `fields: Array[FieldInfo]` where each entry exposes `name: string`, `type_info: TypeInfo`, and `mutable: boolean`.
+- **Variants (for Enums)**: `variants: Array[VariantInfo]` with variant tag name and payload descriptors.
+- **Constructors**: `constructors: Array[ConstructorInfo]` exposing constructor name, parameter names/types, and a **type-checked dynamic invoker**:
+  ```spl
+  ctor.construct(args: Array[Object]) -> Result[Object, ConstructError]
+  ```
+  `construct` validates every argument against the constructor's runtime `TypeDescriptor`s before allocating the value, keeping dynamic reflection 100% sound.
+
+---
+
+## 8. TypeScript / JavaScript Interop & Standard Library
+
+### 8.1 FFI Boundary (`FromJs` & `ToJs`)
+
+All data crossing between untyped JS/TS and SPL passes through the `FromJs` and `ToJs` traits (written as constraint `T: FromJs` / `T: ToJs`):
+
+```spl
+trait FromJs {
+  fn from_js(value: JsValue) -> Result[Self, FfiError];
+}
+
+trait ToJs {
+  fn to_js(self) -> JsValue;
 }
 ```
 
-### 5.3 Static Capability Verification and Manifest
-1. Every effect call in SPL MUST reference a profile, root, JS tool, or MCP tool present in the Signature Catalog. Unknown identifiers are compile-time errors (`E_UNKNOWN_CAPABILITY`).
-2. `fs.<op>` calls with a constant root string are statically verified against `fs_roots[root].permissions`; dynamic root strings (if allowed) are checked at runtime. (RECOMMENDED: require `fs` root and `shell` profile and `model` profile arguments to be string literals so static capability analysis is exact—**normative in v5**: profile/root arguments to `model.ask`, `model.decide`, `shell.run`, and `fs.*` MUST be string literals.)
-3. Arguments and return types of `shell.run`, `tool.<name>`, and `mcp.<server>.<tool>` are statically type-checked against the catalog's `params_schema` and `result_schema`.
-4. The compiler embeds `CATALOG <catalog_sha256>` and a sorted `CAPS` manifest listing every exact capability referenced by the bytecode (e.g., `model:default`, `decision:classifier_default`, `fs:workspace:read`, `shell:git_status`, `web:search`, `tool:parse_invoice`, `mcp:github.get_issue`). At load time, the host MUST verify that the runtime environment authorizes every entry in `CAPS`.
+- **Runtime Validation**: `FromJs[T]` recursively validates the runtime JS shape, rejects `undefined` (unless explicitly mapped), rejects `NaN`/`±Infinity` for `number`, verifies nominal/structural fields, and attaches `[SPL_META]` descriptors.
+- **FFI Aliasing Protection (Cycle-Safe Deep Cloning)**: To prevent external JS from mutating an SPL-validated `Array[T]` or `struct` after crossing the boundary, `FromJs[T]` and `ToJs[T]` perform **iterative, memoized deep-cloning** (tracking visited references via `Map`/`WeakMap`) for mutable containers. Cyclic object graphs are preserved safely without stack overflow.
+- **Zero-Copy External Handles (`JsRef[T]`)**: When zero-copy interop with a stateful JS object (e.g., DOM node, stream, DB client) is required, code uses an opaque `JsRef[T]` handle whose operations execute through FFI-marked (`ffi` / `ffi_async`) bindings with boundary validation on inputs/outputs.
+- **Exported Function Wrappers**: Every SPL `pub fn` exported for direct JS/TS consumption compiles with a generated FFI entry wrapper that validates incoming JS arguments via `FromJs` (throwing a typed `SplFfiError` to JS on contract violation) and converts return values via `ToJs`. Internal SPL-to-SPL calls bypass the wrapper directly.
+- **JS Exceptions**: Calling an external JS function that throws is caught at the FFI boundary and surfaced to SPL as `Result::Err(FfiError)` (never escaping as an untyped JS exception into SPL core).
+
+### 8.2 Standard Library Shims
+
+The SPL standard library is implemented as thin, effect-annotated, type-safe shims over native JS/TS APIs:
+- **Pure / Core**: `std::array`, `std::string`, `std::math` (finite-checked), `std::map` (over JS `Map`, invariant values, `get -> Option[V]`), `std::set` (over JS `Set`, invariant elements), `std::json` (strict finite JSON parse/stringify -> `Result`), `std::reflect`.
+- **Effectful**: `std::fs` (`fs`), `std::net` (`net`), `std::proc` (`proc`), `std::env` (`env`), `std::clock` (`clock`), `std::rand` (`rand`), `std::io` (`io`).
 
 ---
 
-## 6. Effect Namespaces and Contracts
+## 9. Soundness Invariants & Corner-Case Verification Matrix
 
-Every effect invocation:
-1. Evaluates all arguments left-to-right.
-2. Checks logical effect budgets (`max_effects_total`, per-namespace limit).
-3. Serializes canonical `(kind, target, args)`.
-4. In **replay mode**, matches against the next effect log entry (trapping with `REPLAY_DIVERGENCE` on any mismatch) and returns the recorded normalized outcome.
-5. In **live mode**, dispatches to the host adapter, runtime-validates the returned value against the expected static SPL type, records the normalized outcome to the append-only effect log, and returns the value (or raises a catchable `Error`).
+Every potential soundness hazard identified during specification review is mitigated by a normative rule:
 
-### 6.1 Model Leaves
-
-#### `model.decide` (Decision API)
-```spl
-// Closed-set decision (returns "yes" | "no", or ("approve" | "reject" | "escalate")? when min_confidence is set)
-model.decide("classifier_default", prompt, ["yes", "no"])
-model.decide("classifier_default", prompt, ["approve", "reject", "escalate"], { min_confidence: 0.85 })
-```
-- **Signature:**
-  - `profile`: string literal referencing `catalog.decisions`.
-  - `prompt`: `string`.
-  - `options`: non-empty list literal of `>= 2` distinct string literals (`"a"`, `"b"`, ...), determining the static union type `U = "a" | "b" | ...`.
-  - `opts` (optional 4th argument): record literal `{ min_confidence?: float, system?: string, context?: json }`.
-- **Static return type:**
-  - Without `min_confidence`: `U`.
-  - With `min_confidence`: `U?` (returns `null` if the winning option's normalized probability is `< min_confidence`).
-- **Host Decision API semantics:**
-  - Backed by a pluggable host Decision API adapter.
-  - Reference adapter (`openai_logprobs`): maps each option to a canonical single-token or prefix-unambiguous label, queries OpenAI with `logprobs` enabled, extracts log-probabilities across the candidate options, applies softmax normalization so `sum(scores) == 1.0`, and selects the argmax (breaking exact ties deterministically by option list index).
-  - If `min_confidence` is out of `[0.0, 1.0]` at runtime, raises `Error { code: "INVALID_ARGUMENT", ... }`.
-  - **Trace record:** The effect log MUST record `decision_scores: map<string, float>` (full normalized probability vector over all options) and `confidence: float` alongside `choice: string | null`.
-
-#### `model.ask<T>` (Generation / Structured Extraction)
-```spl
-let summary: string = model.ask<string>("default", `Summarize: ${doc}`);
-let parsed: Invoice = model.ask<Invoice>("default", "Extract invoice fields", { input: raw_text });
-```
-- **Signature:**
-  - Type parameter `<T>`: any valid SPL type supported by strict JSON Schema (or `string` for plain text).
-  - `profile`: string literal referencing `catalog.models`.
-  - `prompt`: `string`.
-  - `opts` (optional 3rd argument): `{ system?: string, input?: json }`.
-- **Execution:** Calls OpenAI Responses API with explicit `model`, `max_output_tokens`, `temperature`, and `text.format` (`text` for `string`, strict `json_schema` for all other `T`).
-- **Boundary validation:** Runtime MUST parse and validate the response against `T` (including finite floats, int64 bounds, no extra keys). On failure, raises catchable `Error { code: "MODEL_SCHEMA_ERROR", retryable: true, ... }`.
-
-### 6.2 Web Search and Fetch
-
-#### `web.search`
-```spl
-web.search(query: string, opts?: { max_results?: int, domain?: string }) -> list<WebSearchResult>
-```
-Where:
-```spl
-type WebSearchResult = {
-  title: string,
-  url: string,
-  snippet: string
-};
-```
-- Enforces `catalog.web.search.enabled` and caps `max_results` at `max_results_cap`.
-- In the normative Rust VM (`spl-vm`, see [VM-SPEC.md](VM-SPEC.md) §6.2), `web.search` is backed natively by the OpenAI Responses API `web_search` tool and normalized into `list<WebSearchResult>`.
-
-#### `web.fetch`
-```spl
-web.fetch(url: string, opts?: {
-  method?: "GET" | "HEAD" | "POST",
-  headers?: map<string, string>,
-  body?: string
-}) -> WebFetchResponse
-```
-Where:
-```spl
-type WebFetchResponse = {
-  status: int,
-  url: string,
-  content_type: string,
-  headers: map<string, string>,
-  body: string,
-  truncated: bool
-};
-```
-- Enforces `allowed_methods`, `allowed_domains`/`denied_domains`, `block_private_ips` (SSRF protection including DNS resolution, DNS-pinning against rebinding, and redirect target re-validation), `max_redirects`, and `max_response_bytes`.
-- Response header keys are normalized to lowercase and sorted canonically.
-- Policy violation raises catchable `Error { code: "POLICY_DENIED", retryable: false, ... }`.
-
-### 6.3 Virtual-Root File I/O (`fs.*`)
-All `fs.*` operations take a string-literal `root` referencing `catalog.fs_roots` and a relative `path: string`:
-- `fs.read(root, path) -> string`
-- `fs.write(root, path, content: string) -> null`
-- `fs.append(root, path, content: string) -> null`
-- `fs.exists(root, path) -> bool`
-- `fs.list(root, path) -> list<string>` (entries sorted lexicographically by Unicode code point)
-- `fs.stat(root, path) -> { exists: bool, is_file: bool, is_dir: bool, size_bytes: int }`
-
-**Path safety rules (normative):**
-- `path` MUST use `/` separators, MUST NOT start with `/`, MUST NOT contain `..` segments, empty segments (`a//b`), null bytes (`\0`), backslashes (`\`), colons (`:`, blocking drive prefixes and NTFS Alternate Data Streams), or Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, case-insensitive).
-- The VM MUST use capability-based handle-relative I/O (or equivalent TOCTOU-safe symlink/junction resolution, see [VM-SPEC.md](VM-SPEC.md) §6.3) verifying the target remains strictly inside the mounted root directory. Violations raise `Error { code: "POLICY_DENIED", retryable: false, ... }`.
-- Reads/writes exceeding `max_file_bytes` raise `Error { code: "FS_LIMIT_EXCEEDED", retryable: false, ... }`.
-
-### 6.4 Shell Profiles (`shell.run`)
-```spl
-shell.run(profile, args_record) -> ShellResult
-```
-Where:
-```spl
-type ShellResult = {
-  exit_code: int,
-  stdout: string,
-  stderr: string,
-  truncated: bool
-};
-```
-- `profile` MUST be a string literal referencing `catalog.shell_profiles`.
-- `args_record` MUST match the profile's `params_schema`.
-- **No shell interpolation:** The VM MUST spawn `executable` directly via `execFile`/`posix_spawn`/direct OS exec with an explicit `argv` array constructed from `base_argv` + substituted `argv_template` slots, clearing the environment to `env_allowlist` only. Invoking `/bin/sh -c`, `cmd.exe /c`, or PowerShell string evaluation is FORBIDDEN.
-- Non-zero `exit_code` is returned as normal data in `ShellResult` (NOT an exception), allowing SPL control flow to inspect it. Timeout (terminating the child process tree via Unix process group or Windows Job Object), spawn failure, or missing executable raises catchable `Error { code: "SHELL_ERROR", ... }`.
-
-### 6.5 External Tools (`tool.*`) and Standard MCP Tools (`mcp.*`)
-- **External / JS Tools:** `tool.<name>(args_record) -> ResultType`
-  - Statically typed via `catalog.js_tools[name]`.
-  - In `spl-vm` ([VM-SPEC.md](VM-SPEC.md) §6.6), invoked via a lazy-spawned external worker process speaking newline-delimited JSON-RPC 2.0 over stdio (e.g., a Node.js worker shim for `js_tools.mjs` or a custom executable), enforcing `timeout_ms` and validating the returned value against `result_schema`.
-- **MCP Tools:** `mcp.<server>.<tool>(args_record) -> ResultType`
-  - Statically typed via `catalog.mcp_tools[server][tool]`.
-  - In `spl-vm` ([VM-SPEC.md](VM-SPEC.md) §6.5), invoked via a standards-compliant MCP 2025 client supporting **stdio** and **Streamable HTTP** transports (lazy connect, static `${ENV_VAR}` header auth, `MCP-Protocol-Version`, `Mcp-Session-Id`, SSE/JSON response handling, `tools/call`), validating the extracted payload against `result_schema`.
-- Tool failures or schema mismatches raise catchable `Error { code: "TOOL_ERROR" | "TOOL_SCHEMA_ERROR", ... }`.
-
----
-
-## 7. Durable State and Replay Model
-
-### 7.1 Transactional Durable State (`state`)
-1. Module-level `state name: T = init_expr;` declarations define persistent typed state variables.
-2. `init_expr` MUST be a pure expression (no effect calls, no references to `input` or other `state` variables) evaluated only when `name` is absent from the host's persisted store.
-3. At run start, the host loads the **initial state snapshot** (validating all existing values against their declared types, or evaluating `init_expr` for missing keys) and records it in the run envelope.
-4. During execution, `LOAD_STATE` and `STORE_STATE` read and write an in-VM staged copy of the state table.
-5. **Atomic commit:**
-   - If `fn main` returns normally, the VM emits `final_state` and the host commits it atomically.
-   - If the VM halts via any trap (`LIMIT_EXCEEDED`, `UNHANDLED_ERROR`, `NUM_OVERFLOW`, `REPLAY_DIVERGENCE`, etc.), staged state changes MUST be discarded (rolled back).
-
-### 7.2 Append-Only Effect Log and Mid-Run Recovery
-1. Every completed effect call is assigned a monotonically increasing 0-based `seq` integer and appended durably to the run's effect log before the VM resumes execution.
-2. **Crash recovery / Replay:** If a host process crashes mid-run, the host restarts the VM with the identical `(bytecode, inputs, initial_state, limits)` and supplies the persisted effect log.
-3. While `next_seq < effect_log.length`:
-   - The VM computes `(kind, target, canonical_args)` for the effect instruction.
-   - It compares `(seq, kind, target, canonical_args)` byte-for-byte against `effect_log[next_seq]`.
-   - On any difference, the VM MUST immediately trap with `REPLAY_DIVERGENCE` (uncatchable).
-   - On exact match, the VM injects the recorded normalized `outcome` without performing live I/O.
-4. Once `next_seq == effect_log.length`:
-   - In **recovery mode**, the VM seamlessly transitions to live effect execution.
-   - In **strict replay mode** (for auditing/testing), emitting any additional effect traps with `REPLAY_DIVERGENCE`.
-
----
-
-## 8. Canonical Textual Stack Bytecode (`SPLB 6`)
-
-> See [VM-SPEC.md](VM-SPEC.md) §§2–3 for the full load-time static bytecode verifier specification and error codes.
-
-The compiled artifact is a **canonical UTF-8 text file** (`.splb`, no BOM) with `\n` (LF) line endings, no trailing whitespace on any line, and a single trailing `\n`.
-
-### 8.1 File Layout
-
-Sections MUST appear in this exact order:
-
-```text
-SPLB 6
-CATALOG <64-char lowercase hex sha256>
-CAPS <canonical JSON array of sorted capability strings>
-INPUTS
-  <name> <t_idx> <const_idx_or_NONE>
-STATE
-  <name> <t_idx> <const_idx_or_fn_ref>
-CONSTS
-  c0 <kind> <canonical_literal>
-  c1 <kind> <canonical_literal>
-TYPES
-  t0 <canonical_type_expr>
-SCHEMAS
-  s0 <canonical JSON schema>
-FN <name> (<param_t_idxs>) -> <ret_t_idx> locals=[<local_t_idxs>]
-  0000: <OPCODE> [operands...]
-  0001: <OPCODE> [operands...]
-END
-```
-
-**Canonicalization Rules:**
-- `INPUTS` and `STATE` are listed in declaration order from the AST. `STATE` entries reference either a constant `c<idx>` or a pure zero-argument initializer function `fn:<init_name>`.
-- `CONSTS` are deduplicated and assigned sequential IDs `c0, c1, ...` strictly in order of first encounter during a deterministic left-to-right pre-order AST compilation pass.
-  - Kinds: `I` (base-10 `i64`), `F` (canonical finite `f64`), `S` (canonical JSON string literal), `J` (canonical JSON value).
-- `TYPES` are deduplicated canonical SPL type strings assigned `t0, t1, ...` in order of first encounter, enabling source-free static load-time verification in `spl-vm`.
-- `SCHEMAS` are deduplicated canonical JSON schemas assigned `s0, s1, ...` in order of first encounter.
-- `FN` blocks are emitted sorted lexicographically by function name, with `main` always emitted last.
-- Instruction addresses are 4-digit zero-padded decimal indices (`0000:`, `0001:`, ..., expanding to 5+ digits if `>= 10000`).
-- Local slots `0..arity-1` are function parameters in declaration order (matching `<param_t_idxs>`); remaining local slots are assigned sequentially in deterministic pre-order AST declaration order, with every slot's canonical type listed in `locals=[<local_t_idxs>]`.
-- Canonical type strings use zero extra spaces: `int`, `float`, `bool`, `string`, `null`, `json`, `void`, `Error`, `T?`, `list<T>`, `map<string,T>`, `{a:int,b:string}` (sorted keys), `("a"|"b")` (sorted literals).
-
-### 8.2 Complete Opcode Table
-
-Every instruction operates on the VM operand stack (top of stack = right-hand operand for binary ops).
-
-| Category | Mnemonic | Operands | Stack Effect | Semantics |
-|---|---|---|---|---|
-| **Constants & Stack** | `PUSH_CONST` | `c<idx>` | `-> v` | Push constant from pool |
-| | `PUSH_NULL` | — | `-> null` | Push `null` |
-| | `PUSH_TRUE` | — | `-> true` | Push `true` |
-| | `PUSH_FALSE` | — | `-> false` | Push `false` |
-| | `POP` | — | `v ->` | Discard top value |
-| | `DUP` | — | `v -> v, v` | Duplicate top value |
-| **Bindings** | `LOAD_LOCAL` | `<slot>` | `-> v` | Push local variable slot |
-| | `STORE_LOCAL` | `<slot>` | `v ->` | Store top value into local slot |
-| | `LOAD_INPUT` | `<idx>` | `-> v` | Push input value by index |
-| | `LOAD_STATE` | `<idx>` | `-> v` | Push staged durable state value |
-| | `STORE_STATE` | `<idx>` | `v ->` | Update staged durable state value |
-| **Int Math** | `IADD` `ISUB` `IMUL` `IDIV` `IMOD` | — | `a, b -> r` | Checked 64-bit signed integer arithmetic |
-| | `INEG` | — | `a -> r` | Checked 64-bit negation |
-| **Bitwise** | `BIT_AND` `BIT_OR` `BIT_XOR` | — | `a, b -> r` | 64-bit bitwise op |
-| | `BIT_NOT` | — | `a -> r` | 64-bit bitwise NOT |
-| | `SHL` `SHR` `USHR` | — | `a, n -> r` | Checked shift (`n` in `0..63`) |
-| **Float Math** | `FADD` `FSUB` `FMUL` `FDIV` | — | `a, b -> r` | Finite f64 arithmetic (`-0.0 -> 0.0`) |
-| | `FNEG` | — | `a -> r` | Finite f64 negation (`-0.0 -> 0.0`) |
-| **Compare & Logic** | `EQ` `NEQ` | — | `a, b -> bool` | Deep structural equality |
-| | `ILT` `ILE` `IGT` `IGE` | — | `a, b -> bool` | Signed int64 comparison |
-| | `FLT` `FLE` `FGT` `FGE` | — | `a, b -> bool` | Finite f64 comparison |
-| | `SLT` `SLE` `SGT` `SGE` | — | `a, b -> bool` | Unicode code-point string comparison |
-| | `NOT` | — | `a -> bool` | Boolean negation |
-| | `IS_NULL` | — | `a -> bool` | Push `a == null` |
-| **Casts & Strings** | `CAST_I2F` | — | `int -> float` | Explicit `int as float` |
-| | `CAST_F2I` | — | `float -> int` | Explicit `float as int` (checked) |
-| | `CAST_JSON` | `s<idx> t<type>` | `json -> T` | Runtime-validate `json` against schema `s<idx>` & type `t<type>` (raises catchable `CAST_ERROR`) |
-| | `STR_CONCAT` | `<n>` | `s1..sn -> s` | Concatenate `n` strings |
-| | `FMT_VAL` | — | `v -> string` | Canonical string formatting for template interpolation |
-| **Containers** | `MAKE_LIST` | `<n> t<list>` | `v1..vn -> list` | Construct typed list of `n` items |
-| | `MAKE_REC` | `<n> t<rec>` | `k1,v1..kn,vn -> rec` | Construct typed record (compiler emits keys in sorted order) |
-| | `MAKE_MAP` | `<n> t<map>` | `k1,v1..kn,vn -> map` | Construct typed map (VM inserts in canonical sorted key order) |
-| | `GET_FIELD` | `c<key>` | `rec -> v` | Read record field |
-| | `GET_FIELD_OPT` | `c<key>` | `rec? -> v?` | If `null`, push `null`; else read field |
-| | `SET_FIELD` | `c<key>` | `rec, v -> rec'` | Value-semantic record field update |
-| | `GET_INDEX` | — | `col, idx -> v` | Index `list`, `string`, or `map` (traps on OOB; `map` missing key raises catchable `KEY_NOT_FOUND` or use `map.get`) |
-| | `GET_INDEX_OPT` | — | `col?, idx -> v?` | Safe optional index (`null` propagates) |
-| | `SET_INDEX` | — | `col, idx, v -> col'` | Value-semantic list/map index update |
-| | `LIST_LEN` | — | `list -> int` | Push list length (used for `for` loop lowering) |
-| **Control Flow** | `JMP` | `<pc>` | — | Unconditional jump |
-| | `JMP_IF_FALSE` | `<pc>` | `bool ->` | Jump if top is `false` |
-| | `JMP_IF_TRUE` | `<pc>` | `bool ->` | Jump if top is `true` |
-| | `JMP_IF_NULL` | `<pc>` | `v -> v` | Peek top; jump if `null` (does NOT pop, for `??` / `?.`) |
-| | `JMP_IF_NOT_NULL` | `<pc>` | `v -> v` | Peek top; jump if non-null (does NOT pop) |
-| | `CALL_FN` | `<name> <arity>` | `a1..an -> r` | Call top-level SPL function |
-| | `CALL_BUILTIN` | `<id> <arity>` | `a1..an -> r` | Call pure deterministic built-in |
-| | `RET` | — | `v ->` | Return top value to caller frame |
-| **Exceptions** | `TRY_PUSH` | `<catch_pc>` | — | Push exception handler frame `(catch_pc, stack_depth)` |
-| | `TRY_POP` | — | — | Pop innermost exception handler frame |
-| **Effects** | `EFF_ASK` | `c<prof> s<idx> t<ret> <has_opts>` | `prompt, [opts] -> T` | Invoke `model.ask<T>` |
-| | `EFF_DECIDE` | `c<prof> c<opts_list> t<ret> <has_cfg>` | `prompt, [cfg] -> U \| U?` | Invoke `model.decide` |
-| | `EFF_WEB_SEARCH` | `<has_opts>` | `query, [opts] -> list` | Invoke `web.search` |
-| | `EFF_WEB_FETCH` | `<has_opts>` | `url, [opts] -> rec` | Invoke `web.fetch` |
-| | `EFF_FS` | `<op> c<root>` | `path, [content] -> r` | Invoke `fs.<op>` |
-| | `EFF_SHELL` | `c<prof> s<res_idx>` | `args -> ShellResult` | Invoke `shell.run` |
-| | `EFF_JS_TOOL` | `c<name> s<res_idx> t<ret>` | `args -> T` | Invoke `tool.<name>` |
-| | `EFF_MCP_TOOL` | `c<srv> c<tool> s<res_idx> t<ret>` | `args -> T` | Invoke `mcp.<srv>.<tool>` |
-
-When a recoverable `Error` is raised:
-- If an active `TRY` handler exists in the current or any enclosing call frame, the VM unwinds call frames and operand stack to the handler's saved depth, pushes the `Error` record onto the operand stack, and jumps to `catch_pc` (where `STORE_LOCAL` binds `err`).
-- If no handler exists, the VM traps with `UNHANDLED_ERROR`.
-
----
-
-## 9. VM Execution Semantics, Logical Limits, and Trace Format
-
-### 9.1 Evaluation Order
-All sub-expressions MUST be evaluated strictly left-to-right:
-- Binary operands: LHS before RHS (respecting short-circuiting for `&&`, `||`, `??`).
-- Function/effect arguments: argument 0, 1, ..., N-1.
-- List literals: element 0, 1, ..., N-1.
-- Record literals: entries evaluated in source order, then assembled into canonical sorted key order by `MAKE_REC`.
-
-### 9.2 Deterministic Logical Limits
-The host supplies a `Limits` object (all non-negative integers). All accounting MUST be deterministic and independent of wall-clock time or host GC:
-
-```json
-{
-  "max_steps": 100000,
-  "max_call_depth": 64,
-  "max_operand_stack": 1024,
-  "max_memory_bytes": 16777216,
-  "max_state_bytes": 1048576,
-  "max_effects_total": 64,
-  "max_effects_by_kind": {
-    "model.ask": 16,
-    "model.decide": 32,
-    "web.search": 8,
-    "web.fetch": 16,
-    "fs": 32,
-    "shell": 8,
-    "js_tool": 32,
-    "mcp_tool": 32
-  }
-}
-```
-
-- **Step accounting:** Every executed opcode increments `steps` by `1`. Variable-length operations (`STR_CONCAT`, `MAKE_LIST`, `MAKE_MAP`, `MAKE_REC`, `CALL_BUILTIN`, `EQ`/`NEQ` deep comparisons) additionally charge `1` step per 64 elements/code-points processed.
-- **Logical memory accounting:** Deterministic size formula:
-  - `null`, `bool`, `int`, `float`: `8` bytes
-  - `string`: `16 + utf8_byte_length` bytes
-  - `list<T>`: `24 + sum(size(item))` bytes
-  - `record` / `map`: `24 + sum(size(key) + size(val))` bytes
-- Exceeding any limit traps immediately with `LIMIT_EXCEEDED` (uncatchable) before executing the offending instruction.
-
-### 9.3 Normative Logical Trace Schema
-Every VM run produces a canonical trace document:
-
-```json
-{
-  "spec_version": "6",
-  "bytecode_sha256": "<hex>",
-  "catalog_sha256": "<hex>",
-  "inputs": { "...": "..." },
-  "initial_state": { "...": "..." },
-  "limits": { "...": "..." },
-  "effects": [
-    {
-      "seq": 0,
-      "kind": "model.decide",
-      "target": "classifier_default",
-      "args": {
-        "options": ["approve", "reject"],
-        "prompt": "Approve refund of $12?",
-        "min_confidence": 0.8
-      },
-      "outcome": {
-        "status": "ok",
-        "value": "approve",
-        "decision_scores": {
-          "approve": 0.9412,
-          "reject": 0.0588
-        },
-        "confidence": 0.9412
-      },
-      "non_normative_meta": {
-        "provider_request_id": "req_...",
-        "latency_ms": 214,
-        "usage": { "input_tokens": 38, "output_tokens": 1 }
-      }
-    }
-  ],
-  "result": {
-    "status": "ok",
-    "value": "approved",
-    "final_state": { "processed_count": 1 },
-    "metrics": {
-      "steps": 47,
-      "peak_call_depth": 1,
-      "peak_operand_stack": 4,
-      "peak_memory_bytes": 512,
-      "effects_count": 1
-    }
-  }
-}
-```
-
-- **Normative trace equality:** Two traces are equivalent iff they are byte-identical in canonical JSON after stripping every `non_normative_meta` field.
-- On trap, `result` has `"status": "trap"`, `"trap_code"`, `"trap_message"`, `"trap_pc"`, `"trap_fn"`, and `"final_state": null` (state rolled back).
-
----
-
-## 10. End-to-End Example
-
-### 10.1 SPL v5 Source
-```spl
-type Ticket = { id: int, text: string };
-input ticket: Ticket;
-state approved_count: int = 0;
-
-fn main() -> string {
-  let verdict = model.decide(
-    "classifier_default",
-    `Classify refund ticket #${ticket.id}: ${ticket.text}`,
-    ["approve", "reject"],
-    { min_confidence: 0.8 }
-  );
-
-  if (verdict == null) {
-    return "manual_review";
-  }
-
-  switch (verdict) {
-    case "approve": {
-      approved_count = approved_count + 1;
-      return model.ask<string>("default", `Write brief approval reply for #${ticket.id}`);
-    }
-    case "reject": {
-      return "rejected";
-    }
-  }
-}
-```
-
-### 10.2 Corresponding Canonical Bytecode (`SPLB 6`)
-```text
-SPLB 6
-CATALOG e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-CAPS ["decision:classifier_default","model:default"]
-INPUTS
-  ticket t0 NONE
-STATE
-  approved_count t1 c0
-CONSTS
-  c0 I 0
-  c1 S "classifier_default"
-  c2 S "Classify refund ticket #"
-  c3 S "id"
-  c4 S ": "
-  c5 S "text"
-  c6 J ["approve","reject"]
-  c7 S "min_confidence"
-  c8 F 0.8
-  c9 S "manual_review"
-  c10 S "approve"
-  c11 I 1
-  c12 S "default"
-  c13 S "Write brief approval reply for #"
-  c14 S "rejected"
-TYPES
-  t0 {id:int,text:string}
-  t1 int
-  t2 string
-  t3 ("approve"|"reject")?
-  t4 {min_confidence:float}
-SCHEMAS
-  s0 {"type":"string"}
-FN main () -> t2 locals=[t3]
-  0000: PUSH_CONST c2
-  0001: LOAD_INPUT 0
-  0002: GET_FIELD c3
-  0003: FMT_VAL
-  0004: PUSH_CONST c4
-  0005: LOAD_INPUT 0
-  0006: GET_FIELD c5
-  0007: FMT_VAL
-  0008: STR_CONCAT 4
-  0009: PUSH_CONST c7
-  0010: PUSH_CONST c8
-  0011: MAKE_REC 1 t4
-  0012: EFF_DECIDE c1 c6 t3 1
-  0013: STORE_LOCAL 0
-  0014: LOAD_LOCAL 0
-  0015: IS_NULL
-  0016: JMP_IF_FALSE 0019
-  0017: PUSH_CONST c9
-  0018: RET
-  0019: LOAD_LOCAL 0
-  0020: PUSH_CONST c10
-  0021: EQ
-  0022: JMP_IF_FALSE 0034
-  0023: LOAD_STATE 0
-  0024: PUSH_CONST c11
-  0025: IADD
-  0026: STORE_STATE 0
-  0027: PUSH_CONST c13
-  0028: LOAD_INPUT 0
-  0029: GET_FIELD c3
-  0030: FMT_VAL
-  0031: STR_CONCAT 2
-  0032: EFF_ASK c12 s0 t2 0
-  0033: RET
-  0034: PUSH_CONST c14
-  0035: RET
-END
-```
-
----
-
-## 11. Frontend and Runtime Conformance
-
-Conforming SPL v5 frontend (`src/`, TypeScript) and normative VM runtime (`./vm`, Rust `spl-vm` per [VM-SPEC.md](VM-SPEC.md)) implementations MUST satisfy:
-
-1. **Explicit model & HTTP configuration:** Every OpenAI call (Lark CFG translation via `openai` SDK in the frontend; `model.ask`, `model.decide`, and `web.search` via the Rust HTTP client in `spl-vm`) MUST explicitly pass `model`, `temperature` (when configured), `max_output_tokens`, `store: false` (unless overridden by host profile), and explicit timeout/retry policy from the catalog profile. Relying on implicit SDK/client defaults is non-conforming.
-2. **Exact integer arithmetic:** All `int` values MUST use signed 64-bit checked arithmetic (`i64` in Rust; `BigInt` clamped to `[-2n**63n, 2n**63n - 1n]` in TypeScript) rather than IEEE-754 `number`.
-3. **Code-point strings:** `len(s)` and `s[i]` / `str.slice` MUST operate on Unicode scalar values (`str::chars()` in Rust; `[...s]` in TypeScript), NOT UTF-8 byte offsets or UTF-16 code units.
-4. **Canonical JSON:** Implementations MUST provide a dedicated canonical JSON serializer/parser with sorted Unicode code-point keys and ECMAScript shortest round-trip float formatting (`ryu-js` or equivalent in Rust).
-5. **Mandatory Static Bytecode Verification (`SPLB 6`):** Before executing instruction `0000`, `spl-vm` MUST verify `SPLB 6` structure, `CATALOG` SHA-256, bijective `CAPS` authorization, and CFG/stack/type soundness per [VM-SPEC.md](VM-SPEC.md) §3 (rejecting `SPLB 5` with `VERIFY_UNSUPPORTED_VERSION`).
-6. **Required Conformance Test Suites:**
-   - **Grammar & Parser:** Positive/negative Lark CFG conformance and precedence tests.
-   - **Type & Catalog Checker:** Exhaustive checks for strict `int`/`float`, nullability narrowing, recursive type rejection, schema strictness, and unknown/unauthorized capabilities.
-   - **Canonical Bytecode (`SPLB 6`) Golden & Verifier Tests:** Byte-for-byte identity across repeated compilations and catalog key orderings, plus adversarial bytecode verification failure tests in `spl-vm`.
-   - **VM Determinism & Traps:** Checked overflow, finite floats, shift bounds, value semantics isolation, logical limit traps, and `try`/`catch` unwinding.
-   - **Durable State & Replay:** Atomic commit/rollback on trap, crash recovery mid-run via WAL, and mandatory `REPLAY_DIVERGENCE` trap on mutated effect args or order.
-   - **Effect Boundary Security:** Capability-based FS traversal / symlink / junction / Windows ADS / reserved-name rejection on `fs.*`, SSRF / DNS-pinning / domain denial on `web.fetch`, no-shell-interpolation and timeout process-tree kill on `shell.run`, standard MCP 2025 stdio & Streamable HTTP conformance, external JSON-RPC `tool.*` worker isolation, and invalid-JSON/schema rejection on `model.ask`, `tool.*`, and `mcp.*`.
+| Corner Case / Paradox | Hazard if Unresolved | Normative Mitigation in SPL v6 |
+| --- | --- | --- |
+| Mutable `Array` covariance | `Array[number]` aliased as `Array[Object]` accepts `"str"` | `Array[T]` is strictly invariant (§2.5) |
+| Mutable field covariance | `{ a: number }` widened to `{ a: Object }`, written `"str"` | Mutable fields are write-invariant (`in/out` polarity); read-only uses stay covariant (§2.5) |
+| Width subtyping + field mutation | Deleting/overwriting hidden fields through narrower view | Object shapes are closed after construction (§2.4) |
+| HM `let`-polymorphism + mutation | `let xs = []; xs.push(1); let s: string = xs[0]` | Value Restriction on mutable allocations (§2.5) |
+| Subtyping vs. Monomorphization | Cannot monomorphize `Array[Object]` or `number \| string` | Uniform runtime dispatch (dictionaries/vtables/reified descriptors) (§2.1, §3.1) |
+| Binary traits on unions | `(number \| string) + (number \| string)` mixes `1 + "a"` | Binary traits require matching concrete types; narrow unions first (§3.1) |
+| Overlapping ADT payloads | `Result[string, string]` collapses if untagged | ADTs are nominally tagged variants, distinct from structural `A \| B` (§2.2) |
+| Nested-null indexing ambiguity | `arr[i] -> T \| null` cannot distinguish OOB vs `null` element | `arr[i]` returns `Option[T]` (`Some(null)` vs `None`) (§6) |
+| `NaN` / `Infinity` in JS `number` | `NaN == NaN` is `false`, breaking `Eq` & `Ord` | `number` is strictly finite; `-0` normalized; non-finite ops trap or use `checked_*` (§2.2, §6) |
+| Short-circuiting `and`/`or` | Eager trait method evaluates RHS and breaks narrowing | `and`/`or` are built-in short-circuiting boolean control flow (§3.3) |
+| Inconsistent `!=` or `<`/`>` overrides | User defines `a == b` and `a != b` both `true` | `!=` derives from `Eq::eq`; `<,<=,>,>=` derive from `Ord::cmp` (§3.3) |
+| JS mutating FFI-shared arrays | JS pushes `"evil"` into validated `Array[number]` | Cycle-safe deep clone on `FromJs`/`ToJs`; opaque `JsRef[T]` for zero-copy handles (§8.1) |
+| Cyclic mutable graphs on FFI clone | Infinite recursion / stack overflow | Iterative memoized graph cloning (`Map`/`WeakMap`) (§8.1) |
+| Untrusted JS calling exported SPL fn | JS passes `undefined` to `pub fn f(n: number)` | Compiler-generated FFI validation wrapper on exported JS entry points (§8.1) |
+| Effect-polymorphic HOF + JS `async` | Sync `map` forced to return `Promise`, or async callback unawaited | Dual sync/`$async` companion lowering for effect-polymorphic HOFs (§5.2) |
+| Reflection on empty generic `Array[T]` | Raw JS `[]` erases `T` | Non-enumerable `[SPL_META]` Symbol + reified `TypeDescriptor` params (§7.1) |
+| Match guards breaking exhaustiveness | Guarded arm treated as covering variant when guard is `false` | Guards are excluded from exhaustiveness coverage (§4.4) |
+| Infinite recursive type unfolding | Biunification diverges on cyclic aliases | Isorecursive nominal types; unguarded cyclic aliases rejected (§2.5) |

@@ -1,0 +1,41 @@
+// Paddle Bounce Arcade — Core Nominal Types, ADTs & Traits
+// Authored following skills/spl-lang/SKILL.md
+
+module types;
+
+pub struct GameState {
+  ball_x: number,
+  ball_y: number,
+  ball_vx: number,
+  ball_vy: number,
+  paddle_x: number,
+  paddle_w: number,
+  board_w: number,
+  board_h: number,
+  score: number,
+  lives: number,
+  ticks: number,
+}
+
+pub enum InputDir {
+  Left,
+  Stay,
+  Right,
+}
+
+pub enum TickOutcome {
+  Playing,
+  Scored(number),
+  MissedLife,
+  GameOver,
+}
+
+pub trait Describable {
+  fn status_line(self) -> string;
+}
+
+impl Describable for GameState {
+  fn status_line(self) -> string {
+    `ticks=${self.ticks.to[string]()} score=${self.score.to[string]()} lives=${self.lives.to[string]()} ball=(${self.ball_x.to[string]()},${self.ball_y.to[string]()}) paddle=${self.paddle_x.to[string]()}`
+  }
+}

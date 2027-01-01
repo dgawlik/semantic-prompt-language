@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SPL v6 Paddle Bounce (Compiled via JS to WebAssembly)</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      background: #0d1117;
+      color: #e6edf3;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    h1 { margin: 0; font-size: 1.25rem; color: #58a6ff; }
+    .hud {
+      display: flex;
+      gap: 24px;
+      font-size: 0.95rem;
+      background: #161b22;
+      padding: 8px 18px;
+      border-radius: 8px;
+      border: 1px solid #30363d;
+    }
+    canvas {
+      background: #010409;
+      border: 2px solid #30363d;
+      border-radius: 10px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+    }
+    .hint { color: #8b949e; font-size: 0.85rem; }
+    button {
+      background: #238636;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 6px 14px;
+      font: inherit;
+      cursor: pointer;
+    }
+    button:hover { background: #2ea043; }
+  </style>
+</head>
+<body>
+  <h1>SPL v6 Paddle Bounce — Running on WebAssembly</h1>
+  <div class="hud">
+    <span>Score: <strong id="score">0</strong></span>
+    <span>Lives: <strong id="lives">3</strong></span>
+    <span>WASM Exports: <strong id="exports">-</strong></span>
+    <button id="restart">Restart</button>
+  </div>
+  <canvas id="board" width="480" height="320"></canvas>
+  <div class="hint">Controls: ← / → or A / D to move paddle · Compiled from <code>src/kernel.spl</code> → JS → <code>dist/game.wasm</code></div>
+
+  <script src="./dist/game.wasm.js"></script>
+  <script>
+    (async () => {
+    const canvas = document.getElementById("board");
+    const ctx = canvas.getContext("2d");
+    const scoreEl = document.getElementById("score");
+    const livesEl = document.getElementById("lives");
+    const exportsEl = document.getElementById("exports");
+
+    const CELL = 24;
+    const BOARD_W = 20;
+    const BOARD_H = 13;
+    const PADDLE_W = 4;
+
+    function decodeBase64(b64) {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    async function loadWasmBytes() {
+      if (window.location.protocol !== "file:") {
+        try {
+          const resp = await fetch("./dist/game.wasm");
+          if (resp.ok) return new Uint8Array(await resp.arrayBuffer());
+        } catch {
+          // fall through to bundled base64
+        }
+      }
+      if (typeof window.__SPL_GAME_WASM_BASE64__ === "string") {
+        return decodeBase64(window.__SPL_GAME_WASM_BASE64__);
+      }
+      throw new Error("Could not load dist/game.wasm. Run: node examples/wasm-game/scripts/build_wasm.mjs");
+    }
+
+    const bytes = await loadWasmBytes();
+    const { instance } = await WebAssembly.instantiate(bytes);
+    const wasm = instance.exports;
+    exportsEl.textContent = String(Object.keys(wasm).length);
+
+    let state = {};
+    const keys = { left: false, right: false };
+
+    function reset() {
+      state = { x: 10, y: 4, vx: 0.25, vy: 0.22, paddleX: 8, score: 0, lives: 3, over: false };
+      scoreEl.textContent = "0";
+      livesEl.textContent = "3";
+    }
+
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") keys.left = true;
+      if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") keys.right = true;
+    });
+    window.addEventListener("keyup", (e) => {
+      if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") keys.left = false;
+      if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") keys.right = false;
+    });
+    document.getElementById("restart").addEventListener("click", reset);
+
+    function tick() {
+      if (!state.over) {
+        const dir = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+        state.paddleX = wasm.move_paddle_x(state.paddleX, dir, 0.35, BOARD_W - PADDLE_W);
+
+        let nx = wasm.step_ball_x(state.x, state.vx);
+        let ny = wasm.step_ball_y(state.y, state.vy);
+        state.vx = wasm.bounce_wall_vx(nx, state.vx, BOARD_W);
+        state.vy = wasm.bounce_ceiling_vy(ny, state.vy);
+        state.x = Math.max(0, Math.min(BOARD_W - 1, nx));
+        state.y = Math.max(0, ny);
+
+        const hit = wasm.paddle_hit(state.x, state.y, state.paddleX, PADDLE_W, BOARD_H - 1.5);
+        if (hit === 1 && state.vy > 0) {
+          state.vy = -Math.abs(state.vy);
+          const deflect = wasm.compute_deflect_vx(state.x, state.paddleX, PADDLE_W, state.vx);
+          state.vx = deflect * 0.28;
+          state.score = wasm.next_score(state.score, 1);
+          scoreEl.textContent = String(state.score);
+        } else if (state.y >= BOARD_H) {
+          state.lives = wasm.next_lives(state.lives, 1);
+          livesEl.textContent = String(state.lives);
+          if (state.lives <= 0) {
+            state.over = true;
+          } else {
+            state.x = 10;
+            state.y = 4;
+            state.vx = 0.25;
+            state.vy = 0.22;
+          }
+        }
+      }
+
+      // Render frame
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#58a6ff";
+      ctx.fillRect(state.paddleX * CELL, (BOARD_H - 1) * CELL, PADDLE_W * CELL, 12);
+
+      ctx.fillStyle = "#f78166";
+      ctx.beginPath();
+      ctx.arc((state.x + 0.5) * CELL, state.y * CELL, 8, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (state.over) {
+        ctx.fillStyle = "rgba(1, 4, 9, 0.75)";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#f85149";
+        ctx.font = "bold 26px monospace";
+        ctx.textAlign = "center";
+        ctx.fillText("GAME OVER", canvas.width / 2, canvas.height / 2);
+      }
+
+      requestAnimationFrame(tick);
+    }
+
+    reset();
+    requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

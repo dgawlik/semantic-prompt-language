@@ -1,4 +1,0 @@
-Peform security review of files in src folder of workspace.
-Skip the file if you are not able to read it.
-List 3 most vulnerable files.
-Write report of findings to report.md in markdown.

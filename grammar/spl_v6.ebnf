@@ -1,0 +1,349 @@
+(* ============================================================================
+ * SPL v6 Formal Grammar (ISO/IEC 14977-style EBNF)
+ *
+ * Normative reference matching src/lexer.ts and src/parser.ts (SPEC.md v6).
+ *
+ * Notation:
+ *   =       definition
+ *   ,       concatenation
+ *   |       alternation
+ *   [ ... ] optional (0 or 1)
+ *   { ... } repetition (0 or more)
+ *   ( ... ) grouping
+ *   "..."   terminal literal
+ *   (* *)   comment / normative disambiguation note
+ * ============================================================================ *)
+
+(* ----------------------------------------------------------------------------
+ * 1. Program & Top-Level Declarations
+ * ---------------------------------------------------------------------------- *)
+
+program         = [ module_decl ] , { import_decl } , { top_decl } , EOF ;
+
+module_decl     = "module" , IDENT , ";" ;
+
+import_decl     = "import" , IDENT , { "::" , IDENT } ,
+                  [ "::" , "{" , ident_list , "}" ] ,
+                  [ "as" , IDENT ] , ";" ;
+
+ident_list      = IDENT , { "," , IDENT } , [ "," ] ;
+
+top_decl        = [ "pub" ] , ( struct_decl
+                              | enum_decl
+                              | trait_decl
+                              | effect_decl
+                              | type_alias_decl
+                              | extern_fn_decl
+                              | fn_decl )
+                | impl_decl
+                | test_decl ;
+
+(* ----------------------------------------------------------------------------
+ * 2. Nominal Types, Traits, Impls, Effects, Externs, Functions & Tests
+ * ---------------------------------------------------------------------------- *)
+
+type_param_list = "[" , [ type_param , { "," , type_param } , [ "," ] ] , "]" ;
+type_param      = IDENT , [ ":" , type_ref , { "+" , type_ref } ] ;
+
+type_ref        = IDENT , [ type_arg_list ] ;
+type_arg_list   = "[" , [ type_expr , { "," , type_expr } , [ "," ] ] , "]" ;
+
+struct_decl     = "struct" , IDENT , [ type_param_list ] , struct_fields ;
+struct_fields   = "{" , [ struct_field , { "," , struct_field } , [ "," ] ] , "}" ;
+struct_field    = IDENT , ":" , type_expr ;
+
+enum_decl       = "enum" , IDENT , [ type_param_list ] , "{" ,
+                  [ enum_variant , { "," , enum_variant } , [ "," ] ] , "}" ;
+
+enum_variant    = IDENT , [ "(" , [ type_expr , { "," , type_expr } , [ "," ] ] , ")"
+                          | struct_fields ] ;
+
+trait_decl      = "trait" , IDENT , [ type_param_list ] ,
+                  [ ":" , type_ref , { "+" , type_ref } ] ,
+                  "{" , { assoc_type_decl | trait_method_sig } , "}" ;
+
+assoc_type_decl = "type" , IDENT , ";" ;
+
+trait_method_sig = "fn" , IDENT , [ type_param_list ] ,
+                   typed_param_list_with_self , return_sig_required , ";" ;
+
+impl_decl       = "impl" , [ type_param_list ] ,
+                  [ type_ref , "for" ] , type_expr ,
+                  "{" , { assoc_type_bind | [ "pub" ] , method_fn_decl } , "}" ;
+
+assoc_type_bind = "type" , IDENT , "=" , type_expr , ";" ;
+
+effect_decl     = [ "async" ] , "effect" , IDENT , "{" , { effect_method_sig } , "}" ;
+effect_method_sig = "fn" , IDENT , [ type_param_list ] ,
+                    typed_param_list , return_sig_required , ";" ;
+
+type_alias_decl = "type" , IDENT , [ type_param_list ] , "=" , type_expr , ";" ;
+
+extern_fn_decl  = [ "async" ] , "extern" , [ "async" ] , "fn" , IDENT ,
+                  typed_param_list , "->" , type_expr , [ "=" , STRING ] , ";" ;
+
+fn_decl         = "fn" , IDENT , [ type_param_list ] ,
+                  param_list , [ return_sig ] , block_expr ;
+
+method_fn_decl  = "fn" , IDENT , [ type_param_list ] ,
+                  param_list_with_self , [ return_sig ] , block_expr ;
+
+test_decl       = "test" , STRING , block_expr ;
+
+(* Parameters & Return Signatures *)
+
+param_list                = "(" , [ param , { "," , param } , [ "," ] ] , ")" ;
+param_list_with_self      = "(" , [ "self" , [ "," , param , { "," , param } , [ "," ] ]
+                                  | param , { "," , param } , [ "," ] ] , ")" ;
+typed_param_list          = "(" , [ typed_param , { "," , typed_param } , [ "," ] ] , ")" ;
+typed_param_list_with_self = "(" , [ "self" , [ "," , typed_param , { "," , typed_param } , [ "," ] ]
+                                   | typed_param , { "," , typed_param } , [ "," ] ] , ")" ;
+
+param           = IDENT , [ ":" , type_expr ] ;
+typed_param     = IDENT , ":" , type_expr ;
+
+return_sig          = effect_arrow , type_expr | "->" , type_expr ;
+return_sig_required = effect_arrow , type_expr | "->" , type_expr ;
+effect_arrow        = "-" , "[" , [ IDENT , { "," , IDENT } , [ "," ] ] , "]" , "->" ;
+
+(* ----------------------------------------------------------------------------
+ * 3. Type Expressions (Algebraic Subtyping Lattice — SPEC §2)
+ * ---------------------------------------------------------------------------- *)
+
+type_expr       = union_type ;
+union_type      = inter_type , { "|" , inter_type } ;
+inter_type      = primary_type , { "&" , primary_type } ;
+
+primary_type    = prim_type
+                | "Array" , "[" , type_expr , "]"
+                | named_type
+                | record_type
+                | fn_or_tuple_or_paren_type ;
+
+prim_type       = "number" | "string" | "boolean" | "bigint" | "symbol"
+                | "Null" | "null" | "Object" | "Never" | "JsValue" ;
+
+named_type      = IDENT , [ type_arg_list ] , [ "." , IDENT ] ;
+                (* Built-in interfaces: Primitive, Numeric, Callable, Composite,
+                   Record, Tuple, Enum; generic containers: Option[T], Result[T, E],
+                   Map[K, V], Set[T], JsRef[T]; associated types: Self.Err *)
+
+record_type     = "{" , [ record_type_items ] , "}" ;
+record_type_items = ".." , [ "," ]
+                  | record_field_type , { "," , record_field_type } ,
+                    [ "," , [ ".." , [ "," ] ] ] ;
+record_field_type = [ "readonly" | "mut" ] , IDENT , ":" , type_expr ;
+
+fn_or_tuple_or_paren_type
+                = "(" , [ type_expr , { "," , type_expr } , [ "," ] ] , ")" ,
+                  [ return_sig_required ] ;
+                (* Single item without trailing comma and without return_sig is parenthesized;
+                   with return_sig is a function type; otherwise a tuple type. *)
+
+(* ----------------------------------------------------------------------------
+ * 4. Blocks & Statements (Expression-Oriented — SPEC §4.2)
+ * ---------------------------------------------------------------------------- *)
+
+block_expr      = "{" , { stmt } , [ expr ] , "}" ;
+                (* A block ending with an expression evaluates to that expression.
+                   An empty block or one ending with a statement evaluates to null : Null. *)
+
+stmt            = let_stmt
+                | assign_stmt
+                | expr_stmt ;
+
+let_stmt        = "let" , IDENT , [ ":" , type_expr ] , "=" , expr , ";" ;
+
+assign_stmt     = lvalue , "=" , expr , ";" ;
+lvalue          = IDENT
+                | postfix_expr , "." , IDENT
+                | postfix_expr , "[" , expr , "]" ;
+
+expr_stmt       = expr , ";"
+                | block_like_expr ; (* Trailing ';' optional after block-like expressions *)
+
+block_like_expr = block_expr | if_expr | match_expr | loop_expr
+                | while_expr | for_expr | with_effects_expr ;
+
+(* ----------------------------------------------------------------------------
+ * 5. Expressions & Pony/Pyret Flat Binary Operators (SPEC §3.3)
+ * ---------------------------------------------------------------------------- *)
+
+expr            = return_expr
+                | break_expr
+                | continue_expr
+                | loop_expr
+                | while_expr
+                | for_expr
+                | with_effects_expr
+                | lambda_expr
+                | flat_binary_or_pipe_expr ;
+
+return_expr     = "return" , [ expr ] ;
+break_expr      = "break" ;
+continue_expr   = "continue" ;
+loop_expr       = "loop" , block_expr ;
+while_expr      = "while" , expr , block_expr ;
+for_expr        = "for" , IDENT , "in" , expr , block_expr ;
+
+with_effects_expr = "with_effects" , "{" ,
+                    [ effect_handler_entry , { "," , effect_handler_entry } , [ "," ] ] ,
+                    "}" , block_expr ;
+effect_handler_entry = IDENT , ":" , expr ;
+
+lambda_expr     = param_list , [ "->" , type_expr ] , "=>" , expr ;
+
+(* Flat Binary Operator & Pipe Rules (SPEC §3.3):
+ *   1. Distinct binary operators CANNOT be mixed without explicit parentheses.
+ *   2. Associative / arithmetic / bitwise / logical ops chain left-to-right
+ *      ONLY with the SAME operator.
+ *   3. Comparison operators (==, !=, <, <=, >, >=) are strictly non-associative
+ *      (single occurrence per parenthesized group).
+ *   4. Pipe '|>' chains left-to-right and cannot mix unparenthesized with binary ops. *)
+
+flat_binary_or_pipe_expr
+                = is_expr , { "|>" , is_expr }
+                | is_expr , "+"   , is_expr , { "+"   , is_expr }
+                | is_expr , "-"   , is_expr , { "-"   , is_expr }
+                | is_expr , "*"   , is_expr , { "*"   , is_expr }
+                | is_expr , "/"   , is_expr , { "/"   , is_expr }
+                | is_expr , "%"   , is_expr , { "%"   , is_expr }
+                | is_expr , "**"  , is_expr , { "**"  , is_expr }
+                | is_expr , "&"   , is_expr , { "&"   , is_expr }
+                | is_expr , "|"   , is_expr , { "|"   , is_expr }
+                | is_expr , "^"   , is_expr , { "^"   , is_expr }
+                | is_expr , "<<"  , is_expr , { "<<"  , is_expr }
+                | is_expr , ">>"  , is_expr , { ">>"  , is_expr }
+                | is_expr , ">>>" , is_expr , { ">>>" , is_expr }
+                | is_expr , "and" , is_expr , { "and" , is_expr }
+                | is_expr , "or"  , is_expr , { "or"  , is_expr }
+                | is_expr , cmp_op , is_expr ;
+
+cmp_op          = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
+
+is_expr         = unary_expr , [ "is" , type_expr ] ;
+
+unary_expr      = ( "-" | "!" | "~" ) , unary_expr
+                | postfix_expr ;
+
+postfix_expr    = primary_expr , { postfix_op } ;
+
+postfix_op      = "." , INT_DIGITS                                  (* tuple field access: t.0 *)
+                | "." , MEMBER_IDENT , [ type_arg_list ] , arg_list (* method or UFCS call *)
+                | "." , MEMBER_IDENT                                (* field access *)
+                | type_arg_list , arg_list                          (* generic call: f[T](x) *)
+                | "[" , expr , "]"                                  (* safe indexing -> Option[T] *)
+                | arg_list                                          (* call *)
+                | "?" ;                                             (* Option/Result propagation *)
+
+arg_list        = "(" , [ expr , { "," , expr } , [ "," ] ] , ")" ;
+
+primary_expr    = NUMBER
+                | BIGINT
+                | STRING
+                | template_str
+                | "true" | "false" | "null"
+                | if_expr
+                | match_expr
+                | array_lit
+                | tuple_or_paren_expr
+                | record_lit
+                | block_expr
+                | struct_lit
+                | path_expr
+                | IDENT ;
+                (* Disambiguation:
+                   - '{' followed by (IDENT | STRING) ':' parses as record_lit; else block_expr.
+                   - Uppercase IDENT (or Enum::Variant) followed by '{' with field_init_list
+                     parses as struct_lit. *)
+
+if_expr         = "if" , expr , block_expr ,
+                  [ "else" , ( if_expr | block_expr ) ] ;
+
+match_expr      = "match" , expr , "{" ,
+                  [ match_arm , { [ "," ] , match_arm } , [ "," ] ] , "}" ;
+match_arm       = pattern , [ "if" , expr ] , "=>" , expr ;
+
+array_lit       = "[" , [ expr , { "," , expr } , [ "," ] ] , "]" ;
+
+tuple_or_paren_expr
+                = "(" , ")"
+                | "(" , expr , "," , [ expr , { "," , expr } , [ "," ] ] , ")"
+                | "(" , expr , ")" ;
+
+record_lit      = "{" , [ record_entry , { "," , record_entry } , [ "," ] ] , "}" ;
+record_entry    = ( IDENT | STRING ) , ":" , expr ;
+
+struct_lit      = UPPER_IDENT , [ "::" , UPPER_IDENT | type_arg_list ] ,
+                  "{" , [ field_init , { "," , field_init } , [ "," ] ] , "}" ;
+field_init      = IDENT , [ ":" , expr ] ;
+
+path_expr       = IDENT , "::" , IDENT , { "::" , IDENT } ;
+
+template_str    = "`" , { TEMPLATE_TEXT | "${" , expr , "}" } , "`" ;
+
+(* ----------------------------------------------------------------------------
+ * 6. Pattern Matching Grammar (SPEC §4.4)
+ * ---------------------------------------------------------------------------- *)
+
+pattern         = single_pattern , { "|" , single_pattern } ;
+
+single_pattern  = "_"
+                | pat_literal
+                | pat_tuple
+                | pat_record
+                | pat_variant
+                | IDENT , [ ":" , type_expr ] ;
+
+pat_literal     = [ "-" ] , ( NUMBER | BIGINT )
+                | STRING
+                | "true" | "false" | "null" ;
+
+pat_tuple       = "(" , [ pattern , { "," , pattern } , [ "," ] ] , ")" ;
+
+pat_record      = "{" , [ pat_field , { "," , pat_field } , [ "," ] ] , "}" ;
+pat_field       = IDENT , [ ":" , pattern ] ;
+
+pat_variant     = [ UPPER_IDENT , "::" ] , UPPER_IDENT ,
+                  [ "(" , [ pattern , { "," , pattern } , [ "," ] ] , ")"
+                  | "{" , [ pat_field , { "," , pat_field } , [ "," ] ] , "}" ] ;
+
+(* ----------------------------------------------------------------------------
+ * 7. Lexical Grammar
+ * ---------------------------------------------------------------------------- *)
+
+KEYWORD         = "module" | "import" | "as" | "pub" | "fn" | "struct" | "enum"
+                | "trait" | "impl" | "for" | "in" | "effect" | "async" | "type"
+                | "let" | "if" | "else" | "match" | "loop" | "while" | "return"
+                | "break" | "continue" | "and" | "or" | "is" | "true" | "false"
+                | "null" | "test" | "with_effects" | "extern" | "readonly"
+                | "mut" | "where" ;
+
+IDENT           = ( LETTER | "_" ) , { LETTER | DIGIT | "_" } ; (* excluding KEYWORD *)
+MEMBER_IDENT    = IDENT | KEYWORD ;                             (* contextual keywords allowed after '.' *)
+UPPER_IDENT     = UPPER_LETTER , { LETTER | DIGIT | "_" } ;
+
+NUMBER          = "0" , ( "x" | "X" ) , HEX_DIGIT , { HEX_DIGIT | "_" }
+                | DIGIT , { DIGIT | "_" } ,
+                  [ "." , DIGIT , { DIGIT | "_" } ] ,
+                  [ ( "e" | "E" ) , [ "+" | "-" ] , DIGIT , { DIGIT | "_" } ] ;
+                (* Must evaluate to a finite IEEE-754 float64; -0 normalized to 0. *)
+
+BIGINT          = ( "0" , ( "x" | "X" ) , HEX_DIGIT , { HEX_DIGIT | "_" }
+                  | DIGIT , { DIGIT | "_" } ) , "n" ;
+
+STRING          = '"' , { STR_CHAR | STR_ESCAPE } , '"' ;
+STR_ESCAPE      = "\" , ( '"' | "\" | "n" | "r" | "t" | "0" ) ;
+
+TEMPLATE_TEXT   = { TPL_CHAR | TPL_ESCAPE } ;
+TPL_ESCAPE      = "\" , ( "`" | "\" | "$" | "n" | "r" | "t" ) ;
+
+INT_DIGITS      = DIGIT , { DIGIT } ;
+UPPER_LETTER    = "A".."Z" ;
+LETTER          = "A".."Z" | "a".."z" ;
+DIGIT           = "0".."9" ;
+HEX_DIGIT       = DIGIT | "a".."f" | "A".."F" ;
+
+LINE_COMMENT    = "//" , { ? any char except LF ? } ;
+BLOCK_COMMENT   = "/*" , { ? any char ? } , "*/" ;
+WHITESPACE      = " " | "\t" | "\r" | "\n" ;

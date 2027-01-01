@@ -1,0 +1,69 @@
+// Paddle Bounce Arcade — Entrypoint & JS-to-WASM Verification Bridge
+// Run with:
+//   spl check examples/wasm-game
+//   spl run examples/wasm-game
+//   node examples/wasm-game/scripts/build_wasm.mjs
+
+module wasm_game;
+
+import self::types::{GameState, InputDir, TickOutcome, Describable};
+import self::engine::{new_game, step_game, run_script, render_ascii};
+import wasm_bridge;
+
+pub fn simulate_arcade() -> GameState {
+  let moves = [
+    InputDir::Right,
+    InputDir::Right,
+    InputDir::Right,
+    InputDir::Right,
+    InputDir::Stay,
+    InputDir::Stay,
+    InputDir::Stay,
+    InputDir::Left,
+    InputDir::Left,
+    InputDir::Stay,
+  ];
+  run_script(moves)
+}
+
+pub fn verify_kernel_wasm(kernel_js: string) -[ffi_async]-> Result[number, Error] {
+  let summary = wasm_bridge.compileJsToWasmSummary(kernel_js)?;
+  if !summary.valid {
+    return Err({ code: "WasmInvalid", message: "Compiled WASM binary failed validation" });
+  }
+  Ok(summary.byte_length)
+}
+
+pub fn main() -> string {
+  let final_state = simulate_arcade();
+  let summary = Describable::status_line(final_state);
+  let frame = render_ascii(final_state);
+  `${summary}\n${frame}`
+}
+
+test "arcade simulation scores and renders frame" {
+  let st = simulate_arcade();
+  assert_eq(st.score, 10);
+  assert_eq(st.ticks, 10);
+  assert_eq(st.lives, 3);
+  let ascii = render_ascii(st);
+  assert_eq(ascii.contains("O"), true);
+  assert_eq(ascii.contains("="), true);
+}
+
+test "verify_kernel_wasm validates via mocked wasm_bridge ffi_async" {
+  with_effects {
+    ffi_async: {
+      "wasm_bridge::compileJsToWasmSummary": (_js: string) => ({
+        valid: true,
+        byte_length: 256,
+        export_count: 10,
+        sample_ball_x: 13,
+        sample_paddle_x: 20,
+      }),
+    },
+  } {
+    let res = verify_kernel_wasm("function __spl_step_ball_x(x, vx) { return x + vx; }");
+    assert_eq(res, Ok(256));
+  }
+}

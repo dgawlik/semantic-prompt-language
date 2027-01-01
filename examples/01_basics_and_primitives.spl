@@ -1,0 +1,62 @@
+// Example 01: Primitives, Mutable Bindings, Block Expressions & Control Flow
+// Covers SPEC §2.2, §2.5, §4.2, §6
+
+module basics_and_primitives;
+
+pub fn sum_to(n: number) -> number {
+  let total = 0;
+  let i = 1;
+  while i <= n {
+    total = total + i;
+    i = i + 1;
+  }
+  total
+}
+
+pub fn factorial_bigint(n: bigint) -> bigint {
+  let acc = 1n;
+  let cur = n;
+  loop {
+    if cur <= 1n {
+      break;
+    }
+    acc = acc * cur;
+    cur = cur - 1n;
+  }
+  acc
+}
+
+pub fn block_expression_demo(flag: boolean) -> string | Null {
+  // Block ending with an expression evaluates to that expression's value.
+  // Block ending with a statement (trailing ';') evaluates to null (Null).
+  let label = if flag {
+    let prefix = "SPL";
+    let version = 6;
+    `${prefix} v${version.to[string]()}`
+  } else {
+    let _unused = 123;
+  };
+  label
+}
+
+pub fn safe_math_demo(a: number, b: number) -> number {
+  // Finite number arithmetic traps on / 0 or overflow; checked_* returns Option[number].
+  a.checked_div(b).unwrap_or(0)
+}
+
+pub fn main() -> string {
+  let s = sum_to(10);
+  let f = factorial_bigint(10n);
+  let d = safe_math_demo(10, 0);
+  `sum=${s}, 10!=${f}, safe_div=${d}`
+}
+
+test "primitives, blocks, and loops" {
+  assert_eq(sum_to(10), 55);
+  assert_eq(factorial_bigint(5n), 120n);
+  assert_eq(block_expression_demo(true), "SPL v6");
+  assert_eq(block_expression_demo(false), null);
+  assert_eq(safe_math_demo(20, 4), 5);
+  assert_eq(safe_math_demo(20, 0), 0);
+  assert_eq((-0.0) == 0.0, true);
+}

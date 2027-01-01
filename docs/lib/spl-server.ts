@@ -1,101 +1,46 @@
 import {
-  CheckResult,
-  HostRuntime,
-  OpenAiClientLike,
-  SignatureCatalog,
   SplCompileError,
-  buildCatalogLarkGrammar,
-  canonicalJsonStringify,
-  canonicalTraceJson,
-  canonicalTypeString,
-  checkSource,
-  createOfficialOpenAiClient,
-  formatSplSource,
-  runProgram,
-  sha256Hex,
-  translateProseToSpl,
-  validateSignatureCatalog,
+  SplTrap,
+  compile,
+  compileAndLoad,
+  createDefaultFx,
+  createDeniedTestFx,
+  formatTy,
+  runSplTests,
 } from "../../dist/src/index.js";
-import { DEFAULT_TRANSLATE_MODEL, PLAYGROUND_CATALOG } from "./presets";
 
-let cachedCatalog: SignatureCatalog | null = null;
-
-export function getPlaygroundCatalog(): SignatureCatalog {
-  if (!cachedCatalog) {
-    cachedCatalog = validateSignatureCatalog(PLAYGROUND_CATALOG);
-  }
-  return cachedCatalog;
-}
-
-function requireServerOpenAiClient(): OpenAiClientLike {
-  const apiKey = process.env.OPENAI_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error(
-      "Server OPENAI_API_KEY is not configured. Set OPENAI_API_KEY in your environment (or Vercel Project Settings)."
-    );
-  }
-  return createOfficialOpenAiClient(apiKey);
-}
-
-export function toJsonSafe<T>(val: T): unknown {
-  return JSON.parse(canonicalJsonStringify(val));
-}
-
-export function serializeCheckMeta(checkedRes: CheckResult) {
-  const prog = checkedRes.checked;
-  return {
-    sha256: checkedRes.sha256,
-    catalog_sha256: checkedRes.catalogSha256,
-    capabilities: checkedRes.capabilities,
-    inputs: prog.inputs.map((i) => ({
-      name: i.name,
-      type: canonicalTypeString(i.type),
-      required: !i.defaultExpr,
-    })),
-    states: prog.states.map((s) => ({
-      name: s.name,
-      type: canonicalTypeString(s.type),
-    })),
-    functions: prog.functions.map((f) => ({
-      name: f.name,
-      params: f.params.map((p) => canonicalTypeString(p.type)),
-      return_type: canonicalTypeString(f.retType),
-      locals: f.localsCount,
-    })),
-  };
-}
-
-export async function serverTranslateProse(params: { prose: string; model?: string; maxAttempts?: number }) {
-  const catalog = getPlaygroundCatalog();
-  const client = requireServerOpenAiClient();
-  const model = params.model?.trim() || DEFAULT_TRANSLATE_MODEL;
-
-  const res = await translateProseToSpl({
-    prose: params.prose,
-    catalog,
-    client,
-    model,
-    maxAttempts: Math.min(4, Math.max(1, params.maxAttempts ?? 3)),
-    larkGrammar: buildCatalogLarkGrammar(catalog),
-  });
-
-  return {
-    model,
-    source: formatSplSource(res.source),
-    attempts: res.attempts,
-    diagnosticsHistory: res.diagnosticsHistory,
-    ...serializeCheckMeta(res.checked),
-  };
+function toJsonSafe(val: unknown): unknown {
+  return JSON.parse(JSON.stringify(val, (_k, v) => (typeof v === "bigint" ? `${v}n` : v)));
 }
 
 export function serverCompileSpl(source: string) {
-  const catalog = getPlaygroundCatalog();
   try {
-    const checkedRes = checkSource(source, catalog);
+    const out = compile(source);
+    const { checked, js, dts, effectsManifest } = out;
+    const allEffects = Array.from(
+      new Set(Object.values(effectsManifest).flatMap((m) => m.effects))
+    ).sort();
+
     return {
       ok: true as const,
-      source: formatSplSource(source),
-      ...serializeCheckMeta(checkedRes),
+      moduleName: checked.moduleName,
+      js,
+      dts,
+      allEffects,
+      effectsManifest,
+      structs: Array.from(checked.structs.keys()),
+      enums: Array.from(checked.enums.keys()).filter((n) => !["Option", "Result", "Ordering"].includes(n)),
+      traits: Array.from(checked.traits.keys()),
+      functions: Array.from(checked.functions.entries()).map(([name, info]) => ({
+        name,
+        isPub: info.isPub,
+        isAsync: info.isAsync,
+        isEffectPolymorphic: info.isEffectPolymorphic,
+        params: info.params.map((p) => `${p.name}: ${formatTy(checked.solver.resolvePositive(p.type))}`),
+        returnType: formatTy(checked.solver.resolvePositive(info.retType)),
+        effects: effectsManifest[name]?.effects ?? [],
+      })),
+      tests: checked.tests.map((t) => t.name),
     };
   } catch (err) {
     if (err instanceof SplCompileError) {
@@ -108,43 +53,55 @@ export function serverCompileSpl(source: string) {
   }
 }
 
-export async function serverRunSpl(params: {
-  source: string;
-  inputs?: Record<string, unknown>;
-  initialState?: Record<string, unknown>;
-}) {
-  const catalog = getPlaygroundCatalog();
-  const client = requireServerOpenAiClient();
+export async function serverRunSpl(params: { source: string; fnName?: string; args?: unknown[] }) {
+  const fnName = params.fnName?.trim() || "main";
+  const args = Array.isArray(params.args) ? params.args : [];
+  try {
+    const mod = compileAndLoad(params.source);
+    const testResults = await runSplTests(params.source, createDeniedTestFx(), 3000);
 
-  const dispatcher = new HostRuntime({
-    catalog,
-    openaiClient: client,
-  });
+    let runStatus: "ok" | "trap" | "no_entry" = "no_entry";
+    let returnValue: unknown = null;
+    let trapCode: string | undefined;
+    let trapMessage: string | undefined;
 
-  const trace = await runProgram({
-    source: params.source,
-    catalog,
-    inputs: params.inputs ?? {},
-    initialState: params.initialState ?? {},
-    dispatcher,
-  });
+    const targetFn = mod.exports[fnName] ?? mod.internal[fnName];
+    if (targetFn) {
+      try {
+        const res = mod.exports[fnName]
+          ? await targetFn(...args)
+          : await targetFn(...args, createDefaultFx());
+        runStatus = "ok";
+        returnValue = toJsonSafe(res);
+      } catch (err) {
+        if (err instanceof SplTrap) {
+          runStatus = "trap";
+          trapCode = err.code;
+          trapMessage = err.message;
+        } else {
+          runStatus = "trap";
+          trapCode = "RuntimeError";
+          trapMessage = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
 
-  const replayed = await runProgram({
-    source: params.source,
-    catalog,
-    inputs: trace.inputs,
-    initialState: trace.initial_state,
-    limits: trace.limits,
-    replayLog: trace.effects,
-    replayMode: "strict_replay",
-  });
-
-  const canonA = canonicalTraceJson(trace);
-  const canonB = canonicalTraceJson(replayed);
-
-  return {
-    trace: toJsonSafe(trace),
-    replayVerified: canonA === canonB,
-    normativeTraceSha256: sha256Hex(canonA),
-  };
+    return {
+      ok: true as const,
+      fnName,
+      runStatus,
+      returnValue,
+      trapCode,
+      trapMessage,
+      testResults,
+    };
+  } catch (err) {
+    if (err instanceof SplCompileError) {
+      return {
+        ok: false as const,
+        diagnostics: err.diagnostics,
+      };
+    }
+    throw err;
+  }
 }

@@ -1,0 +1,75 @@
+// Example 10: TypeScript / JavaScript FFI Interop (FromJs, ToJs, extern fn, JsRef)
+// Covers SPEC §8.1
+
+module js_ts_ffi_interop;
+
+pub struct SensorReading {
+  device_id: string,
+  celsius: number,
+  samples: Array[number],
+}
+
+// Synchronous and asynchronous extern JS function bindings
+// Return type is automatically wrapped in Result[T, FfiError] to catch JS throws & invalid types!
+extern fn js_format_celsius(c: number) -> string = "formatCelsius";
+async extern fn js_fetch_offset(device: string) -> number = "fetchOffset";
+
+// Exported `pub fn` automatically gets a compiler-generated FromJs/ToJs FFI entry wrapper
+// that validates untrusted JS arguments and deep-clones mutable containers!
+pub fn average_sample(reading: SensorReading) -> Option[number] {
+  let count = reading.samples.len();
+  if count == 0 {
+    return None;
+  }
+  let sum = 0;
+  for s in reading.samples {
+    sum = sum + s;
+  }
+  sum.checked_div(count)
+}
+
+pub fn round_trip_ffi(reading: SensorReading) -> Result[SensorReading, Error] {
+  let raw: JsValue = reading.to_js();
+  from_js[SensorReading](raw)
+}
+
+pub fn calibrated_label(reading: SensorReading) -[ffi, ffi_async]-> Result[string, Error] {
+  let offset = js_fetch_offset(reading.device_id)?;
+  let adjusted = reading.celsius + offset;
+  js_format_celsius(adjusted)
+}
+
+pub fn wrap_opaque_handle(raw: JsValue) -> JsRef[JsValue] {
+  JsRef(raw)
+}
+
+pub fn main() -> Option[number] {
+  let r = SensorReading {
+    device_id: "s-01",
+    celsius: 21.5,
+    samples: [20, 22, 24],
+  };
+  average_sample(r)
+}
+
+test "FromJs/ToJs round-trip and mocked extern JS bindings" {
+  let r = SensorReading {
+    device_id: "s-01",
+    celsius: 20,
+    samples: [10, 20, 30],
+  };
+  assert_eq(average_sample(r), Some(20));
+  assert_eq(round_trip_ffi(r), Ok(r));
+
+  with_effects {
+    ffi: {
+      formatCelsius: (c: number) => `${c.to[string]()} C`,
+    },
+    ffi_async: {
+      fetchOffset: (_id: string) => 2.5,
+    },
+  } {
+    let label = calibrated_label(r);
+    assert_eq(label, Ok("22.5 C"));
+  }
+}

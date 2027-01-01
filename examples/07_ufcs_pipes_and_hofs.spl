@@ -1,0 +1,68 @@
+// Example 07: UFCS, Pipe Operator, Lambdas, Higher-Order Functions & Std Collections
+// Covers SPEC §4.3, §5.1, §8.2
+
+module ufcs_pipes_and_hofs;
+
+fn add_n(x: number, n: number) -> number {
+  x + n
+}
+
+fn triple(x: number) -> number {
+  x * 3
+}
+
+// Generic higher-order function (effect-polymorphic!)
+pub fn transform[A, B](items: Array[A], f: (A) -> B) -> Array[B] {
+  map(items, f)
+}
+
+pub fn ufcs_and_pipe_demo(start: number) -> number {
+  // UFCS: free functions invoked in method-call position
+  let via_ufcs = start.add_n(4).triple();
+  // Pipe: left-to-right chaining
+  let via_pipe = start |> add_n(4) |> triple();
+  assert_eq(via_ufcs, via_pipe);
+  via_pipe
+}
+
+pub fn field_closure_demo() -> number {
+  // Per SPEC §4.3, calling a closure stored in a field uses explicit `(obj.field)(args)`
+  let box = {
+    compute: (x: number) => x + 100,
+  };
+  (box.compute)(23)
+}
+
+pub fn collections_demo() -> number {
+  let m = Map[string, number]();
+  m.set("apples", 3);
+  m.set("oranges", 5);
+
+  let s = Set[string]();
+  s.add("a");
+  s.add("a");
+  s.add("b");
+
+  let apples = m.get("apples").unwrap_or(0);
+  let oranges = m.get("oranges").unwrap_or(0);
+  (apples + oranges) + s.len()
+}
+
+pub fn json_demo() -> Result[string, Error] {
+  let parsed = json_parse("{\"ok\":true,\"count\":3}")?;
+  json_stringify(parsed)
+}
+
+pub fn main() -> Array[number] {
+  let nums = [1, 2, 3, 4, 5];
+  let evens = filter(nums, (n: number) => (n % 2) == 0);
+  transform(evens, (n: number) => n * 10)
+}
+
+test "UFCS, pipe, field closures, HOFs, Map/Set, and JSON" {
+  assert_eq(ufcs_and_pipe_demo(10), 42);
+  assert_eq(field_closure_demo(), 123);
+  assert_eq(collections_demo(), 10);
+  assert_eq(main(), [20, 40]);
+  assert_eq(json_demo().is_ok(), true);
+}

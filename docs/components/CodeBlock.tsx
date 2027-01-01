@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import { Check, Copy } from "lucide-react";
 
-type Language = "spl" | "bash" | "json" | "toml" | "ts" | "py" | "text";
+type Language = "spl" | "bash" | "json" | "toml" | "ts" | "ebnf" | "text";
 
 interface Token {
   text: string;
@@ -12,63 +12,91 @@ interface Token {
 
 const SPL_KEYWORDS = new Set([
   "module",
-  "use",
+  "import",
+  "as",
   "pub",
-  "async",
-  "await",
-  "type",
-  "input",
-  "state",
   "fn",
-  "let",
-  "mut",
-  "if",
-  "else",
-  "switch",
-  "case",
-  "default",
-  "while",
-  "loop",
+  "struct",
+  "enum",
+  "trait",
+  "impl",
   "for",
   "in",
+  "effect",
+  "async",
+  "type",
+  "let",
+  "if",
+  "else",
+  "match",
+  "loop",
+  "while",
+  "return",
   "break",
   "continue",
-  "return",
-  "try",
-  "catch",
-  "as",
   "and",
   "or",
+  "is",
+  "test",
+  "with_effects",
+  "extern",
+  "readonly",
+  "mut",
+  "where",
 ]);
 
 const SPL_TYPES = new Set([
-  "Null",
-  "Bool",
-  "Int",
-  "Float",
-  "Str",
-  "Json",
-  "Void",
-  "Error",
-  "List",
-  "Map",
-  "bool",
-  "int",
-  "float",
+  "number",
   "string",
-  "json",
-  "void",
-  "list",
-  "map",
+  "boolean",
+  "bigint",
+  "symbol",
+  "Null",
+  "Object",
+  "Never",
+  "Primitive",
+  "Numeric",
+  "Callable",
+  "Composite",
+  "Array",
+  "Option",
+  "Result",
+  "Ordering",
+  "Map",
+  "Set",
+  "JsValue",
+  "JsRef",
+  "Error",
+  "TypeInfo",
+  "FieldInfo",
+  "Self",
 ]);
-const SPL_CONSTANTS = new Set(["true", "false", "null"]);
-const SPL_EFFECT_NS = new Set(["model", "web", "fs", "shell", "tool", "mcp"]);
-const SPL_BUILTINS = new Set(["seq", "rec", "str", "list", "map", "math", "json", "sys", "len", "log"]);
+
+const SPL_CONSTANTS = new Set(["true", "false", "null", "Some", "None", "Ok", "Err"]);
+const SPL_EFFECT_NS = new Set(["fs", "net", "proc", "env", "clock", "rand", "io", "ffi", "ffi_async"]);
+const SPL_BUILTINS = new Set([
+  "map",
+  "filter",
+  "len",
+  "meta",
+  "from_js",
+  "to_js",
+  "json_parse",
+  "json_stringify",
+  "assert",
+  "assert_eq",
+  "panic",
+  "checked_add",
+  "checked_sub",
+  "checked_mul",
+  "checked_div",
+  "checked_sqrt",
+]);
 
 function tokenizeSplLine(line: string): Token[] {
   const tokens: Token[] = [];
   const regex =
-    /(\/\/.*$|`(?:\\.|[^`])*`|"(?:\\.|[^"\\])*"|\b(?:model|web|fs|shell|tool|mcp)\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?|\b(?:seq|rec|str|list|map|math|json|sys)\.[A-Za-z_][A-Za-z0-9_]*|\b0[xX][0-9a-fA-F_]+\b|\b\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b|\|>|=>|::|\.\.=|\.\.|#\{|\?\?|\?\.\[|\?\.|->|>>>|<<|>>|==|!=|<=|>=|&&|\|\|)/g;
+    /(\/\/.*$|`(?:\\.|[^`])*`|"(?:\\.|[^"\\])*"|\b(?:fs|net|proc|env|clock|rand|io)\.[A-Za-z_][A-Za-z0-9_]*|\b0[xX][0-9a-fA-F_]+n?\b|\b\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?n?\b|\b[A-Za-z_][A-Za-z0-9_]*\b|\|>|=>|::|\.\.|->|>>>|<<|>>|==|!=|<=|>=|\*\*)/g;
 
   let last = 0;
   let m: RegExpExecArray | null;
@@ -83,9 +111,7 @@ function tokenizeSplLine(line: string): Token[] {
       tokens.push({ text: word, className: "text-neutral-600" });
     } else if (word.includes(".") && SPL_EFFECT_NS.has(word.split(".")[0])) {
       tokens.push({ text: word, className: "bg-red-50 px-1 font-semibold text-red-700" });
-    } else if (word.includes(".") && SPL_BUILTINS.has(word.split(".")[0])) {
-      tokens.push({ text: word, className: "font-medium text-neutral-950 underline decoration-neutral-300" });
-    } else if (word === "len" || word === "log") {
+    } else if (SPL_BUILTINS.has(word)) {
       tokens.push({ text: word, className: "font-medium text-neutral-950 underline decoration-neutral-300" });
     } else if (SPL_KEYWORDS.has(word)) {
       tokens.push({ text: word, className: "font-bold text-red-600" });
@@ -97,18 +123,7 @@ function tokenizeSplLine(line: string): Token[] {
       tokens.push({ text: word, className: "font-medium text-neutral-950" });
     } else if (/^[A-Z][A-Za-z0-9_]*$/.test(word)) {
       tokens.push({ text: word, className: "font-semibold text-neutral-900" });
-    } else if (
-      word === "??" ||
-      word === "?." ||
-      word === "?.[" ||
-      word === "->" ||
-      word === "|>" ||
-      word === "=>" ||
-      word === "::" ||
-      word === ".." ||
-      word === "..=" ||
-      word === "#{"
-    ) {
+    } else if (word === "->" || word === "|>" || word === "=>" || word === "::" || word === "..") {
       tokens.push({ text: word, className: "font-bold text-red-600" });
     } else {
       tokens.push({ text: word, className: "text-neutral-950" });
@@ -127,6 +142,7 @@ const TS_KEYWORDS = new Set([
   "from",
   "interface",
   "type",
+  "class",
   "async",
   "await",
   "function",
@@ -143,36 +159,15 @@ const TS_KEYWORDS = new Set([
   "true",
   "false",
   "null",
-]);
-
-const PY_KEYWORDS = new Set([
-  "from",
-  "import",
-  "class",
-  "async",
-  "await",
-  "def",
-  "return",
-  "if",
-  "elif",
-  "else",
-  "for",
-  "in",
-  "while",
-  "try",
-  "except",
-  "lambda",
-  "True",
-  "False",
-  "None",
-  "and",
-  "or",
-  "not",
+  "undefined",
 ]);
 
 function tokenizeGenericCode(line: string, keywords: Set<string>, commentPrefix: string): Token[] {
   const commentRe = commentPrefix === "#" ? "#.*$" : "\\/\\/.*$";
-  const rx = new RegExp(`(${commentRe}|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\\b[A-Za-z_][A-Za-z0-9_]*\\b|\\b\\d+(?:\\.\\d+)?\\b)`, "g");
+  const rx = new RegExp(
+    `(${commentRe}|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\\b[A-Za-z_][A-Za-z0-9_]*\\b|\\b\\d+(?:\\.\\d+)?\\b)`,
+    "g"
+  );
   const out: Token[] = [];
   let last = 0;
   let m: RegExpExecArray | null;
@@ -193,10 +188,21 @@ function tokenizeGenericCode(line: string, keywords: Set<string>, commentPrefix:
 function tokenizeLine(line: string, lang: Language): Token[] {
   if (lang === "spl") return tokenizeSplLine(line);
   if (lang === "ts") return tokenizeGenericCode(line, TS_KEYWORDS, "//");
-  if (lang === "py") return tokenizeGenericCode(line, PY_KEYWORDS, "#");
   if (lang === "bash") {
     if (line.trimStart().startsWith("#")) return [{ text: line, className: "text-neutral-400 italic" }];
     return [{ text: line, className: "text-neutral-950" }];
+  }
+  if (lang === "ebnf") {
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith("(*")) return [{ text: line, className: "text-neutral-400 italic" }];
+    const eq = line.indexOf("=");
+    if (eq > 0 && !trimmed.startsWith("|")) {
+      return [
+        { text: line.slice(0, eq), className: "font-bold text-red-600" },
+        { text: line.slice(eq), className: "text-neutral-800" },
+      ];
+    }
+    return [{ text: line, className: "text-neutral-800" }];
   }
   if (lang === "json") {
     const out: Token[] = [];

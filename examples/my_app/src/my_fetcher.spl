@@ -1,6 +1,0 @@
-module github_repo;
-
-pub async fn fetch_repo(repo: Str) -> Str {
-  let response = await web.fetch(`https://api.github.com/repos/${repo}`, #{ method: "GET" });
-  return response.body;
-}

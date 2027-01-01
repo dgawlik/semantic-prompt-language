@@ -1,0 +1,84 @@
+// Example 08: Compiler-Inferred Effects, Auto-Async Lowering & Scoped Test Mocking
+// Covers SPEC §5.1, §5.2, §5.3
+
+module effects_async_and_mocking;
+
+// Custom synchronous and asynchronous effect traits
+pub effect AuditLog {
+  fn record(entry: string) -> Null;
+}
+
+pub async effect KeyValueStore {
+  fn get(key: string) -> Option[string];
+  fn put(key: string, value: string) -> Null;
+}
+
+// Pure effect-polymorphic HOF: emits both sync `apply_each` and async `apply_each$async`
+pub fn apply_each[A, B](items: Array[A], f: (A) -> B) -> Array[B] {
+  map(items, f)
+}
+
+// Compiler infers `fs`, `clock`, `AuditLog` automatically and lowers to JS `async function`!
+fn load_stamped_file(path: string) -> Result[string, Error] {
+  let content = fs.read_file(path)?;
+  let ts = clock.now_ms();
+  AuditLog.record(`read ${path} at ${ts.to[string]()}`);
+  Ok(`[${ts.to[string]()}] ${content}`)
+}
+
+// Public function with explicit effect cap checked statically by compiler
+pub fn read_all_stamped(paths: Array[string]) -[fs, clock, AuditLog]-> Array[Result[string, Error]] {
+  apply_each(paths, (p: string) => load_stamped_file(p))
+}
+
+pub fn load_or_default(key: string, fallback: string) -[KeyValueStore]-> string {
+  match KeyValueStore.get(key) {
+    Some(v) => v,
+    None => {
+      KeyValueStore.put(key, fallback);
+      fallback
+    },
+  }
+}
+
+pub fn main() -> Array[number] {
+  // Pure sync call uses synchronous `apply_each` (returns Array synchronously, no Promise!)
+  apply_each([1, 2, 3], (x: number) => x + 10)
+}
+
+test "mocks builtin async/sync effects cleanly with with_effects" {
+  let logs: Array[string] = [];
+  with_effects {
+    fs: {
+      read_file: (p: string) => Ok(`data(${p})`),
+    },
+    clock: {
+      now_ms: () => 1700000000000,
+    },
+    AuditLog: {
+      record: (entry: string) => {
+        logs.push(entry);
+      },
+    },
+  } {
+    let out = read_all_stamped(["/a.txt", "/b.txt"]);
+    assert_eq(out.len(), 2);
+    assert_eq(out[0], Some(Ok("[1700000000000] data(/a.txt)")));
+    assert_eq(logs.len(), 2);
+  }
+}
+
+test "mocks custom async KeyValueStore effect" {
+  let store = Map[string, string]();
+  with_effects {
+    KeyValueStore: {
+      get: (k: string) => store.get(k),
+      put: (k: string, v: string) => store.set(k, v),
+    },
+  } {
+    let first = load_or_default("theme", "dark");
+    let second = load_or_default("theme", "light");
+    assert_eq(first, "dark");
+    assert_eq(second, "dark");
+  }
+}

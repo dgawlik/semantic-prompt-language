@@ -1,0 +1,11 @@
+{
+  "servers": {
+    "sabre-mcp": {
+      "url": "https://mcp.cert.sabre.com/mcp",
+      "type": "http",
+      "headers": {
+        "Authorization": "Bearer T1RLAQKSoSGmwCMJTMuCf4l8GZS4N5vkkEkbuKwyC8JSlG/ZkRC8SD5jatMlil6+GnX4kOZ2AADgvQTzO8BNu63yvRjeFJv97D+fuki26ehjzBa/KR7Zng+N62IDVftJs7B9HumpzoOQgkvstw9BsoC5sWRVr1ufD3rxZZmNExKkgEVg8aTxq1V4j84GWwDXpy7Gs2keQsJDl6CEaKGS3YXqcQC105Uc2omkmiyLS2UWJDvQUrBhLw+kUFumMBs+Hl0uq3Nr5mDG9gn8K03ABRtABTf/y96EiZpPIiPno4L1uel6nW7zgcpJSIGk8dlcqOt8gSVVXN4Rx6Q/0rDjn9ocHGEGb2xufvI9KqWifWCwYHTOkl1A2QQ*"
+      }
+    }
+  }
+}

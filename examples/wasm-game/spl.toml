@@ -1,0 +1,11 @@
+[package]
+name = "wasm_game"
+version = "0.1.0"
+kind = "app"
+entry = "src/main.spl"
+
+[test]
+timeout_ms = 5000
+
+[dependencies]
+wasm_bridge = { path = "./deps/wasm_bridge" }
