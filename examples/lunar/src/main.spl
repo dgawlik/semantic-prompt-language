@@ -1,0 +1,103 @@
+// Lunar WebAssembly Shader — CLI Entrypoint, ASCII Preview & WASM Verification Bridge
+// Run with:
+//   spl check examples/lunar
+//   spl run examples/lunar
+//   node examples/lunar/scripts/build_wasm.mjs
+
+module lunar_shader;
+
+import self::types::{LunarScene, SceneLabel};
+import self::shader::{shade_lunar_pixel, unpack_r, unpack_g, unpack_b};
+import wasm_shader;
+
+fn luma_glyph(lum: number) -> string {
+  if lum > 205 {
+    "@"
+  } else if lum > 165 {
+    "#"
+  } else if lum > 125 {
+    "*"
+  } else if lum > 85 {
+    "+"
+  } else if lum > 48 {
+    ":"
+  } else if lum > 24 {
+    "."
+  } else {
+    " "
+  }
+}
+
+pub fn render_ascii_moon(
+  cols: number,
+  rows: number,
+  t: number,
+  phase: number,
+  eclipse: number
+) -> string {
+  let out = "";
+  let y = 0;
+  while y < rows {
+    let line = "";
+    let x = 0;
+    while x < cols {
+      // Aspect-correct terminal characters (cells are ~2x taller than wide)
+      let px = x + 0.5;
+      let py = (y + 0.5) * 2;
+      let packed = shade_lunar_pixel(px, py, cols, rows * 2, t, phase, eclipse);
+      let r = unpack_r(packed);
+      let g = unpack_g(packed);
+      let b = unpack_b(packed);
+      let lum = (r * 0.299) + (g * 0.587) + (b * 0.114);
+      line = line + luma_glyph(lum);
+      x = x + 1;
+    }
+    out = out + line + "\n";
+    y = y + 1;
+  }
+  out
+}
+
+pub fn verify_shader_wasm(shader_js: string) -[ffi_async]-> Result[number, Error] {
+  let summary = wasm_shader.compileShaderJsToWasmSummary(shader_js)?;
+  if !summary.valid {
+    return Err({ code: "WasmInvalid", message: "Compiled lunar.wasm failed WebAssembly.validate()" });
+  }
+  Ok(summary.byte_length)
+}
+
+pub fn main() -> string {
+  let scene = LunarScene {
+    time_sec: 1.2,
+    phase_rad: 0.85,
+    eclipse: 0,
+    width: 44,
+    height: 22,
+  };
+  let header = SceneLabel::describe(scene);
+  let frame = render_ascii_moon(scene.width, scene.height, scene.time_sec, scene.phase_rad, scene.eclipse);
+  `${header}\n${frame}`
+}
+
+test "ASCII moon preview renders lit lunar disc" {
+  let frame = render_ascii_moon(24, 12, 0.5, 1.5707963267948966, 0);
+  assert_eq(frame.contains("#") or frame.contains("@") or frame.contains("*"), true);
+}
+
+test "verify_shader_wasm validates via mocked wasm_shader ffi_async" {
+  with_effects {
+    ffi_async: {
+      "wasm_shader::compileShaderJsToWasmSummary": (_js: string) => ({
+        valid: true,
+        byte_length: 2048,
+        export_count: 14,
+        center_rgba: 4289374890,
+        sky_rgba: 4279504390,
+        frame_pixels: 1024,
+      }),
+    },
+  } {
+    let res = verify_shader_wasm("function __spl_shade_lunar_pixel() { return 0; }");
+    assert_eq(res, Ok(2048));
+  }
+}

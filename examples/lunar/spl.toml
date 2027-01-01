@@ -1,0 +1,11 @@
+[package]
+name = "lunar_shader"
+version = "0.1.0"
+kind = "app"
+entry = "src/main.spl"
+
+[test]
+timeout_ms = 5000
+
+[dependencies]
+wasm_shader = { path = "./deps/wasm_shader" }

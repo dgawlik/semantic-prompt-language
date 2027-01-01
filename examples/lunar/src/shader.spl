@@ -1,0 +1,343 @@
+// Pure SPL v6 Procedural Lunar Pixel Shader
+// Compiled by `spl build` -> JS -> WebAssembly 1.0 (`dist/lunar.wasm`).
+// 100% pure numeric SPL: zero effects, flat parenthesized binary operators (SKILL.md §2).
+
+module shader;
+
+pub fn clamp01(x: number) -> number {
+  if x < 0 {
+    0
+  } else if x > 1 {
+    1
+  } else {
+    x
+  }
+}
+
+pub fn mix(a: number, b: number, t: number) -> number {
+  a + ((b - a) * t)
+}
+
+pub fn smoothstep(e0: number, e1: number, x: number) -> number {
+  let denom = e1 - e0;
+  let t = clamp01((x - e0) / denom);
+  t * t * (3 - (2 * t))
+}
+
+pub fn fract(x: number) -> number {
+  x - x.floor()
+}
+
+// Range-reduced 7th-order Taylor sine approximation (max error < 0.00016)
+pub fn sin_approx(x: number) -> number {
+  let two_pi = 6.283185307179586;
+  let pi = 3.141592653589793;
+  let half_pi = 1.5707963267948966;
+  let k = ((x + pi) / two_pi).floor();
+  let r = x - (k * two_pi);
+  let y = if r > half_pi {
+    pi - r
+  } else if r < -half_pi {
+    (-pi) - r
+  } else {
+    r
+  };
+  let y2 = y * y;
+  let y3 = y2 * y;
+  let y5 = y3 * y2;
+  let y7 = y5 * y2;
+  ((y - (y3 / 6)) + (y5 / 120)) - (y7 / 5040)
+}
+
+pub fn cos_approx(x: number) -> number {
+  sin_approx(x + 1.5707963267948966)
+}
+
+pub fn hash2(ix: number, iy: number) -> number {
+  let dot = (ix * 127.1) + (iy * 311.7);
+  fract(sin_approx(dot) * 43758.5453)
+}
+
+pub fn noise2(x: number, y: number) -> number {
+  let ix = x.floor();
+  let iy = y.floor();
+  let fx = x - ix;
+  let fy = y - iy;
+  let ux = fx * fx * (3 - (2 * fx));
+  let uy = fy * fy * (3 - (2 * fy));
+  let a = hash2(ix, iy);
+  let b = hash2(ix + 1, iy);
+  let c = hash2(ix, iy + 1);
+  let d = hash2(ix + 1, iy + 1);
+  let top = mix(a, b, ux);
+  let bot = mix(c, d, ux);
+  mix(top, bot, uy)
+}
+
+pub fn fbm3(x: number, y: number) -> number {
+  let n0 = noise2(x, y);
+  let n1 = noise2((x * 2.07) + 13.7, (y * 2.07) + 7.3);
+  let n2 = noise2((x * 4.19) + 29.1, (y * 4.19) + 19.4);
+  (n0 * 0.56) + (n1 * 0.29) + (n2 * 0.15)
+}
+
+// 3D spherical crater profile: depressed bowl, central rebound peak, raised ejecta rim
+pub fn crater_3d(
+  rx: number,
+  ry: number,
+  rz: number,
+  cx: number,
+  cy: number,
+  cz: number,
+  rad: number,
+  depth: number
+) -> number {
+  let dx = rx - cx;
+  let dy = ry - cy;
+  let dz = rz - cz;
+  let d = ((dx * dx) + (dy * dy) + (dz * dz)).sqrt();
+  let u = d / rad;
+  if u < 1 {
+    let bowl = (-depth) * (1 - (u * u));
+    let peak = if u < 0.25 {
+      depth * 0.24 * (1 - (u / 0.25))
+    } else {
+      0
+    };
+    bowl + peak
+  } else if u < 1.38 {
+    let rim_t = 1 - smoothstep(1, 1.38, u);
+    depth * 0.28 * rim_t * rim_t
+  } else {
+    0
+  }
+}
+
+// Seamless 3D lunar topography: basaltic maria, bright highlands & iconic impact craters
+pub fn lunar_elevation(rx: number, ry: number, rz: number) -> number {
+  let p1 = fbm3((rx * 2.3) + (rz * 0.9) + 4.2, ((ry * 2.3) - (rz * 0.7)) + 1.9);
+  let p2 = fbm3(((rz * 2.6) - (rx * 0.8)) + 11.3, (ry * 2.6) + (rx * 0.6) + 5.1);
+  let maria_base = (p1 * 0.58) + (p2 * 0.42);
+  let fine = noise2((rx * 11.5) + (rz * 6.3), (ry * 11.5) - (rx * 5.2));
+
+  // Iconic craters distributed around the full 3D Moon sphere
+  let c1 = crater_3d(rx, ry, rz, 0.14, 0.56, 0.81, 0.21, 0.34);     // Tycho (southern)
+  let c2 = crater_3d(rx, ry, rz, -0.34, -0.14, 0.93, 0.18, 0.30);   // Copernicus
+  let c3 = crater_3d(rx, ry, rz, 0.46, -0.26, 0.85, 0.29, 0.24);    // Mare Crisium basin
+  let c4 = crater_3d(rx, ry, rz, -0.58, 0.32, 0.75, 0.16, 0.26);    // Clavius-like
+  let c5 = crater_3d(rx, ry, rz, 0.22, -0.58, 0.78, 0.15, 0.24);    // Plato
+  let c6 = crater_3d(rx, ry, rz, -0.18, -0.08, -0.98, 0.24, 0.32);  // Far-side South Pole-Aitken
+  let c7 = crater_3d(rx, ry, rz, 0.72, 0.22, -0.65, 0.19, 0.28);    // Far-side Tsiolkovskiy
+  let c8 = crater_3d(rx, ry, rz, -0.74, -0.28, -0.61, 0.22, 0.26);  // Far-side Hertzsprung
+  let c9 = crater_3d(rx, ry, rz, 0.84, -0.12, 0.52, 0.14, 0.22);    // Eastern limb crater
+  let c10 = crater_3d(rx, ry, rz, -0.82, 0.18, -0.54, 0.15, 0.24);  // Western limb crater
+
+  let craters = c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10;
+  (maria_base * 0.75) + (fine * 0.14) + craters
+}
+
+pub fn pack_rgba(r: number, g: number, b: number, a: number) -> number {
+  let ri = (clamp01(r) * 255).floor();
+  let gi = (clamp01(g) * 255).floor();
+  let bi = (clamp01(b) * 255).floor();
+  let ai = (clamp01(a) * 255).floor();
+  ri + (gi * 256) + (bi * 65536) + (ai * 16777216)
+}
+
+pub fn unpack_r(packed: number) -> number {
+  let g_up = (packed / 256).floor();
+  packed - (g_up * 256)
+}
+
+pub fn unpack_g(packed: number) -> number {
+  let shifted = (packed / 256).floor();
+  let b_up = (shifted / 256).floor();
+  shifted - (b_up * 256)
+}
+
+pub fn unpack_b(packed: number) -> number {
+  let shifted = (packed / 65536).floor();
+  let a_up = (shifted / 256).floor();
+  shifted - (a_up * 256)
+}
+
+// Twinkling procedural star intensity in [0, 1]
+pub fn star_brightness(nx: number, ny: number, t: number, scale: number, threshold: number) -> number {
+  let gx = (nx * scale).floor();
+  let gy = (ny * scale).floor();
+  let fx = (nx * scale) - gx;
+  let fy = (ny * scale) - gy;
+  let rnd = hash2(gx, gy);
+  if rnd > threshold {
+    let ox = 0.2 + (0.6 * hash2(gx + 17.3, gy + 3.1));
+    let oy = 0.2 + (0.6 * hash2(gx + 5.7, gy + 29.4));
+    let dx = fx - ox;
+    let dy = fy - oy;
+    let d = ((dx * dx) + (dy * dy)).sqrt();
+    let core = 1 - smoothstep(0.02, 0.24, d);
+    let twinkle = 0.62 + (0.38 * sin_approx((t * (1.8 + (rnd * 4.5))) + (rnd * 50)));
+    core * twinkle
+  } else {
+    0
+  }
+}
+
+// Full-frame per-pixel lunar shader:
+//   px, py  : pixel coordinates in [0, w) x [0, h)
+//   w, h    : framebuffer dimensions
+//   t       : animation time in seconds (drives axial rotation, libration & star twinkle)
+//   phase   : sunlight orbital angle in radians (0 = First Quarter, pi/2 = Full, -pi/2 = New)
+//   eclipse : blood-moon total eclipse factor in [0, 1]
+pub fn shade_lunar_pixel(
+  px: number,
+  py: number,
+  w: number,
+  h: number,
+  t: number,
+  phase: number,
+  eclipse: number
+) -> number {
+  let scale = if w < h { w } else { h };
+  let nx = ((px - (w * 0.5)) * 2) / scale;
+  let ny = ((py - (h * 0.5)) * 2) / scale;
+  let r2 = (nx * nx) + (ny * ny);
+  let dist = r2.sqrt();
+  let moon_r = 0.62;
+
+  // Normalized sunlight vector from lunar phase angle
+  let raw_lx = cos_approx(phase);
+  let raw_ly = -0.18 + (0.08 * sin_approx(t * 0.2));
+  let raw_lz = sin_approx(phase);
+  let l_len = ((raw_lx * raw_lx) + (raw_ly * raw_ly) + (raw_lz * raw_lz)).sqrt();
+  let lx = raw_lx / l_len;
+  let ly = raw_ly / l_len;
+  let lz = raw_lz / l_len;
+
+  // Deep-space sky background + subtle zenith-to-horizon cosmic nebula tint
+  let bg_grad = clamp01((ny + 1) * 0.5);
+  let neb = fbm3((nx * 1.4) + (t * 0.015), (ny * 1.4) - 2.3);
+  let sky_r = mix(0.012, 0.036, bg_grad) + (neb * 0.018);
+  let sky_g = mix(0.018, 0.052, bg_grad) + (neb * 0.024);
+  let sky_b = mix(0.048, 0.105, bg_grad) + (neb * 0.048);
+
+  // Two-layer twinkling starfield
+  let s1 = star_brightness(nx, ny, t, 26, 0.968);
+  let s2 = star_brightness(nx + 0.37, ny - 0.21, t * 1.3, 46, 0.978) * 0.72;
+  let star_sum = clamp01(s1 + s2);
+  let star_r = sky_r + (star_sum * 0.92);
+  let star_g = sky_g + (star_sum * 0.95);
+  let star_b = sky_b + (star_sum * 1.0);
+
+  // Phase-reactive atmospheric lunar corona / halo around the Moon limb
+  let edge_d = if dist > moon_r { dist - moon_r } else { 0 };
+  let lit_fraction = clamp01((lz + 1) * 0.5);
+  let halo_dir = clamp01(0.45 + (0.55 * (((nx * lx) + (ny * ly)) / (dist + 0.05))));
+  let halo_strength = (0.18 + (0.48 * lit_fraction)) * halo_dir;
+  let halo = halo_strength / (1 + (edge_d * edge_d * 38));
+  let halo_r = mix(0.62, 0.92, eclipse) * halo;
+  let halo_g = mix(0.74, 0.28, eclipse) * halo;
+  let halo_b = mix(0.98, 0.14, eclipse) * halo;
+
+  let out_r = star_r + halo_r;
+  let out_g = star_g + halo_g;
+  let out_b = star_b + halo_b;
+
+  if dist >= (moon_r + 0.014) {
+    pack_rgba(out_r, out_g, out_b, 1)
+  } else {
+    // Project onto unit sphere (clamped cleanly at the AA fringe)
+    let clamped_r = if dist > moon_r { moon_r } else { dist };
+    let inv_d = if dist > 0.00001 { clamped_r / dist } else { 1 };
+    let sx = (nx * inv_d) / moon_r;
+    let sy = (ny * inv_d) / moon_r;
+    let z2 = 1 - (sx * sx) - (sy * sy);
+    let sz = if z2 > 0 { z2.sqrt() } else { 0 };
+
+    // Axial rotation + gentle lunar libration
+    let spin = t * 0.18;
+    let cs = cos_approx(spin);
+    let sn = sin_approx(spin);
+    let rx0 = (sx * cs) + (sz * sn);
+    let rz0 = (sz * cs) - (sx * sn);
+    let tilt = 0.12 * sin_approx(t * 0.35);
+    let ct = cos_approx(tilt);
+    let st = sin_approx(tilt);
+    let ry = (sy * ct) - (rz0 * st);
+    let rz = (sy * st) + (rz0 * ct);
+    let rx = rx0;
+
+    // Height + finite-difference surface normal perturbation for crisp crater relief
+    let eps = 0.012;
+    let h0 = lunar_elevation(rx, ry, rz);
+    let hx = lunar_elevation(rx + eps, ry, rz);
+    let hy = lunar_elevation(rx, ry + eps, rz);
+    let bump = 1.9;
+    let bx_raw = sx - (((hx - h0) / eps) * bump * 0.045);
+    let by_raw = sy - (((hy - h0) / eps) * bump * 0.045);
+    let bz_raw = sz;
+    let b_len = ((bx_raw * bx_raw) + (by_raw * by_raw) + (bz_raw * bz_raw)).sqrt();
+    let bx = bx_raw / b_len;
+    let by = by_raw / b_len;
+    let bz = bz_raw / b_len;
+
+    // Regolith albedo: dark basaltic maria vs luminous anorthosite highlands & crater rims
+    let maria_mask = smoothstep(0.26, 0.56, h0);
+    let albedo = mix(0.28, 0.94, maria_mask);
+
+    // Lommel-Seeliger + Lambert lunar reflectance (powdery non-specular opposition surge)
+    let ndotl_raw = (bx * lx) + (by * ly) + (bz * lz);
+    let ndotl = clamp01(ndotl_raw);
+    let soft_term = smoothstep(-0.08, 0.14, ndotl_raw);
+    let lommel = ndotl / (ndotl + (bz * 0.65) + 0.28);
+    let diffuse = ((lommel * 1.15) + (ndotl * 0.32)) * soft_term;
+
+    // Subtle limb fresnel glow + cool blue-silver Earthshine on the shadowed hemisphere
+    let limb = 1 - bz;
+    let rim_glow = limb * limb * 0.22 * (0.3 + (0.7 * soft_term));
+    let earthshine = 0.055 * (1 - soft_term) * (0.65 + (0.35 * albedo));
+
+    // Normal lunar silver-ivory palette
+    let lit_r = (albedo * diffuse * 1.03) + (earthshine * 0.72) + (rim_glow * 0.75);
+    let lit_g = (albedo * diffuse * 1.00) + (earthshine * 0.88) + (rim_glow * 0.86);
+    let lit_b = (albedo * diffuse * 0.95) + (earthshine * 1.18) + (rim_glow * 1.05);
+
+    // Blood Moon Total Eclipse copper-crimson umbra modulation
+    let umbra = 0.42 + (0.58 * clamp01((sx + 1) * 0.5));
+    let blood_r = (lit_r * 0.98 * umbra) + (0.14 * soft_term);
+    let blood_g = lit_g * 0.29 * umbra;
+    let blood_b = lit_b * 0.13 * umbra;
+
+    let moon_r_ch = mix(lit_r, blood_r, eclipse);
+    let moon_g_ch = mix(lit_g, blood_g, eclipse);
+    let moon_b_ch = mix(lit_b, blood_b, eclipse);
+
+    // Smooth anti-aliased limb blend with starfield & corona
+    let alpha = 1 - smoothstep(moon_r - 0.012, moon_r + 0.012, dist);
+    let final_r = mix(out_r, moon_r_ch, alpha);
+    let final_g = mix(out_g, moon_g_ch, alpha);
+    let final_b = mix(out_b, moon_b_ch, alpha);
+
+    pack_rgba(final_r, final_g, final_b, 1)
+  }
+}
+
+test "trig approximations, packing, and lunar shader produce lit moon and dark sky" {
+  assert_eq(sin_approx(0).abs() < 0.001, true);
+  assert_eq((cos_approx(0) - 1).abs() < 0.001, true);
+  assert_eq((sin_approx(1.5707963267948966) - 1).abs() < 0.001, true);
+
+  let packed = pack_rgba(0.5, 0.25, 1, 1);
+  assert_eq(unpack_r(packed), 127);
+  assert_eq(unpack_g(packed), 63);
+  assert_eq(unpack_b(packed), 255);
+
+  // Full moon center pixel should be significantly brighter than deep space corner
+  let center = shade_lunar_pixel(32, 32, 64, 64, 0, 1.5707963267948966, 0);
+  let corner = shade_lunar_pixel(1, 1, 64, 64, 0, 1.5707963267948966, 0);
+  assert_eq(unpack_r(center) > 80, true);
+  assert_eq(unpack_r(center) > unpack_r(corner), true);
+
+  // Blood moon eclipse shifts center to red-dominant channel
+  let blood = shade_lunar_pixel(32, 32, 64, 64, 0, 1.5707963267948966, 1);
+  assert_eq(unpack_r(blood) > (unpack_b(blood) * 2), true);
+}

@@ -16,6 +16,13 @@ Every example in this directory is statically verified and executed by the autom
 | 10 | [10_js_ts_ffi_interop.spl](10_js_ts_ffi_interop.spl) | `FromJs`/`ToJs`, `extern fn` / `async extern fn`, `JsRef[T]`, exported `pub fn` FFI boundary validation |
 | 11 | [11_mini_app_order_pipeline.spl](11_mini_app_order_pipeline.spl) | End-to-end mini-app combining ADTs, structs, traits, row polymorphism, UFCS, pipes, `?`, async effects, JSON & test mocks |
 
+## Full Package & WebAssembly Examples
+
+| Project | Highlights |
+| --- | --- |
+| [wasm-game/](wasm-game/README.md) | Multi-module SPL v6 Paddle Bounce arcade physics kernel compiled via JS → WebAssembly (`dist/game.wasm`) + playable `index.html` |
+| [lunar/](lunar/README.md) | Procedural 3D lunar pixel shader (craters, maria, phases, Earthshine, Blood Moon eclipse, starfield) compiled from pure SPL v6 → JS → WebAssembly linear-memory framebuffer (`dist/lunar.wasm`) + interactive `index.html` |
+
 ## Running Examples with the CLI
 
 ```bash

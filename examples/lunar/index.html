@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SPL v6 Lunar Shader — Compiled to WebAssembly</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #03060f;
+      --panel: rgba(11, 17, 32, 0.84);
+      --border: rgba(148, 163, 184, 0.18);
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #93c5fd;
+      --crimson: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+      padding: 20px;
+      background: radial-gradient(circle at 50% 35%, #0c1630 0%, var(--bg) 72%);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    header {
+      text-align: center;
+      max-width: 680px;
+    }
+    h1 {
+      margin: 0 0 4px;
+      font-size: 1.35rem;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      color: #f8fafc;
+    }
+    .subtitle {
+      font-size: 0.84rem;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .stage {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 12px;
+      border-radius: 18px;
+      background: rgba(2, 6, 23, 0.72);
+      border: 1px solid var(--border);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }
+    canvas {
+      width: min(76vw, 480px);
+      height: min(76vw, 480px);
+      border-radius: 12px;
+      display: block;
+      cursor: grab;
+      image-rendering: auto;
+    }
+    canvas:active { cursor: grabbing; }
+    .badge {
+      position: absolute;
+      top: 22px;
+      left: 22px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(3, 7, 18, 0.72);
+      border: 1px solid var(--border);
+      font-size: 0.76rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: var(--accent);
+      backdrop-filter: blur(8px);
+      pointer-events: none;
+    }
+    .stats {
+      position: absolute;
+      top: 22px;
+      right: 22px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(3, 7, 18, 0.72);
+      border: 1px solid var(--border);
+      font-size: 0.74rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: var(--muted);
+      backdrop-filter: blur(8px);
+      pointer-events: none;
+    }
+    .controls {
+      width: min(92vw, 560px);
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px 18px;
+      padding: 14px 18px;
+      border-radius: 14px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(12px);
+    }
+    .row-full {
+      grid-column: 1 / -1;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    label.slider {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    label.slider .top {
+      display: flex;
+      justify-content: space-between;
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    input[type="range"] {
+      width: 100%;
+      accent-color: #60a5fa;
+      cursor: pointer;
+    }
+    button, select {
+      background: rgba(30, 41, 59, 0.9);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font: inherit;
+      font-size: 0.8rem;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+    button:hover, select:hover {
+      background: rgba(51, 65, 85, 0.95);
+      border-color: rgba(147, 197, 253, 0.45);
+    }
+    button.active {
+      background: rgba(37, 99, 235, 0.35);
+      border-color: rgba(147, 197, 253, 0.65);
+      color: #eff6ff;
+    }
+    button.blood.active {
+      background: rgba(185, 28, 28, 0.42);
+      border-color: rgba(248, 113, 113, 0.75);
+      color: #fee2e2;
+    }
+    .hint {
+      font-size: 0.76rem;
+      color: var(--muted);
+      text-align: center;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    code { color: #cbd5e1; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>SPL v6 Lunar Pixel Shader — WebAssembly</h1>
+    <div class="subtitle">Compiled from <code>src/shader.spl</code> → JS → <code>dist/lunar.wasm</code> (<span id="wasm-size">-</span>)</div>
+  </header>
+
+  <div class="stage">
+    <canvas id="lunar-canvas" width="280" height="280"></canvas>
+    <div class="badge" id="phase-badge">Loading WASM…</div>
+    <div class="stats" id="perf-stats">-- ms · -- fps</div>
+  </div>
+
+  <div class="controls">
+    <div class="row-full">
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button id="btn-play" class="active">Pause</button>
+        <button id="btn-orbit" class="active">Auto Phase</button>
+        <button id="btn-eclipse" class="blood">Blood Moon</button>
+      </div>
+      <div style="display:flex; align-items:center; gap:6px; font-size:0.78rem; color:var(--muted);">
+        <span>Res:</span>
+        <select id="res-select">
+          <option value="200">200×200</option>
+          <option value="280" selected>280×280</option>
+          <option value="360">360×360</option>
+          <option value="440">440×440</option>
+        </select>
+      </div>
+    </div>
+
+    <label class="slider">
+      <span class="top"><span>Lunar Phase</span><span id="val-phase">0.85 rad</span></span>
+      <input id="slider-phase" type="range" min="-3.1416" max="3.1416" step="0.01" value="0.85" />
+    </label>
+
+    <label class="slider">
+      <span class="top"><span>Eclipse Umbra</span><span id="val-eclipse">0%</span></span>
+      <input id="slider-eclipse" type="range" min="0" max="1" step="0.01" value="0" />
+    </label>
+  </div>
+
+  <div class="hint">Drag horizontally on the Moon to scrub lunar phase · 100% pure SPL v6 shader executing in WebAssembly linear memory</div>
+
+  <script src="./dist/lunar.wasm.js"></script>
+  <script>
+    (async () => {
+      const canvas = document.getElementById("lunar-canvas");
+      const ctx = canvas.getContext("2d");
+      const phaseBadge = document.getElementById("phase-badge");
+      const perfStats = document.getElementById("perf-stats");
+      const wasmSizeEl = document.getElementById("wasm-size");
+      const btnPlay = document.getElementById("btn-play");
+      const btnOrbit = document.getElementById("btn-orbit");
+      const btnEclipse = document.getElementById("btn-eclipse");
+      const resSelect = document.getElementById("res-select");
+      const sliderPhase = document.getElementById("slider-phase");
+      const sliderEclipse = document.getElementById("slider-eclipse");
+      const valPhase = document.getElementById("val-phase");
+      const valEclipse = document.getElementById("val-eclipse");
+
+      function decodeBase64(b64) {
+        const bin = atob(b64);
+        const out = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+        return out;
+      }
+
+      async function loadWasmBytes() {
+        if (window.location.protocol !== "file:") {
+          try {
+            const resp = await fetch("./dist/lunar.wasm");
+            if (resp.ok) return new Uint8Array(await resp.arrayBuffer());
+          } catch {
+            // fall through to bundled base64
+          }
+        }
+        if (typeof window.__SPL_LUNAR_WASM_BASE64__ === "string") {
+          return decodeBase64(window.__SPL_LUNAR_WASM_BASE64__);
+        }
+        throw new Error("Could not load dist/lunar.wasm. Run: node examples/lunar/scripts/build_wasm.mjs");
+      }
+
+      function phaseNameFromRad(rad) {
+        const twoPi = Math.PI * 2;
+        const shifted = rad + Math.PI / 2;
+        const norm = (((shifted % twoPi) + twoPi) % twoPi) / twoPi;
+        if (norm < 0.0625 || norm >= 0.9375) return "New Moon";
+        if (norm < 0.1875) return "Waxing Crescent";
+        if (norm < 0.3125) return "First Quarter";
+        if (norm < 0.4375) return "Waxing Gibbous";
+        if (norm < 0.5625) return "Full Moon";
+        if (norm < 0.6875) return "Waning Gibbous";
+        if (norm < 0.8125) return "Last Quarter";
+        return "Waning Crescent";
+      }
+
+      const bytes = await loadWasmBytes();
+      wasmSizeEl.textContent = `${bytes.byteLength} bytes`;
+      const { instance } = await WebAssembly.instantiate(bytes);
+      const wasm = instance.exports;
+
+      let width = Number(resSelect.value);
+      let height = width;
+      canvas.width = width;
+      canvas.height = height;
+      let imageData = ctx.createImageData(width, height);
+
+      let playing = true;
+      let autoPhase = true;
+      let timeSec = 0;
+      let phaseRad = 0.85;
+      let eclipse = 0;
+      let lastTs = performance.now();
+      let smoothMs = 0;
+
+      resSelect.addEventListener("change", () => {
+        width = Number(resSelect.value);
+        height = width;
+        canvas.width = width;
+        canvas.height = height;
+        imageData = ctx.createImageData(width, height);
+      });
+
+      btnPlay.addEventListener("click", () => {
+        playing = !playing;
+        btnPlay.textContent = playing ? "Pause" : "Play";
+        btnPlay.classList.toggle("active", playing);
+      });
+
+      btnOrbit.addEventListener("click", () => {
+        autoPhase = !autoPhase;
+        btnOrbit.classList.toggle("active", autoPhase);
+      });
+
+      btnEclipse.addEventListener("click", () => {
+        eclipse = eclipse > 0.5 ? 0 : 1;
+        sliderEclipse.value = String(eclipse);
+        valEclipse.textContent = `${Math.round(eclipse * 100)}%`;
+        btnEclipse.classList.toggle("active", eclipse > 0.5);
+      });
+
+      sliderPhase.addEventListener("input", () => {
+        autoPhase = false;
+        btnOrbit.classList.remove("active");
+        phaseRad = Number(sliderPhase.value);
+      });
+
+      sliderEclipse.addEventListener("input", () => {
+        eclipse = Number(sliderEclipse.value);
+        valEclipse.textContent = `${Math.round(eclipse * 100)}%`;
+        btnEclipse.classList.toggle("active", eclipse > 0.5);
+      });
+
+      let dragging = false;
+      let dragStartX = 0;
+      let dragStartPhase = 0;
+      canvas.addEventListener("pointerdown", (e) => {
+        dragging = true;
+        autoPhase = false;
+        btnOrbit.classList.remove("active");
+        dragStartX = e.clientX;
+        dragStartPhase = phaseRad;
+        canvas.setPointerCapture(e.pointerId);
+      });
+      canvas.addEventListener("pointermove", (e) => {
+        if (!dragging) return;
+        const dx = e.clientX - dragStartX;
+        phaseRad = dragStartPhase + dx * 0.014;
+      });
+      canvas.addEventListener("pointerup", () => { dragging = false; });
+
+      function frame(now) {
+        const dt = Math.min(0.1, (now - lastTs) / 1000);
+        lastTs = now;
+
+        if (playing) {
+          timeSec += dt;
+          if (autoPhase) {
+            phaseRad += dt * 0.42;
+            if (phaseRad > Math.PI) phaseRad -= Math.PI * 2;
+          }
+        }
+
+        const wrappedPhase = ((((phaseRad + Math.PI) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) - Math.PI;
+        sliderPhase.value = wrappedPhase.toFixed(2);
+        valPhase.textContent = `${wrappedPhase.toFixed(2)} rad`;
+
+        const t0 = performance.now();
+        wasm.render_frame(width, height, timeSec, wrappedPhase, eclipse);
+        const renderMs = performance.now() - t0;
+        smoothMs = smoothMs === 0 ? renderMs : smoothMs * 0.88 + renderMs * 0.12;
+
+        const fb = new Uint8ClampedArray(wasm.memory.buffer, 0, width * height * 4);
+        imageData.data.set(fb);
+        ctx.putImageData(imageData, 0, 0);
+
+        const label = phaseNameFromRad(wrappedPhase);
+        phaseBadge.textContent = eclipse > 0.5 ? `Blood Moon · ${label}` : label;
+        const estFps = Math.min(120, Math.round(1000 / Math.max(smoothMs, 1)));
+        perfStats.textContent = `${smoothMs.toFixed(1)} ms · ~${estFps} fps`;
+
+        requestAnimationFrame(frame);
+      }
+
+      requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>

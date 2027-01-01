@@ -1,0 +1,77 @@
+// Lunar Shader — Domain Types, Phase Classification & Scene Description
+module types;
+
+pub enum LunarPhase {
+  NewMoon,
+  WaxingCrescent,
+  FirstQuarter,
+  WaxingGibbous,
+  FullMoon,
+  WaningGibbous,
+  LastQuarter,
+  WaningCrescent,
+}
+
+pub struct LunarScene {
+  time_sec: number,
+  phase_rad: number,
+  eclipse: number,
+  width: number,
+  height: number,
+}
+
+pub trait SceneLabel {
+  fn describe(self) -> string;
+}
+
+pub fn phase_name(p: LunarPhase) -> string {
+  match p {
+    LunarPhase::NewMoon => "New Moon",
+    LunarPhase::WaxingCrescent => "Waxing Crescent",
+    LunarPhase::FirstQuarter => "First Quarter",
+    LunarPhase::WaxingGibbous => "Waxing Gibbous",
+    LunarPhase::FullMoon => "Full Moon",
+    LunarPhase::WaningGibbous => "Waning Gibbous",
+    LunarPhase::LastQuarter => "Last Quarter",
+    LunarPhase::WaningCrescent => "Waning Crescent",
+  }
+}
+
+pub fn classify_phase(phase_rad: number) -> LunarPhase {
+  let two_pi = 6.283185307179586;
+  let shifted = phase_rad + 1.5707963267948966;
+  let wraps = (shifted / two_pi).floor();
+  let norm = (shifted - (wraps * two_pi)) / two_pi;
+  if (norm < 0.0625) or (norm >= 0.9375) {
+    LunarPhase::NewMoon
+  } else if norm < 0.1875 {
+    LunarPhase::WaxingCrescent
+  } else if norm < 0.3125 {
+    LunarPhase::FirstQuarter
+  } else if norm < 0.4375 {
+    LunarPhase::WaxingGibbous
+  } else if norm < 0.5625 {
+    LunarPhase::FullMoon
+  } else if norm < 0.6875 {
+    LunarPhase::WaningGibbous
+  } else if norm < 0.8125 {
+    LunarPhase::LastQuarter
+  } else {
+    LunarPhase::WaningCrescent
+  }
+}
+
+impl SceneLabel for LunarScene {
+  fn describe(self) -> string {
+    let phase = phase_name(classify_phase(self.phase_rad));
+    let mode = if self.eclipse > 0.5 { "Blood Moon Eclipse" } else { "Lunar Orbit" };
+    `${mode} · ${phase} · ${self.width}x${self.height}`
+  }
+}
+
+test "classify_phase maps orbital angles to lunar phase names" {
+  assert_eq(phase_name(classify_phase(-1.5707963267948966)), "New Moon");
+  assert_eq(phase_name(classify_phase(0)), "First Quarter");
+  assert_eq(phase_name(classify_phase(1.5707963267948966)), "Full Moon");
+  assert_eq(phase_name(classify_phase(3.141592653589793)), "Last Quarter");
+}
