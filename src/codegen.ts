@@ -39,7 +39,7 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
   let tmpId = 0;
   const freshTmp = (prefix = "__t"): string => `${prefix}${++tmpId}`;
 
-  const isAsyncExpr = (expr: Expr): boolean => {
+  const isAsyncExpr = (expr: Expr, polyParamNames?: Set<string>): boolean => {
     switch (expr.kind) {
       case "method_call": {
         const info = checked.exprInfo.get(expr);
@@ -48,71 +48,97 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
           const fn = checked.functions.get(info.methodCall.targetName);
           if (fn?.isAsync) return true;
         }
-        if (isAsyncExpr(expr.object)) return true;
-        if (expr.args.some(isAsyncExpr)) return true;
+        if (isAsyncExpr(expr.object, polyParamNames)) return true;
+        if (expr.args.some((a) => isAsyncExpr(a, polyParamNames))) return true;
         if (info?.methodCall?.targetName === "arr.map" || info?.methodCall?.targetName === "arr.filter") {
-          if (expr.args[0] && callbackIsAsync(expr.args[0])) return true;
+          if (
+            expr.args[0] &&
+            (callbackIsAsync(expr.args[0]) ||
+              (expr.args[0].kind === "ident" && Boolean(polyParamNames?.has(expr.args[0].name))))
+          ) {
+            return true;
+          }
         }
         return false;
       }
       case "call": {
         if (expr.callee.kind === "ident") {
+          if (polyParamNames?.has(expr.callee.name)) return true;
           const fn = checked.functions.get(expr.callee.name);
           if (fn?.isAsync) return true;
-          if (fn?.isEffectPolymorphic && expr.args.some(callbackIsAsync)) return true;
-          if ((expr.callee.name === "map" || expr.callee.name === "filter") && expr.args[1] && callbackIsAsync(expr.args[1])) {
+          if (
+            fn?.isEffectPolymorphic &&
+            expr.args.some(
+              (a) => callbackIsAsync(a) || (a.kind === "ident" && Boolean(polyParamNames?.has(a.name)))
+            )
+          ) {
+            return true;
+          }
+          if (
+            (expr.callee.name === "map" || expr.callee.name === "filter") &&
+            expr.args[1] &&
+            (callbackIsAsync(expr.args[1]) ||
+              (expr.args[1].kind === "ident" && Boolean(polyParamNames?.has(expr.args[1].name))))
+          ) {
             return true;
           }
           const ext = checked.externs.get(expr.callee.name);
           if (ext?.isAsync) return true;
         }
-        return isAsyncExpr(expr.callee) || expr.args.some(isAsyncExpr);
+        return isAsyncExpr(expr.callee, polyParamNames) || expr.args.some((a) => isAsyncExpr(a, polyParamNames));
       }
       case "block":
-        return expr.stmts.some(isAsyncStmt) || Boolean(expr.tail && isAsyncExpr(expr.tail));
+        return expr.stmts.some((s) => isAsyncStmt(s, polyParamNames)) || Boolean(expr.tail && isAsyncExpr(expr.tail, polyParamNames));
       case "if_expr":
-        return isAsyncExpr(expr.cond) || isAsyncExpr(expr.thenBranch) || Boolean(expr.elseBranch && isAsyncExpr(expr.elseBranch));
+        return (
+          isAsyncExpr(expr.cond, polyParamNames) ||
+          isAsyncExpr(expr.thenBranch, polyParamNames) ||
+          Boolean(expr.elseBranch && isAsyncExpr(expr.elseBranch, polyParamNames))
+        );
       case "match_expr":
-        return isAsyncExpr(expr.scrutinee) || expr.arms.some((a) => isAsyncExpr(a.body) || Boolean(a.guard && isAsyncExpr(a.guard)));
+        return (
+          isAsyncExpr(expr.scrutinee, polyParamNames) ||
+          expr.arms.some((a) => isAsyncExpr(a.body, polyParamNames) || Boolean(a.guard && isAsyncExpr(a.guard, polyParamNames)))
+        );
       case "loop_expr":
-        return isAsyncExpr(expr.body);
+        return isAsyncExpr(expr.body, polyParamNames);
       case "while_expr":
-        return isAsyncExpr(expr.cond) || isAsyncExpr(expr.body);
+        return isAsyncExpr(expr.cond, polyParamNames) || isAsyncExpr(expr.body, polyParamNames);
       case "for_expr":
-        return isAsyncExpr(expr.iter) || isAsyncExpr(expr.body);
+        return isAsyncExpr(expr.iter, polyParamNames) || isAsyncExpr(expr.body, polyParamNames);
       case "with_effects":
-        return isAsyncExpr(expr.body);
+        return isAsyncExpr(expr.body, polyParamNames);
       case "binary":
-        return isAsyncExpr(expr.left) || isAsyncExpr(expr.right);
+        return isAsyncExpr(expr.left, polyParamNames) || isAsyncExpr(expr.right, polyParamNames);
       case "unary":
-        return isAsyncExpr(expr.operand);
+        return isAsyncExpr(expr.operand, polyParamNames);
       case "pipe":
-        return isAsyncExpr(expr.left) || isAsyncExpr(expr.right);
+        return isAsyncExpr(expr.left, polyParamNames) || isAsyncExpr(expr.right, polyParamNames);
       case "try_prop":
-        return isAsyncExpr(expr.expr);
+        return isAsyncExpr(expr.expr, polyParamNames);
       case "return_expr":
-        return Boolean(expr.value && isAsyncExpr(expr.value));
+        return Boolean(expr.value && isAsyncExpr(expr.value, polyParamNames));
       case "array_lit":
       case "tuple_lit":
-        return expr.elems.some(isAsyncExpr);
+        return expr.elems.some((e) => isAsyncExpr(e, polyParamNames));
       case "record_lit":
       case "struct_lit":
-        return expr.fields.some((f) => isAsyncExpr(f.value));
+        return expr.fields.some((f) => isAsyncExpr(f.value, polyParamNames));
       case "field":
-        return isAsyncExpr(expr.object);
+        return isAsyncExpr(expr.object, polyParamNames);
       case "index":
-        return isAsyncExpr(expr.object) || isAsyncExpr(expr.index);
+        return isAsyncExpr(expr.object, polyParamNames) || isAsyncExpr(expr.index, polyParamNames);
       case "template_str":
-        return expr.parts.some((p) => p.kind === "expr" && isAsyncExpr(p.expr));
+        return expr.parts.some((p) => p.kind === "expr" && isAsyncExpr(p.expr, polyParamNames));
       default:
         return false;
     }
   };
 
-  const isAsyncStmt = (s: Stmt): boolean => {
-    if (s.kind === "let_stmt") return isAsyncExpr(s.init);
-    if (s.kind === "assign_stmt") return isAsyncExpr(s.value);
-    return isAsyncExpr(s.expr);
+  const isAsyncStmt = (s: Stmt, polyParamNames?: Set<string>): boolean => {
+    if (s.kind === "let_stmt") return isAsyncExpr(s.init, polyParamNames);
+    if (s.kind === "assign_stmt") return isAsyncExpr(s.value, polyParamNames);
+    return isAsyncExpr(s.expr, polyParamNames);
   };
 
   const callbackIsAsync = (expr: Expr): boolean => {
@@ -731,13 +757,13 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
       }
 
       case "block": {
-        const asyncBlock = ectx.asyncMode && isAsyncExpr(expr);
+        const asyncBlock = ectx.asyncMode && isAsyncExpr(expr, ectx.polyParamNames);
         const body = emitBlockBody(expr, ectx, true);
         return asyncBlock ? `(await (async () => {\n${body}\n})())` : `((() => {\n${body}\n})())`;
       }
 
       case "if_expr": {
-        const asyncIf = ectx.asyncMode && isAsyncExpr(expr);
+        const asyncIf = ectx.asyncMode && isAsyncExpr(expr, ectx.polyParamNames);
         const cond = emitExpr(expr.cond, ectx);
         const thenBody = emitBlockBody(expr.thenBranch, ectx, true);
         const elseBody = expr.elseBranch
@@ -750,7 +776,7 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
       }
 
       case "match_expr": {
-        const asyncMatch = ectx.asyncMode && isAsyncExpr(expr);
+        const asyncMatch = ectx.asyncMode && isAsyncExpr(expr, ectx.polyParamNames);
         const scrutVar = freshTmp("__m");
         const scrutJs = emitExpr(expr.scrutinee, ectx);
         const armsJs = expr.arms
@@ -765,14 +791,14 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
       }
 
       case "loop_expr": {
-        const asyncLoop = ectx.asyncMode && isAsyncExpr(expr);
+        const asyncLoop = ectx.asyncMode && isAsyncExpr(expr, ectx.polyParamNames);
         const body = emitBlockBody(expr.body, ectx, false);
         const code = `while (true) {\n${body}\n}\nreturn null;`;
         return asyncLoop ? `(await (async () => {\n${code}\n})())` : `((() => {\n${code}\n})())`;
       }
 
       case "while_expr": {
-        const asyncWhile = ectx.asyncMode && isAsyncExpr(expr);
+        const asyncWhile = ectx.asyncMode && isAsyncExpr(expr, ectx.polyParamNames);
         const cond = emitExpr(expr.cond, ectx);
         const body = emitBlockBody(expr.body, ectx, false);
         const code = `while (${cond}) {\n${body}\n}\nreturn null;`;
@@ -780,7 +806,7 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
       }
 
       case "for_expr": {
-        const asyncFor = ectx.asyncMode && isAsyncExpr(expr);
+        const asyncFor = ectx.asyncMode && isAsyncExpr(expr, ectx.polyParamNames);
         const iter = emitExpr(expr.iter, ectx);
         const body = emitBlockBody(expr.body, ectx, false);
         const code = `for (let ${expr.binding} of ${iter}) {\n${body}\n}\nreturn null;`;
@@ -805,7 +831,7 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
       }
 
       case "with_effects": {
-        const asyncWith = ectx.asyncMode || isAsyncExpr(expr.body);
+        const asyncWith = ectx.asyncMode || isAsyncExpr(expr.body, ectx.polyParamNames);
         const overrides = `{ ${expr.handlers.map((h) => `${JSON.stringify(h.effectName)}: ${emitExpr(h.handlerExpr, ectx)}`).join(", ")} }`;
         const bodyJs = emitBlockBody(expr.body, { ...ectx, asyncMode: asyncWith }, true);
         if (asyncWith) {

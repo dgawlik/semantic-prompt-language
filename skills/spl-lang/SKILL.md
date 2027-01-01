@@ -108,7 +108,7 @@ spl context . --deps-only
 - **Array / HOFs**: `arr[i]`, `.get(i)`, `.set(i, v)`, `.len()`, `.push(v)`, `.pop()`, `.map(f)`, `.filter(f)`, `map(arr, f)`, `filter(arr, f)`
 - **Collections & JSON**: `Map[K, V]()` (`.get`/`.set`/`.has`/`.len`), `Set[T]()` (`.add`/`.has`/`.len`), `json_parse(s)`, `json_stringify(v)`
 - **Reflection & FFI**: `meta[T]()` (`.name`, `.module`, `.kind`, `.fields`, `.construct(args)`), `from_js[T](raw)`, `to_js(v)`, `JsRef(raw)`
-- **Core Effects**: `fs.{read_file, write_file, exists}`, `net.{fetch}`, `proc.{run}`, `env.{get}`, `clock.{now_ms}`, `rand.{next}`, `io.{println}`
+- **Core Effects**: `fs.{read_file, write_file, exists}`, `net.{fetch, request, get, post, put, patch, delete, head, options, trace}`, `proc.{run}`, `env.{get}`, `clock.{now_ms}`, `rand.{next}`, `io.{println}`
 
 
 ## 5. EBNF Grammar

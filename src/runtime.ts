@@ -1,4 +1,6 @@
 import * as fs from "node:fs/promises";
+import * as http from "node:http";
+import * as https from "node:https";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -1390,6 +1392,24 @@ export async function splCallJsAsync<T>(
 // 8. Scoped Effect Context & Standard Shims (SPEC §5, §8.2)
 // ============================================================================
 
+export interface SplHttpHeader {
+  name: string;
+  value: string;
+}
+
+export interface SplHttpRequest {
+  method: string;
+  url: string;
+  headers?: SplHttpHeader[];
+  body?: SplOption<string> | string | null;
+}
+
+export interface SplHttpResponse {
+  status: number;
+  body: string;
+  headers: SplHttpHeader[];
+}
+
 export interface SplEffectContext {
   fs?: {
     read_file(p: string): Promise<SplResult<string, { code: string; message: string }>>;
@@ -1398,6 +1418,15 @@ export interface SplEffectContext {
   };
   net?: {
     fetch(url: string): Promise<SplResult<{ status: number; body: string }, { code: string; message: string }>>;
+    request(req: SplHttpRequest): Promise<SplResult<SplHttpResponse, { code: string; message: string }>>;
+    get(url: string, headers?: SplHttpHeader[]): Promise<SplResult<SplHttpResponse, { code: string; message: string }>>;
+    post(url: string, headers: SplHttpHeader[], body: string): Promise<SplResult<SplHttpResponse, { code: string; message: string }>>;
+    put(url: string, headers: SplHttpHeader[], body: string): Promise<SplResult<SplHttpResponse, { code: string; message: string }>>;
+    patch(url: string, headers: SplHttpHeader[], body: string): Promise<SplResult<SplHttpResponse, { code: string; message: string }>>;
+    delete(url: string, headers?: SplHttpHeader[]): Promise<SplResult<SplHttpResponse, { code: string; message: string }>>;
+    head(url: string, headers?: SplHttpHeader[]): Promise<SplResult<SplHttpResponse, { code: string; message: string }>>;
+    options(url: string, headers?: SplHttpHeader[]): Promise<SplResult<SplHttpResponse, { code: string; message: string }>>;
+    trace(url: string, headers?: SplHttpHeader[]): Promise<SplResult<SplHttpResponse, { code: string; message: string }>>;
   };
   proc?: {
     run(cmd: string, args: string[]): Promise<SplResult<{ code: number; stdout: string; stderr: string }, { code: string; message: string }>>;
@@ -1447,17 +1476,110 @@ export function createDefaultFx(): SplEffectContext {
         }
       },
     },
-    net: {
-      async fetch(url: string) {
+    net: (() => {
+      const DESC_HDR = makeRecordDesc([
+        { name: "name", type: DESC_STRING, mutable: true },
+        { name: "value", type: DESC_STRING, mutable: true },
+      ]);
+      const doRequest = async (req: SplHttpRequest): Promise<SplResult<SplHttpResponse, { code: string; message: string }>> => {
         try {
-          const res = await fetch(url);
-          const body = await res.text();
-          return Ok(splRecord({ status: splNormNum(res.status, "net.status"), body }));
+          const method = String(req.method || "GET").toUpperCase();
+          const hdrs = new Headers();
+          if (Array.isArray(req.headers)) {
+            for (const h of req.headers) {
+              if (h && typeof h.name === "string" && typeof h.value === "string") {
+                hdrs.append(h.name, h.value);
+              }
+            }
+          }
+          let rawBody: string | undefined;
+          if (typeof req.body === "string") {
+            rawBody = req.body;
+          } else if (req.body && isEnumTag(req.body, "Option", "Some")) {
+            rawBody = String((req.body as unknown as { _values: unknown[] })._values[0] ?? "");
+          }
+          if (method === "TRACE") {
+            // Fetch API forbids TRACE per spec; use Node's http/https so `net.trace` works end-to-end.
+            const parsed = new URL(req.url);
+            const mod = parsed.protocol === "https:" ? https : http;
+            const rawHdrs: Record<string, string> = {};
+            hdrs.forEach((v, k) => {
+              rawHdrs[k] = v;
+            });
+            const nodeRes = await new Promise<{ status: number; body: string; headers: SplHttpHeader[] }>((resolve, reject) => {
+              const r = mod.request(parsed, { method: "TRACE", headers: rawHdrs }, (res) => {
+                const chunks: Buffer[] = [];
+                res.on("data", (c: Buffer) => chunks.push(c));
+                res.on("end", () => {
+                  const respHeaders: SplHttpHeader[] = [];
+                  for (const [k, v] of Object.entries(res.headers)) {
+                    if (typeof v === "string") respHeaders.push(splRecord({ name: k, value: v }, DESC_HDR));
+                    else if (Array.isArray(v)) {
+                      for (const item of v) respHeaders.push(splRecord({ name: k, value: item }, DESC_HDR));
+                    }
+                  }
+                  resolve({
+                    status: splNormNum(res.statusCode ?? 0, "net.status"),
+                    body: Buffer.concat(chunks).toString("utf8"),
+                    headers: respHeaders,
+                  });
+                });
+              });
+              r.on("error", reject);
+              r.end();
+            });
+            return Ok(
+              splRecord({
+                status: nodeRes.status,
+                body: nodeRes.body,
+                headers: splArray(DESC_HDR, nodeRes.headers),
+              })
+            );
+          }
+
+          const init: RequestInit = { method, headers: hdrs };
+          if (rawBody !== undefined && method !== "GET" && method !== "HEAD") {
+            init.body = rawBody;
+          }
+          const res = await fetch(req.url, init);
+          const body = method === "HEAD" ? "" : await res.text();
+          const respHeaders: SplHttpHeader[] = [];
+          res.headers.forEach((value, name) => {
+            respHeaders.push(splRecord({ name, value }, DESC_HDR));
+          });
+          return Ok(
+            splRecord({
+              status: splNormNum(res.status, "net.status"),
+              body,
+              headers: splArray(DESC_HDR, respHeaders),
+            })
+          );
         } catch (err) {
           return Err({ code: "NetError", message: err instanceof Error ? err.message : String(err) });
         }
-      },
-    },
+      };
+
+      return {
+        async fetch(url: string) {
+          try {
+            const res = await fetch(url);
+            const body = await res.text();
+            return Ok(splRecord({ status: splNormNum(res.status, "net.status"), body }));
+          } catch (err) {
+            return Err({ code: "NetError", message: err instanceof Error ? err.message : String(err) });
+          }
+        },
+        request: doRequest,
+        get: (url: string, headers: SplHttpHeader[] = []) => doRequest({ method: "GET", url, headers }),
+        post: (url: string, headers: SplHttpHeader[], body: string) => doRequest({ method: "POST", url, headers, body }),
+        put: (url: string, headers: SplHttpHeader[], body: string) => doRequest({ method: "PUT", url, headers, body }),
+        patch: (url: string, headers: SplHttpHeader[], body: string) => doRequest({ method: "PATCH", url, headers, body }),
+        delete: (url: string, headers: SplHttpHeader[] = []) => doRequest({ method: "DELETE", url, headers }),
+        head: (url: string, headers: SplHttpHeader[] = []) => doRequest({ method: "HEAD", url, headers }),
+        options: (url: string, headers: SplHttpHeader[] = []) => doRequest({ method: "OPTIONS", url, headers }),
+        trace: (url: string, headers: SplHttpHeader[] = []) => doRequest({ method: "TRACE", url, headers }),
+      };
+    })(),
     proc: {
       async run(cmd: string, args: string[]) {
         try {

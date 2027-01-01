@@ -385,7 +385,7 @@ export async function instantiateSplWasm(
         const descId = intr.__w_enum_desc(val);
         const tagId = intr.__w_enum_tag(val);
         const desc = descriptorsMap.get(descId) ?? rt.DESC_OBJECT;
-        const enumName = desc.name;
+        const enumName = desc.name.split("[")[0];
         const tagName = meta.enumTags[tagId] ?? "Unknown";
         const vlen = intr.__w_enum_vlen(val);
         const fklen = intr.__w_enum_fklen(val);
@@ -453,7 +453,8 @@ export async function instantiateSplWasm(
 
       // Enum
       if (typeof obj[rt.SPL_ENUM_TAG] === "string") {
-        const enumName = (obj[rt.SPL_ENUM_NAME] as string) ?? metaDesc?.name ?? "Option";
+        const rawEnumName = (obj[rt.SPL_ENUM_NAME] as string) ?? metaDesc?.name ?? "Option";
+        const enumName = rawEnumName.split("[")[0];
         const tagName = obj[rt.SPL_ENUM_TAG] as string;
         const descId = hintDescId ?? descIdByEnumName.get(enumName) ?? DESC_ID_OPTION;
         const tagId = tagIdByName.get(tagName) ?? 0;
@@ -483,10 +484,11 @@ export async function instantiateSplWasm(
       // Tuple
       if (metaDesc?.kind === "Tuple" && Array.isArray(obj)) {
         const descId = hintDescId ?? DESC_ID_OBJECT;
+        const elemHints = descSpecById.get(descId)?.elemDescIds;
         const wTup = intr.__w_new_tuple(descId, obj.length);
         seen.set(obj, wTup);
         for (let i = 0; i < obj.length; i++) {
-          intr.__w_tup_set(wTup, i, jsToWasm(obj[i], undefined, seen));
+          intr.__w_tup_set(wTup, i, jsToWasm(obj[i], elemHints?.[i], seen));
         }
         return wTup;
       }
@@ -494,10 +496,11 @@ export async function instantiateSplWasm(
       // Array
       if (Array.isArray(obj)) {
         const descId = hintDescId ?? DESC_ID_OBJECT;
+        const elemHint = descSpecById.get(descId)?.elemDescId;
         const wArr = intr.__w_new_array(descId, obj.length);
         seen.set(obj, wArr);
         for (let i = 0; i < obj.length; i++) {
-          intr.__w_arr_push(wArr, jsToWasm(obj[i], undefined, seen));
+          intr.__w_arr_push(wArr, jsToWasm(obj[i], elemHint, seen));
         }
         return wArr;
       }

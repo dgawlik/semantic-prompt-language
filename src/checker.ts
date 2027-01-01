@@ -2181,6 +2181,45 @@ function checkEffectMethodCall(
     case "net.fetch":
       if (argTys[0]) solver.constrain(argTys[0], TY_STRING, span);
       return makeResultTy(makeMutRecordTy({ status: TY_NUMBER, body: TY_STRING }), errRec);
+    case "net.request": {
+      const hdrTy = makeMutRecordTy({ name: TY_STRING, value: TY_STRING });
+      const reqTy = makeMutRecordTy({
+        method: TY_STRING,
+        url: TY_STRING,
+        headers: makeArrayTy(hdrTy),
+        body: makeOptionTy(TY_STRING),
+      });
+      if (argTys[0]) solver.constrain(argTys[0], reqTy, span);
+      return makeResultTy(
+        makeMutRecordTy({ status: TY_NUMBER, body: TY_STRING, headers: makeArrayTy(hdrTy) }),
+        errRec
+      );
+    }
+    case "net.get":
+    case "net.delete":
+    case "net.head":
+    case "net.options":
+    case "net.trace": {
+      const hdrTy = makeMutRecordTy({ name: TY_STRING, value: TY_STRING });
+      if (argTys[0]) solver.constrain(argTys[0], TY_STRING, span);
+      if (argTys[1]) solver.constrain(argTys[1], makeArrayTy(hdrTy), span);
+      return makeResultTy(
+        makeMutRecordTy({ status: TY_NUMBER, body: TY_STRING, headers: makeArrayTy(hdrTy) }),
+        errRec
+      );
+    }
+    case "net.post":
+    case "net.put":
+    case "net.patch": {
+      const hdrTy = makeMutRecordTy({ name: TY_STRING, value: TY_STRING });
+      if (argTys[0]) solver.constrain(argTys[0], TY_STRING, span);
+      if (argTys[1]) solver.constrain(argTys[1], makeArrayTy(hdrTy), span);
+      if (argTys[2]) solver.constrain(argTys[2], TY_STRING, span);
+      return makeResultTy(
+        makeMutRecordTy({ status: TY_NUMBER, body: TY_STRING, headers: makeArrayTy(hdrTy) }),
+        errRec
+      );
+    }
     case "proc.run":
       if (argTys[0]) solver.constrain(argTys[0], TY_STRING, span);
       if (argTys[1]) solver.constrain(argTys[1], makeArrayTy(TY_STRING), span);

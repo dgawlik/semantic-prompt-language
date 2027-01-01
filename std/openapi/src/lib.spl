@@ -1,0 +1,1040 @@
+// std::openapi — Pure SPL v6 OpenAPI 3.0.x Parser & Validator (JSON & YAML)
+// 100% pure (zero effects), backed by `std/yaml` (YAML 1.2 JSON superset).
+// Compiles & runs identically on ESM JS and native WasmGC (`--target wasm-gc`).
+
+module openapi;
+
+import yaml as yaml_pkg;
+import yaml::{YamlValue, YamlEntry, yaml_get};
+
+// ============================================================================
+// 1. Public OpenAPI 3.0 Data Model
+// ============================================================================
+
+pub enum HttpMethod {
+  Get,
+  Put,
+  Post,
+  Delete,
+  Options,
+  Head,
+  Patch,
+  Trace,
+}
+
+pub enum ParamLocation {
+  Query,
+  Header,
+  Path,
+  Cookie,
+}
+
+pub enum SchemaType {
+  SString,
+  SNumber,
+  SInteger,
+  SBoolean,
+  SArray,
+  SObject,
+  SAny,
+}
+
+pub struct OpenApiError {
+  code: string,
+  path: string,
+  message: string,
+}
+
+pub struct OpenApiInfo {
+  title: string,
+  version: string,
+  description: Option[string],
+  terms_of_service: Option[string],
+}
+
+pub struct OpenApiServer {
+  url: string,
+  description: Option[string],
+}
+
+pub struct OpenApiTag {
+  name: string,
+  description: Option[string],
+}
+
+pub struct SchemaProperty {
+  name: string,
+  schema: OpenApiSchema,
+}
+
+pub struct OpenApiSchema {
+  ref_target: Option[string],
+  schema_type: SchemaType,
+  format: Option[string],
+  description: Option[string],
+  nullable: boolean,
+  enum_values: Array[string],
+  required: Array[string],
+  properties: Array[SchemaProperty],
+  items: Option[OpenApiSchema],
+  all_of: Array[OpenApiSchema],
+  one_of: Array[OpenApiSchema],
+  any_of: Array[OpenApiSchema],
+}
+
+pub struct MediaTypeEntry {
+  media_type: string,
+  schema: Option[OpenApiSchema],
+}
+
+pub struct OpenApiParameter {
+  name: string,
+  location: ParamLocation,
+  required: boolean,
+  description: Option[string],
+  schema: Option[OpenApiSchema],
+  ref_target: Option[string],
+}
+
+pub struct OpenApiRequestBody {
+  description: Option[string],
+  required: boolean,
+  content: Array[MediaTypeEntry],
+  ref_target: Option[string],
+}
+
+pub struct OpenApiResponse {
+  status: string,
+  description: string,
+  content: Array[MediaTypeEntry],
+  ref_target: Option[string],
+}
+
+pub struct OpenApiOperation {
+  method: HttpMethod,
+  operation_id: Option[string],
+  summary: Option[string],
+  description: Option[string],
+  tags: Array[string],
+  deprecated: boolean,
+  parameters: Array[OpenApiParameter],
+  request_body: Option[OpenApiRequestBody],
+  responses: Array[OpenApiResponse],
+}
+
+pub struct OpenApiPathItem {
+  path: string,
+  summary: Option[string],
+  description: Option[string],
+  operations: Array[OpenApiOperation],
+}
+
+pub struct NamedSchema {
+  name: string,
+  schema: OpenApiSchema,
+}
+
+pub struct OpenApiSecurityScheme {
+  scheme_type: string,
+  name: Option[string],
+  location: Option[string],
+  scheme: Option[string],
+  bearer_format: Option[string],
+}
+
+pub struct NamedSecurityScheme {
+  name: string,
+  scheme: OpenApiSecurityScheme,
+}
+
+pub struct OpenApiComponents {
+  schemas: Array[NamedSchema],
+  security_schemes: Array[NamedSecurityScheme],
+}
+
+pub struct OpenApiDoc {
+  openapi: string,
+  info: OpenApiInfo,
+  servers: Array[OpenApiServer],
+  paths: Array[OpenApiPathItem],
+  components: OpenApiComponents,
+  tags: Array[OpenApiTag],
+}
+
+// ============================================================================
+// 2. Public Helper & Query Functions
+// ============================================================================
+
+pub fn method_name(m: HttpMethod) -> string {
+  match m {
+    HttpMethod::Get => "GET",
+    HttpMethod::Put => "PUT",
+    HttpMethod::Post => "POST",
+    HttpMethod::Delete => "DELETE",
+    HttpMethod::Options => "OPTIONS",
+    HttpMethod::Head => "HEAD",
+    HttpMethod::Patch => "PATCH",
+    HttpMethod::Trace => "TRACE",
+  }
+}
+
+pub fn param_location_name(loc: ParamLocation) -> string {
+  match loc {
+    ParamLocation::Query => "query",
+    ParamLocation::Header => "header",
+    ParamLocation::Path => "path",
+    ParamLocation::Cookie => "cookie",
+  }
+}
+
+pub fn schema_type_name(st: SchemaType) -> string {
+  match st {
+    SchemaType::SString => "string",
+    SchemaType::SNumber => "number",
+    SchemaType::SInteger => "integer",
+    SchemaType::SBoolean => "boolean",
+    SchemaType::SArray => "array",
+    SchemaType::SObject => "object",
+    SchemaType::SAny => "any",
+  }
+}
+
+pub fn list_endpoints(doc: OpenApiDoc) -> Array[string] {
+  let out: Array[string] = [];
+  let i = 0;
+  while i < doc.paths.len() {
+    match doc.paths[i] {
+      Some(pi) => {
+        let j = 0;
+        while j < pi.operations.len() {
+          match pi.operations[j] {
+            Some(op) => {
+              out.push(`${method_name(op.method)} ${pi.path}`);
+            },
+            None => {},
+          }
+          j = j + 1;
+        }
+      },
+      None => {},
+    }
+    i = i + 1;
+  }
+  out
+}
+
+pub fn find_operation(doc: OpenApiDoc, path: string, method: HttpMethod) -> Option[OpenApiOperation] {
+  let target_m = method_name(method);
+  let i = 0;
+  while i < doc.paths.len() {
+    match doc.paths[i] {
+      Some(pi) => {
+        if pi.path == path {
+          let j = 0;
+          while j < pi.operations.len() {
+            match pi.operations[j] {
+              Some(op) => {
+                if method_name(op.method) == target_m {
+                  return Some(op);
+                }
+              },
+              None => {},
+            }
+            j = j + 1;
+          }
+        }
+      },
+      None => {},
+    }
+    i = i + 1;
+  }
+  None
+}
+
+// Resolve local `#/components/schemas/<Name>` references
+pub fn resolve_schema_ref(doc: OpenApiDoc, ref_str: string) -> Option[OpenApiSchema] {
+  let prefix = "#/components/schemas/";
+  if !ref_str.starts_with(prefix) {
+    return None;
+  }
+  let parts = ref_str.split("/");
+  if parts.len() != 4 {
+    return None;
+  }
+  let target_name = match parts[3] {
+    Some(s) => s,
+    None => "",
+  };
+  let i = 0;
+  while i < doc.components.schemas.len() {
+    match doc.components.schemas[i] {
+      Some(ns) => {
+        if ns.name == target_name {
+          return Some(ns.schema);
+        }
+      },
+      None => {},
+    }
+    i = i + 1;
+  }
+  None
+}
+
+// ============================================================================
+// 3. Internal Extraction & Validation Helpers
+// ============================================================================
+
+fn oa_err(code: string, path: string, message: string) -> OpenApiError {
+  OpenApiError { code: code, path: path, message: message }
+}
+
+fn require_map(v: YamlValue, path: string) -> Result[Array[YamlEntry], OpenApiError] {
+  match v {
+    YamlValue::YMap(entries) => Ok(entries),
+    _ => Err(oa_err("E_INVALID_TYPE", path, "Expected object/mapping")),
+  }
+}
+
+fn require_str_field(obj: YamlValue, field: string, path: string) -> Result[string, OpenApiError] {
+  match yaml_get(obj, field) {
+    None => Err(oa_err("E_MISSING_FIELD", `${path}.${field}`, `Missing required field '${field}'`)),
+    Some(val) => match val {
+      YamlValue::YStr(s) => Ok(s),
+      YamlValue::YNum(n) => Ok(n.to[string]()),
+      _ => Err(oa_err("E_INVALID_TYPE", `${path}.${field}`, `Field '${field}' must be a string`)),
+    },
+  }
+}
+
+fn opt_str_field(obj: YamlValue, field: string, path: string) -> Result[Option[string], OpenApiError] {
+  match yaml_get(obj, field) {
+    None => Ok(None),
+    Some(val) => match val {
+      YamlValue::YNull => Ok(None),
+      YamlValue::YStr(s) => Ok(Some(s)),
+      _ => Err(oa_err("E_INVALID_TYPE", `${path}.${field}`, `Field '${field}' must be a string`)),
+    },
+  }
+}
+
+fn opt_bool_field(obj: YamlValue, field: string, default_val: boolean, path: string) -> Result[boolean, OpenApiError] {
+  match yaml_get(obj, field) {
+    None => Ok(default_val),
+    Some(val) => match val {
+      YamlValue::YNull => Ok(default_val),
+      YamlValue::YBool(b) => Ok(b),
+      _ => Err(oa_err("E_INVALID_TYPE", `${path}.${field}`, `Field '${field}' must be a boolean`)),
+    },
+  }
+}
+
+fn opt_str_array(obj: YamlValue, field: string, path: string) -> Result[Array[string], OpenApiError] {
+  let out: Array[string] = [];
+  match yaml_get(obj, field) {
+    None => Ok(out),
+    Some(val) => match val {
+      YamlValue::YNull => Ok(out),
+      YamlValue::YSeq(items) => {
+        let i = 0;
+        while i < items.len() {
+          match items[i] {
+            Some(el) => match el {
+              YamlValue::YStr(s) => {
+                out.push(s);
+              },
+              YamlValue::YNum(n) => {
+                out.push(n.to[string]());
+              },
+              YamlValue::YBool(b) => {
+                out.push(if b { "true" } else { "false" });
+              },
+              _ => {
+                return Err(oa_err("E_INVALID_TYPE", `${path}.${field}[${i.to[string]()}]`, "Expected scalar string entry"));
+              },
+            },
+            None => {},
+          }
+          i = i + 1;
+        }
+        Ok(out)
+      },
+      _ => Err(oa_err("E_INVALID_TYPE", `${path}.${field}`, `Field '${field}' must be an array`)),
+    },
+  }
+}
+
+fn parse_http_method(raw: string) -> Option[HttpMethod] {
+  let m = raw.to_lower();
+  if m == "get" { Some(HttpMethod::Get) }
+  else if m == "put" { Some(HttpMethod::Put) }
+  else if m == "post" { Some(HttpMethod::Post) }
+  else if m == "delete" { Some(HttpMethod::Delete) }
+  else if m == "options" { Some(HttpMethod::Options) }
+  else if m == "head" { Some(HttpMethod::Head) }
+  else if m == "patch" { Some(HttpMethod::Patch) }
+  else if m == "trace" { Some(HttpMethod::Trace) }
+  else { None }
+}
+
+fn parse_param_location(raw: string, path: string) -> Result[ParamLocation, OpenApiError] {
+  if raw == "query" { Ok(ParamLocation::Query) }
+  else if raw == "header" { Ok(ParamLocation::Header) }
+  else if raw == "path" { Ok(ParamLocation::Path) }
+  else if raw == "cookie" { Ok(ParamLocation::Cookie) }
+  else { Err(oa_err("E_INVALID_PARAM", path, `Invalid parameter 'in' location '${raw}' (expected query|header|path|cookie)`)) }
+}
+
+fn parse_schema_type(raw: string, path: string) -> Result[SchemaType, OpenApiError] {
+  if raw == "string" { Ok(SchemaType::SString) }
+  else if raw == "number" { Ok(SchemaType::SNumber) }
+  else if raw == "integer" { Ok(SchemaType::SInteger) }
+  else if raw == "boolean" { Ok(SchemaType::SBoolean) }
+  else if raw == "array" { Ok(SchemaType::SArray) }
+  else if raw == "object" { Ok(SchemaType::SObject) }
+  else { Err(oa_err("E_INVALID_TYPE", path, `Unsupported OpenAPI 3.0 schema type '${raw}'`)) }
+}
+
+// ============================================================================
+// 4. OpenAPI 3.0 Recursive Section Parsers
+// ============================================================================
+
+fn parse_schema_list(obj: YamlValue, field: string, path: string) -> Result[Array[OpenApiSchema], OpenApiError] {
+  let out: Array[OpenApiSchema] = [];
+  match yaml_get(obj, field) {
+    None => Ok(out),
+    Some(val) => match val {
+      YamlValue::YNull => Ok(out),
+      YamlValue::YSeq(items) => {
+        let i = 0;
+        while i < items.len() {
+          match items[i] {
+            Some(item) => {
+              let s = parse_schema(item, `${path}.${field}[${i.to[string]()}]`)?;
+              out.push(s);
+            },
+            None => {},
+          }
+          i = i + 1;
+        }
+        Ok(out)
+      },
+      _ => Err(oa_err("E_INVALID_TYPE", `${path}.${field}`, `Expected array for '${field}'`)),
+    },
+  }
+}
+
+fn parse_schema(v: YamlValue, path: string) -> Result[OpenApiSchema, OpenApiError] {
+  let _entries = require_map(v, path)?;
+  let ref_target = opt_str_field(v, "$ref", path)?;
+  let format = opt_str_field(v, "format", path)?;
+  let description = opt_str_field(v, "description", path)?;
+  let nullable = opt_bool_field(v, "nullable", false, path)?;
+  let enum_values = opt_str_array(v, "enum", path)?;
+  let required = opt_str_array(v, "required", path)?;
+
+  let schema_type = match opt_str_field(v, "type", path)? {
+    Some(t) => parse_schema_type(t, `${path}.type`)?,
+    None => SchemaType::SAny,
+  };
+
+  let properties: Array[SchemaProperty] = [];
+  match yaml_get(v, "properties") {
+    None => {},
+    Some(pval) => match pval {
+      YamlValue::YNull => {},
+      YamlValue::YMap(prop_entries) => {
+        let i = 0;
+        while i < prop_entries.len() {
+          match prop_entries[i] {
+            Some(pe) => {
+              let ps = parse_schema(pe.value, `${path}.properties.${pe.key}`)?;
+              properties.push(SchemaProperty { name: pe.key, schema: ps });
+            },
+            None => {},
+          }
+          i = i + 1;
+        }
+      },
+      _ => {
+        return Err(oa_err("E_INVALID_TYPE", `${path}.properties`, "Schema 'properties' must be an object"));
+      },
+    },
+  }
+
+  let items = match yaml_get(v, "items") {
+    None => None,
+    Some(iv) => match iv {
+      YamlValue::YNull => None,
+      _ => Some(parse_schema(iv, `${path}.items`)?),
+    },
+  };
+
+  let all_of = parse_schema_list(v, "allOf", path)?;
+  let one_of = parse_schema_list(v, "oneOf", path)?;
+  let any_of = parse_schema_list(v, "anyOf", path)?;
+
+  Ok(OpenApiSchema {
+    ref_target: ref_target,
+    schema_type: schema_type,
+    format: format,
+    description: description,
+    nullable: nullable,
+    enum_values: enum_values,
+    required: required,
+    properties: properties,
+    items: items,
+    all_of: all_of,
+    one_of: one_of,
+    any_of: any_of,
+  })
+}
+
+fn parse_content_map(obj: YamlValue, path: string) -> Result[Array[MediaTypeEntry], OpenApiError] {
+  let out: Array[MediaTypeEntry] = [];
+  match yaml_get(obj, "content") {
+    None => Ok(out),
+    Some(cval) => match cval {
+      YamlValue::YNull => Ok(out),
+      YamlValue::YMap(entries) => {
+        let i = 0;
+        while i < entries.len() {
+          match entries[i] {
+            Some(e) => {
+              let _mt_map = require_map(e.value, `${path}.content.${e.key}`)?;
+              let sch = match yaml_get(e.value, "schema") {
+                None => None,
+                Some(sv) => match sv {
+                  YamlValue::YNull => None,
+                  _ => Some(parse_schema(sv, `${path}.content.${e.key}.schema`)?),
+                },
+              };
+              out.push(MediaTypeEntry { media_type: e.key, schema: sch });
+            },
+            None => {},
+          }
+          i = i + 1;
+        }
+        Ok(out)
+      },
+      _ => Err(oa_err("E_INVALID_TYPE", `${path}.content`, "'content' must be a media-type object")),
+    },
+  }
+}
+
+fn parse_parameter(v: YamlValue, path: string) -> Result[OpenApiParameter, OpenApiError] {
+  let _entries = require_map(v, path)?;
+  let ref_target = opt_str_field(v, "$ref", path)?;
+  match ref_target {
+    Some(_) => {
+      return Ok(OpenApiParameter {
+        name: "",
+        location: ParamLocation::Query,
+        required: false,
+        description: None,
+        schema: None,
+        ref_target: ref_target,
+      });
+    },
+    None => {},
+  }
+  let name = require_str_field(v, "name", path)?;
+  let in_raw = require_str_field(v, "in", path)?;
+  let location = parse_param_location(in_raw, `${path}.in`)?;
+  let required = opt_bool_field(v, "required", false, path)?;
+  match location {
+    ParamLocation::Path => {
+      if !required {
+        return Err(oa_err("E_INVALID_PARAM", path, `Path parameter '${name}' must set 'required: true' (OpenAPI 3.0)`));
+      }
+    },
+    _ => {},
+  }
+  let description = opt_str_field(v, "description", path)?;
+  let schema = match yaml_get(v, "schema") {
+    None => None,
+    Some(sv) => match sv {
+      YamlValue::YNull => None,
+      _ => Some(parse_schema(sv, `${path}.schema`)?),
+    },
+  };
+  Ok(OpenApiParameter {
+    name: name,
+    location: location,
+    required: required,
+    description: description,
+    schema: schema,
+    ref_target: None,
+  })
+}
+
+fn parse_request_body(v: YamlValue, path: string) -> Result[OpenApiRequestBody, OpenApiError] {
+  let _entries = require_map(v, path)?;
+  let ref_target = opt_str_field(v, "$ref", path)?;
+  match ref_target {
+    Some(_) => {
+      let empty_c: Array[MediaTypeEntry] = [];
+      return Ok(OpenApiRequestBody {
+        description: None,
+        required: false,
+        content: empty_c,
+        ref_target: ref_target,
+      });
+    },
+    None => {},
+  }
+  let description = opt_str_field(v, "description", path)?;
+  let required = opt_bool_field(v, "required", false, path)?;
+  let content = parse_content_map(v, path)?;
+  if content.len() == 0 {
+    return Err(oa_err("E_MISSING_FIELD", `${path}.content`, "requestBody requires a non-empty 'content' map"));
+  }
+  Ok(OpenApiRequestBody {
+    description: description,
+    required: required,
+    content: content,
+    ref_target: None,
+  })
+}
+
+fn parse_response(status: string, v: YamlValue, path: string) -> Result[OpenApiResponse, OpenApiError] {
+  let _entries = require_map(v, path)?;
+  let ref_target = opt_str_field(v, "$ref", path)?;
+  match ref_target {
+    Some(_) => {
+      let empty_c: Array[MediaTypeEntry] = [];
+      return Ok(OpenApiResponse {
+        status: status,
+        description: "",
+        content: empty_c,
+        ref_target: ref_target,
+      });
+    },
+    None => {},
+  }
+  let description = require_str_field(v, "description", path)?;
+  let content = parse_content_map(v, path)?;
+  Ok(OpenApiResponse {
+    status: status,
+    description: description,
+    content: content,
+    ref_target: None,
+  })
+}
+
+fn parse_operation(method: HttpMethod, v: YamlValue, path: string) -> Result[OpenApiOperation, OpenApiError] {
+  let _entries = require_map(v, path)?;
+  let operation_id = opt_str_field(v, "operationId", path)?;
+  let summary = opt_str_field(v, "summary", path)?;
+  let description = opt_str_field(v, "description", path)?;
+  let tags = opt_str_array(v, "tags", path)?;
+  let deprecated = opt_bool_field(v, "deprecated", false, path)?;
+
+  let parameters: Array[OpenApiParameter] = [];
+  match yaml_get(v, "parameters") {
+    None => {},
+    Some(pval) => match pval {
+      YamlValue::YNull => {},
+      YamlValue::YSeq(pitems) => {
+        let i = 0;
+        while i < pitems.len() {
+          match pitems[i] {
+            Some(pv) => {
+              let p = parse_parameter(pv, `${path}.parameters[${i.to[string]()}]`)?;
+              parameters.push(p);
+            },
+            None => {},
+          }
+          i = i + 1;
+        }
+      },
+      _ => {
+        return Err(oa_err("E_INVALID_TYPE", `${path}.parameters`, "'parameters' must be an array"));
+      },
+    },
+  }
+
+  let request_body = match yaml_get(v, "requestBody") {
+    None => None,
+    Some(rbv) => match rbv {
+      YamlValue::YNull => None,
+      _ => Some(parse_request_body(rbv, `${path}.requestBody`)?),
+    },
+  };
+
+  let responses: Array[OpenApiResponse] = [];
+  match yaml_get(v, "responses") {
+    None => {
+      return Err(oa_err("E_MISSING_FIELD", `${path}.responses`, "Operation requires a 'responses' object"));
+    },
+    Some(rval) => match rval {
+      YamlValue::YMap(rentries) => {
+        let i = 0;
+        while i < rentries.len() {
+          match rentries[i] {
+            Some(re) => {
+              let resp = parse_response(re.key, re.value, `${path}.responses.${re.key}`)?;
+              responses.push(resp);
+            },
+            None => {},
+          }
+          i = i + 1;
+        }
+      },
+      _ => {
+        return Err(oa_err("E_INVALID_TYPE", `${path}.responses`, "'responses' must be an object"));
+      },
+    },
+  }
+  if responses.len() == 0 {
+    return Err(oa_err("E_MISSING_FIELD", `${path}.responses`, "Operation must define at least one response"));
+  }
+
+  Ok(OpenApiOperation {
+    method: method,
+    operation_id: operation_id,
+    summary: summary,
+    description: description,
+    tags: tags,
+    deprecated: deprecated,
+    parameters: parameters,
+    request_body: request_body,
+    responses: responses,
+  })
+}
+
+fn parse_info(v: YamlValue) -> Result[OpenApiInfo, OpenApiError] {
+  let _entries = require_map(v, "$.info")?;
+  let title = require_str_field(v, "title", "$.info")?;
+  let version = require_str_field(v, "version", "$.info")?;
+  let description = opt_str_field(v, "description", "$.info")?;
+  let terms_of_service = opt_str_field(v, "termsOfService", "$.info")?;
+  Ok(OpenApiInfo {
+    title: title,
+    version: version,
+    description: description,
+    terms_of_service: terms_of_service,
+  })
+}
+
+fn parse_servers(doc: YamlValue) -> Result[Array[OpenApiServer], OpenApiError] {
+  let out: Array[OpenApiServer] = [];
+  match yaml_get(doc, "servers") {
+    None => Ok(out),
+    Some(val) => match val {
+      YamlValue::YNull => Ok(out),
+      YamlValue::YSeq(items) => {
+        let i = 0;
+        while i < items.len() {
+          match items[i] {
+            Some(sv) => {
+              let p = `$.servers[${i.to[string]()}]`;
+              let _e = require_map(sv, p)?;
+              let url = require_str_field(sv, "url", p)?;
+              let description = opt_str_field(sv, "description", p)?;
+              out.push(OpenApiServer { url: url, description: description });
+            },
+            None => {},
+          }
+          i = i + 1;
+        }
+        Ok(out)
+      },
+      _ => Err(oa_err("E_INVALID_TYPE", "$.servers", "'servers' must be an array")),
+    },
+  }
+}
+
+fn parse_tags(doc: YamlValue) -> Result[Array[OpenApiTag], OpenApiError] {
+  let out: Array[OpenApiTag] = [];
+  match yaml_get(doc, "tags") {
+    None => Ok(out),
+    Some(val) => match val {
+      YamlValue::YNull => Ok(out),
+      YamlValue::YSeq(items) => {
+        let i = 0;
+        while i < items.len() {
+          match items[i] {
+            Some(tv) => {
+              let p = `$.tags[${i.to[string]()}]`;
+              let _e = require_map(tv, p)?;
+              let name = require_str_field(tv, "name", p)?;
+              let description = opt_str_field(tv, "description", p)?;
+              out.push(OpenApiTag { name: name, description: description });
+            },
+            None => {},
+          }
+          i = i + 1;
+        }
+        Ok(out)
+      },
+      _ => Err(oa_err("E_INVALID_TYPE", "$.tags", "'tags' must be an array")),
+    },
+  }
+}
+
+fn parse_paths(doc: YamlValue) -> Result[Array[OpenApiPathItem], OpenApiError] {
+  let out: Array[OpenApiPathItem] = [];
+  match yaml_get(doc, "paths") {
+    None => Err(oa_err("E_MISSING_FIELD", "$.paths", "OpenAPI 3.0 document requires top-level 'paths' object")),
+    Some(pval) => match pval {
+      YamlValue::YMap(path_entries) => {
+        let i = 0;
+        while i < path_entries.len() {
+          match path_entries[i] {
+            Some(pe) => {
+              let pkey = pe.key;
+              if !pkey.starts_with("/") {
+                return Err(oa_err("E_INVALID_PATH", `$.paths.${pkey}`, `Path key '${pkey}' must begin with '/'`));
+              }
+              let ppath = `$.paths.${pkey}`;
+              let item_entries = require_map(pe.value, ppath)?;
+              let summary = opt_str_field(pe.value, "summary", ppath)?;
+              let description = opt_str_field(pe.value, "description", ppath)?;
+              let ops: Array[OpenApiOperation] = [];
+              let j = 0;
+              while j < item_entries.len() {
+                match item_entries[j] {
+                  Some(oe) => {
+                    match parse_http_method(oe.key) {
+                      Some(m) => {
+                        let op = parse_operation(m, oe.value, `${ppath}.${oe.key}`)?;
+                        ops.push(op);
+                      },
+                      None => {},
+                    }
+                  },
+                  None => {},
+                }
+                j = j + 1;
+              }
+              out.push(OpenApiPathItem {
+                path: pkey,
+                summary: summary,
+                description: description,
+                operations: ops,
+              });
+            },
+            None => {},
+          }
+          i = i + 1;
+        }
+        Ok(out)
+      },
+      _ => Err(oa_err("E_INVALID_TYPE", "$.paths", "'paths' must be an object")),
+    },
+  }
+}
+
+fn parse_components(doc: YamlValue) -> Result[OpenApiComponents, OpenApiError] {
+  let schemas: Array[NamedSchema] = [];
+  let security_schemes: Array[NamedSecurityScheme] = [];
+  match yaml_get(doc, "components") {
+    None => Ok(OpenApiComponents { schemas: schemas, security_schemes: security_schemes }),
+    Some(comp_val) => match comp_val {
+      YamlValue::YNull => Ok(OpenApiComponents { schemas: schemas, security_schemes: security_schemes }),
+      _ => {
+        let _c = require_map(comp_val, "$.components")?;
+        match yaml_get(comp_val, "schemas") {
+          None => {},
+          Some(sval) => match sval {
+            YamlValue::YNull => {},
+            YamlValue::YMap(sentries) => {
+              let i = 0;
+              while i < sentries.len() {
+                match sentries[i] {
+                  Some(se) => {
+                    let s = parse_schema(se.value, `$.components.schemas.${se.key}`)?;
+                    schemas.push(NamedSchema { name: se.key, schema: s });
+                  },
+                  None => {},
+                }
+                i = i + 1;
+              }
+            },
+            _ => {
+              return Err(oa_err("E_INVALID_TYPE", "$.components.schemas", "'components.schemas' must be an object"));
+            },
+          },
+        }
+        match yaml_get(comp_val, "securitySchemes") {
+          None => {},
+          Some(ssval) => match ssval {
+            YamlValue::YNull => {},
+            YamlValue::YMap(ssentries) => {
+              let i = 0;
+              while i < ssentries.len() {
+                match ssentries[i] {
+                  Some(sse) => {
+                    let sp = `$.components.securitySchemes.${sse.key}`;
+                    let _m = require_map(sse.value, sp)?;
+                    let stype = require_str_field(sse.value, "type", sp)?;
+                    let sname = opt_str_field(sse.value, "name", sp)?;
+                    let sloc = opt_str_field(sse.value, "in", sp)?;
+                    let sscheme = opt_str_field(sse.value, "scheme", sp)?;
+                    let bfmt = opt_str_field(sse.value, "bearerFormat", sp)?;
+                    security_schemes.push(NamedSecurityScheme {
+                      name: sse.key,
+                      scheme: OpenApiSecurityScheme {
+                        scheme_type: stype,
+                        name: sname,
+                        location: sloc,
+                        scheme: sscheme,
+                        bearer_format: bfmt,
+                      },
+                    });
+                  },
+                  None => {},
+                }
+                i = i + 1;
+              }
+            },
+            _ => {
+              return Err(oa_err("E_INVALID_TYPE", "$.components.securitySchemes", "'components.securitySchemes' must be an object"));
+            },
+          },
+        }
+        Ok(OpenApiComponents { schemas: schemas, security_schemes: security_schemes })
+      },
+    },
+  }
+}
+
+fn build_openapi_doc(root: YamlValue) -> Result[OpenApiDoc, OpenApiError] {
+  let _r = require_map(root, "$")?;
+  let version = require_str_field(root, "openapi", "$")?;
+  if !version.starts_with("3.0.") {
+    return Err(oa_err(
+      "E_UNSUPPORTED_VERSION",
+      "$.openapi",
+      `Unsupported OpenAPI version '${version}' (expected 3.0.x)`
+    ));
+  }
+  let info_val = match yaml_get(root, "info") {
+    Some(iv) => iv,
+    None => return Err(oa_err("E_MISSING_FIELD", "$.info", "OpenAPI 3.0 document requires top-level 'info' object")),
+  };
+  let info = parse_info(info_val)?;
+  let servers = parse_servers(root)?;
+  let paths = parse_paths(root)?;
+  let components = parse_components(root)?;
+  let tags = parse_tags(root)?;
+
+  Ok(OpenApiDoc {
+    openapi: version,
+    info: info,
+    servers: servers,
+    paths: paths,
+    components: components,
+    tags: tags,
+  })
+}
+
+// ============================================================================
+// 5. Public Entrypoints (Auto-Detect JSON/YAML, Explicit JSON, Explicit YAML)
+// ============================================================================
+
+pub fn parse_yaml(input: string) -> Result[OpenApiDoc, OpenApiError] {
+  let root = match yaml_pkg.parse(input) {
+    Ok(v) => v,
+    Err(e) => return Err(oa_err("E_SYNTAX", `$:line ${e.line.to[string]()}`, e.message)),
+  };
+  build_openapi_doc(root)
+}
+
+pub fn parse_json(input: string) -> Result[OpenApiDoc, OpenApiError] {
+  let trimmed = input.trim();
+  if !trimmed.starts_with("{") {
+    return Err(oa_err("E_SYNTAX", "$", "OpenAPI JSON document must start with '{'"));
+  }
+  let root = match yaml_pkg.parse(trimmed) {
+    Ok(v) => v,
+    Err(e) => return Err(oa_err("E_SYNTAX", `$:line ${e.line.to[string]()}`, e.message)),
+  };
+  build_openapi_doc(root)
+}
+
+// Auto-detects JSON (starts with `{`) or YAML 1.2
+pub fn parse(input: string) -> Result[OpenApiDoc, OpenApiError] {
+  let trimmed = input.trim();
+  if trimmed.starts_with("{") {
+    parse_json(trimmed)
+  } else {
+    parse_yaml(input)
+  }
+}
+
+// ============================================================================
+// 6. Embedded Unit Tests (YAML, JSON, Equivalence, $ref & Validation Errors)
+// ============================================================================
+
+test "parses full OpenAPI 3.0.3 Petstore specification from YAML" {
+  let yaml_spec = "openapi: 3.0.3\ninfo:\n  title: Petstore API\n  version: 1.2.0\n  description: Sample SPL OpenAPI spec\nservers:\n  - url: https://api.petstore.dev/v1\n    description: Production\ntags:\n  - name: pets\n    description: Pet operations\npaths:\n  /pets:\n    get:\n      operationId: listPets\n      summary: List all pets\n      tags:\n        - pets\n      parameters:\n        - name: limit\n          in: query\n          required: false\n          schema:\n            type: integer\n            format: int32\n      responses:\n        \"200\":\n          description: A paged array of pets\n          content:\n            application/json:\n              schema:\n                type: array\n                items:\n                  $ref: \"#/components/schemas/Pet\"\n    post:\n      operationId: createPet\n      requestBody:\n        required: true\n        content:\n          application/json:\n            schema:\n              $ref: \"#/components/schemas/Pet\"\n      responses:\n        \"201\":\n          description: Created\n  /pets/{petId}:\n    get:\n      operationId: getPet\n      parameters:\n        - name: petId\n          in: path\n          required: true\n          schema:\n            type: string\n      responses:\n        \"200\":\n          description: Expected response\ncomponents:\n  schemas:\n    Pet:\n      type: object\n      required:\n        - id\n        - name\n      properties:\n        id:\n          type: integer\n          format: int64\n        name:\n          type: string\n        tag:\n          type: string\n          nullable: true\n  securitySchemes:\n    BearerAuth:\n      type: http\n      scheme: bearer\n      bearerFormat: JWT\n";
+
+  let doc = parse(yaml_spec)?;
+  assert_eq(doc.openapi, "3.0.3");
+  assert_eq(doc.info.title, "Petstore API");
+  assert_eq(doc.info.version, "1.2.0");
+  assert_eq(doc.servers.len(), 1);
+  assert_eq(doc.tags.len(), 1);
+
+  let endpoints = list_endpoints(doc);
+  assert_eq(endpoints.len(), 3);
+  assert_eq(endpoints[0], Some("GET /pets"));
+  assert_eq(endpoints[1], Some("POST /pets"));
+  assert_eq(endpoints[2], Some("GET /pets/{petId}"));
+
+  let op = match find_operation(doc, "/pets", HttpMethod::Get) {
+    Some(o) => o,
+    None => {
+      assert(false, "GET /pets not found");
+      return Ok(null);
+    },
+  };
+  assert_eq(op.operation_id, Some("listPets"));
+  assert_eq(op.parameters.len(), 1);
+
+  // Resolve #/components/schemas/Pet
+  let pet_schema = match resolve_schema_ref(doc, "#/components/schemas/Pet") {
+    Some(s) => s,
+    None => {
+      assert(false, "Pet schema ref did not resolve");
+      return Ok(null);
+    },
+  };
+  assert_eq(schema_type_name(pet_schema.schema_type), "object");
+  assert_eq(pet_schema.properties.len(), 3);
+  assert_eq(pet_schema.required.len(), 2);
+  assert_eq(doc.components.security_schemes.len(), 1);
+}
+
+test "parses OpenAPI 3.0.3 specification from pretty-printed multiline JSON" {
+  let json_spec = "{\n  \"openapi\": \"3.0.3\",\n  \"info\": {\n    \"title\": \"Petstore API\",\n    \"version\": \"1.2.0\"\n  },\n  \"servers\": [\n    { \"url\": \"https://api.petstore.dev/v1\" }\n  ],\n  \"paths\": {\n    \"/pets\": {\n      \"get\": {\n        \"operationId\": \"listPets\",\n        \"responses\": {\n          \"200\": {\n            \"description\": \"OK\",\n            \"content\": {\n              \"application/json\": {\n                \"schema\": {\n                  \"type\": \"array\",\n                  \"items\": { \"$ref\": \"#/components/schemas/Pet\" }\n                }\n              }\n            }\n          }\n        }\n      }\n    }\n  },\n  \"components\": {\n    \"schemas\": {\n      \"Pet\": {\n        \"type\": \"object\",\n        \"required\": [\"id\", \"name\"],\n        \"properties\": {\n          \"id\": { \"type\": \"integer\", \"format\": \"int64\" },\n          \"name\": { \"type\": \"string\" }\n        }\n      }\n    }\n  }\n}\n";
+
+  let doc = parse(json_spec)?;
+  assert_eq(doc.openapi, "3.0.3");
+  assert_eq(doc.info.title, "Petstore API");
+  let endpoints = list_endpoints(doc);
+  assert_eq(endpoints.len(), 1);
+  assert_eq(endpoints[0], Some("GET /pets"));
+
+  let pet = resolve_schema_ref(doc, "#/components/schemas/Pet");
+  assert_eq(pet.is_some(), true);
+}
+
+test "validates OpenAPI 3.0 rules and rejects invalid documents with structured errors" {
+  // Reject OpenAPI 2.0 / 3.1
+  let bad_ver = parse("openapi: 3.1.0\ninfo:\n  title: Bad\n  version: 1.0\npaths: {}\n");
+  assert_eq(bad_ver.is_err(), true);
+
+  // Reject path not starting with '/'
+  let bad_path = parse("openapi: 3.0.0\ninfo:\n  title: T\n  version: 1.0\npaths:\n  pets:\n    get:\n      responses:\n        \"200\":\n          description: ok\n");
+  assert_eq(bad_path.is_err(), true);
+
+  // Reject path parameter without required: true
+  let bad_param = parse("openapi: 3.0.3\ninfo:\n  title: T\n  version: 1.0\npaths:\n  /pets/{id}:\n    get:\n      parameters:\n        - name: id\n          in: path\n          required: false\n      responses:\n        \"200\":\n          description: ok\n");
+  assert_eq(bad_param.is_err(), true);
+
+  // Reject operation missing responses
+  let bad_op = parse("openapi: 3.0.3\ninfo:\n  title: T\n  version: 1.0\npaths:\n  /ping:\n    get:\n      summary: Ping\n");
+  assert_eq(bad_op.is_err(), true);
+}

@@ -264,12 +264,17 @@ struct FlowCursor {
 }
 
 fn flow_skip_ws(cur: FlowCursor) -> Null {
-  while cur.pos < cur.chars.len() {
+  let done = false;
+  while (!done) and (cur.pos < cur.chars.len()) {
     let ch = char_at(cur.chars, cur.pos);
     if (ch == " ") or (ch == "\t") or (ch == "\n") {
       cur.pos = cur.pos + 1;
+    } else if ch == "#" {
+      while (cur.pos < cur.chars.len()) and (char_at(cur.chars, cur.pos) != "\n") {
+        cur.pos = cur.pos + 1;
+      }
     } else {
-      break;
+      done = true;
     }
   }
 }
@@ -745,6 +750,19 @@ fn parse_block_seq(cur: BlockCursor, base_indent: number) -> Result[YamlValue, Y
 
 pub fn parse(input: string) -> Result[YamlValue, YamlError] {
   let normalized = normalize_newlines(input);
+
+  // Full YAML 1.2 JSON-superset support: detect multiline top-level flow `{ ... }` or `[ ... ]`
+  let trimmed = normalized.trim();
+  if trimmed.starts_with("{") or trimmed.starts_with("[") {
+    let fcur = FlowCursor { chars: trimmed.split(""), pos: 0, line_no: 1 };
+    let fval = flow_parse_value(fcur)?;
+    flow_skip_ws(fcur);
+    if fcur.pos < fcur.chars.len() {
+      return Err(yaml_err("YamlSyntaxError", "Unexpected trailing characters after flow document", 1));
+    }
+    return Ok(fval);
+  }
+
   let raw_lines = normalized.split("\n");
   let lines: Array[RawLine] = [];
   let i = 0;
