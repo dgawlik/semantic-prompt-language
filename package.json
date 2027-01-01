@@ -10,6 +10,8 @@
   },
   "scripts": {
     "build": "tsc",
+    "build:vscode": "node vscode-spl/package.mjs",
+    "package:vscode": "node vscode-spl/package.mjs",
     "spl": "node dist/src/cli.js",
     "test": "npm run build && node --test dist/test/*.test.js",
     "typecheck": "tsc --noEmit",

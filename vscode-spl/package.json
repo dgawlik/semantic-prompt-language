@@ -1,0 +1,54 @@
+{
+  "name": "spl-lang",
+  "displayName": "SPL v6 Language Support",
+  "description": "Syntax highlighting, snippets, language configuration, and completions for SPL v6 (.spl).",
+  "version": "6.0.0",
+  "publisher": "spl-lang",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets"
+  ],
+  "keywords": [
+    "spl",
+    "spl-v6",
+    "algebraic-subtyping",
+    "syntax-highlighting"
+  ],
+  "activationEvents": [
+    "onLanguage:spl"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "spl",
+        "aliases": [
+          "SPL",
+          "SPL v6",
+          "spl"
+        ],
+        "extensions": [
+          ".spl"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "spl",
+        "scopeName": "source.spl",
+        "path": "./syntaxes/spl.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "spl",
+        "path": "./snippets/spl.code-snippets.json"
+      }
+    ]
+  }
+}

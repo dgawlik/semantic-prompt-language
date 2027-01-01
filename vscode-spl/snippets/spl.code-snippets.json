@@ -1,0 +1,92 @@
+{
+  "SPL Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:name}(${2:param}: ${3:number}) -> ${4:number} {",
+      "  $0",
+      "}"
+    ],
+    "description": "Declare an SPL v6 function"
+  },
+  "SPL Public Function": {
+    "prefix": "pfn",
+    "body": [
+      "pub fn ${1:name}(${2:param}: ${3:number}) -> ${4:number} {",
+      "  $0",
+      "}"
+    ],
+    "description": "Declare a public SPL v6 function"
+  },
+  "SPL Struct": {
+    "prefix": "struct",
+    "body": [
+      "pub struct ${1:Name} {",
+      "  ${2:field}: ${3:string},",
+      "}"
+    ],
+    "description": "Declare a nominal SPL v6 struct"
+  },
+  "SPL Enum ADT": {
+    "prefix": "enum",
+    "body": [
+      "pub enum ${1:Name} {",
+      "  ${2:Unit},",
+      "  ${3:Tuple}(${4:number}),",
+      "  ${5:Named} { ${6:field}: ${7:string} },",
+      "}"
+    ],
+    "description": "Declare a nominally tagged SPL v6 enum ADT"
+  },
+  "SPL Trait": {
+    "prefix": "trait",
+    "body": [
+      "pub trait ${1:Name} {",
+      "  fn ${2:method}(self) -> ${3:string};",
+      "}"
+    ],
+    "description": "Declare an SPL v6 trait"
+  },
+  "SPL Impl": {
+    "prefix": "impl",
+    "body": [
+      "impl ${1:Trait} for ${2:Type} {",
+      "  fn ${3:method}(self) -> ${4:string} {",
+      "    $0",
+      "  }",
+      "}"
+    ],
+    "description": "Implement a trait for a type in SPL v6"
+  },
+  "SPL Async Effect": {
+    "prefix": "aeffect",
+    "body": [
+      "pub async effect ${1:Service} {",
+      "  fn ${2:call}(${3:input}: ${4:string}) -> Result[${5:string}, Error];",
+      "}"
+    ],
+    "description": "Declare a custom async effect trait"
+  },
+  "SPL Match Expression": {
+    "prefix": "match",
+    "body": [
+      "match ${1:value} {",
+      "  ${2:Pattern1} => ${3:expr1},",
+      "  ${4:_} => ${5:expr2},",
+      "}"
+    ],
+    "description": "Exhaustive SPL v6 match expression"
+  },
+  "SPL Unit Test with Effects": {
+    "prefix": "testfx",
+    "body": [
+      "test \"${1:description}\" {",
+      "  with_effects {",
+      "    ${2:clock}: { ${3:now_ms}: () => ${4:0} },",
+      "  } {",
+      "    $0",
+      "  }",
+      "}"
+    ],
+    "description": "SPL v6 unit test with scoped with_effects mocks"
+  }
+}
