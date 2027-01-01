@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   SplCompileError,
   SplTrap,
@@ -464,9 +464,22 @@ async function main(): Promise<void> {
   }
 }
 
-const isEntry =
-  process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
-if (isEntry) {
+function isDirectEntry(): boolean {
+  const arg1 = process.argv[1];
+  if (!arg1) return false;
+  try {
+    const selfPath = fs.realpathSync(fileURLToPath(import.meta.url));
+    const entryPath = fs.realpathSync(path.resolve(arg1));
+    if (process.platform === "win32") {
+      return selfPath.toLowerCase() === entryPath.toLowerCase();
+    }
+    return selfPath === entryPath;
+  } catch {
+    return import.meta.url === pathToFileURL(path.resolve(arg1)).href;
+  }
+}
+
+if (isDirectEntry()) {
   main().catch((err) => {
     console.error(err);
     process.exit(1);

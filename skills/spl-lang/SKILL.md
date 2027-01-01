@@ -7,6 +7,50 @@ description: Author, verify, and audit sound SPL v6 programs and packages. Cover
 
 Follow this workflow whenever authoring, editing, or debugging SPL v6 code in a project.
 
+## 0a. Installation
+
+Clone github repository:
+
+```
+git clone https://github.com/dgawlik/semantic-prompt-language
+```
+
+Install locally:
+
+```
+cd semantic-prompt-language && npm link 
+```
+
+Use 
+
+```
+spl
+```
+
+for help.
+
+## 0b. Usage examples
+
+[Basics and Primitives](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/01_basics_and_primitives.spl)
+
+[Operators and logic](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/02_flat_operators_and_logic.spl)
+
+[ADTs and rows](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/03_algebraic_subtyping_and_rows.spl)
+
+[Traits and operator overloading](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/05_traits_and_operator_overloading.spl)
+
+[Conversions and error handling](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/06_conversions_and_error_handling.spl)
+
+[UFCS and Hofs](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/07_ufcs_pipes_and_hofs.spl)
+
+[Effects, async and mocking](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/08_effects_async_and_mocking.spl)
+
+[Runtime reflection](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/09_runtime_reflection.spl)
+
+[JS Interop](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/10_js_ts_ffi_interop.spl)
+
+
+
 ## 1. Live Dependency & Context Discovery (ALWAYS DO FIRST)
 
 Before writing code in any SPL package (directory containing `spl.toml`), gather exact definitions of all SPL and JS/TS dependencies:

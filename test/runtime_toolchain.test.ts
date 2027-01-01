@@ -329,3 +329,22 @@ test("repository LLM skill exists at skills/spl-lang/SKILL.md with all required 
   assert.match(text, /Flat Binary Operators/i);
   assert.match(text, /Standard Library/i);
 });
+
+test("CLI runs when invoked through a symlinked/junctioned package path (npm link)", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "spl-cli-link-"));
+  try {
+    const linkDir = path.join(tmp, "spl-lang-link");
+    fs.symlinkSync(process.cwd(), linkDir, process.platform === "win32" ? "junction" : "dir");
+    const linkedCli = path.join(linkDir, "dist", "src", "cli.js");
+
+    const helpRes = spawnSync(process.execPath, [linkedCli], { encoding: "utf8" });
+    assert.equal(helpRes.status, 0, helpRes.stderr);
+    assert.match(helpRes.stdout, /USAGE:/);
+
+    const verRes = spawnSync(process.execPath, [linkedCli, "--version"], { encoding: "utf8" });
+    assert.equal(verRes.status, 0, verRes.stderr);
+    assert.match(verRes.stdout.trim(), /^6\.0\.0$/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
