@@ -1,8 +1,0 @@
-[package]
-name = "toml"
-version = "0.1.0"
-kind = "lib"
-entry = "src/lib.spl"
-
-[test]
-timeout_ms = 5000
