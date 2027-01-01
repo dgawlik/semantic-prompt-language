@@ -29,26 +29,6 @@ spl
 
 for help.
 
-## 0b. Usage examples
-
-[Basics and Primitives](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/01_basics_and_primitives.spl)
-
-[Operators and logic](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/02_flat_operators_and_logic.spl)
-
-[ADTs and rows](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/03_algebraic_subtyping_and_rows.spl)
-
-[Traits and operator overloading](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/05_traits_and_operator_overloading.spl)
-
-[Conversions and error handling](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/06_conversions_and_error_handling.spl)
-
-[UFCS and Hofs](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/07_ufcs_pipes_and_hofs.spl)
-
-[Effects, async and mocking](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/08_effects_async_and_mocking.spl)
-
-[Runtime reflection](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/09_runtime_reflection.spl)
-
-[JS Interop](https://github.com/dgawlik/semantic-prompt-language/blob/main/examples/10_js_ts_ffi_interop.spl)
-
 
 
 ## 1. Live Dependency & Context Discovery (ALWAYS DO FIRST)
@@ -99,7 +79,157 @@ spl context . --deps-only
    - Do NOT write `async`/`await` on normal `fn` declarations—async is inferred automatically from `fs`, `net`, `proc`, `ffi_async`, or `async effect`.
    - All effects are denied by default inside `test "..." { ... }` blocks; mock every used effect with `with_effects { fs: { ... }, clock: { ... } } { ... }`.
 
-## 4. Standard Library Quick Reference
+## 4. Nominal Types, Records, Traits, ADTs, Pattern Matching & UFCS
+
+### 4.1 Nominal Types (`struct`)
+
+Nominal `struct`s carry distinct runtime and compile-time identities (`struct User { name: string }` is **not** interchangeable with `struct Admin { name: string }` or structural record `{ name: string }`):
+
+```spl
+pub struct Point {
+  x: number,
+  y: number,
+}
+
+// Generic & recursive nominal structs are valid (isorecursive)
+pub struct Node[T] {
+  value: T,
+  next: Option[Node[T]],
+}
+
+// Inherent methods (cannot be added on sealed built-in types)
+impl Point {
+  pub fn dist_sq(self) -> number {
+    (self.x * self.x) + (self.y * self.y)
+  }
+}
+
+let p = Point { x: 3, y: 4 };
+p.x = 5; // struct fields are mutable by default; shapes stay closed after construction
+```
+
+### 4.2 Structural Records & Row Polymorphism
+
+Records `{ a: 1, b: "ok" }` are structurally typed and support open row constraints (`..`). Every nominal `struct` automatically satisfies any compatible row constraint without losing nominal isolation:
+
+```spl
+// Read-only row constraint (covariant): accepts Point, records, or any struct with `x: number`
+fn get_x(r: { readonly x: number, .. }) -> number {
+  r.x
+}
+
+// Mutable row constraint (write-invariant): prevents widening `{ mut x: number }` to `{ mut x: Object }`
+fn reset_x(r: { mut x: number, .. }) {
+  r.x = 0;
+}
+
+let rec = { x: 10, label: "origin" };
+let a = get_x(rec);                 // 10
+let b = get_x(Point { x: 7, y: 2 }); // 7 — nominal-to-row compatibility
+```
+
+- **Closed Shapes**: Once constructed, a record or struct cannot gain or delete fields dynamically.
+- **Disambiguation**: `{ a: 1 }` parses as a record literal; `{ let a = 1; a }` parses as a block expression.
+
+### 4.3 Traits & Implementations
+
+Traits define polymorphic contracts with methods, optional supertraits (`Ord: Eq`), and associated types (`type Err;`). SPL uses uniform runtime dispatch (trait dictionaries/vtables) so traits work across subtyping and unions:
+
+```spl
+trait Summarizable {
+  fn summary(self) -> string;
+}
+
+impl Summarizable for Point {
+  fn summary(self) -> string {
+    `(${self.x.to[string]()}, ${self.y.to[string]()})`
+  }
+}
+
+// Operator & protocol traits (Add, Eq, Ord, Iterable[T], From, TryFrom, ...)
+impl Eq for Point {
+  fn eq(self, other: Point) -> boolean {
+    (self.x == other.x) and (self.y == other.y) // `!=` is derived automatically
+  }
+}
+
+struct Countdown { start: number }
+
+impl Iterable[number] for Countdown {
+  fn iter(self) -> () -> Option[number] {
+    let cur = self.start;
+    () => {
+      if cur <= 0 { None } else { let v = cur; cur = cur - 1; Some(v) }
+    }
+  }
+}
+```
+
+- **Coherence & Orphan Rules**: `impl Trait for Type` is allowed **only** in the module defining `Trait` or the module defining `Type`. Duplicate impls are compile errors.
+- **Sealed Built-ins**: Built-in traits (`Add`, `Eq`, `Ord`, `Iterable`, etc.) cannot be overridden on built-in types (`number`, `string`, `Array`, `Range`, `Option`, `Result`, `Map`, `Set`, etc.).
+- **Supertraits**: Implementing `Ord` requires `Eq`; `<`, `<=`, `>`, `>=` all derive from `Ord::cmp -> Ordering`.
+- **Binary Traits on Unions**: Narrow unions (`number | string`) with `match` before applying `+`, `==`, `<`, etc.
+
+### 4.4 Algebraic Data Types (ADTs) & Exhaustive Pattern Matching
+
+`enum` defines nominally tagged discriminated unions supporting unit, tuple, and struct-payload variants (including recursive ADTs). Unlike structural unions `A | B`, variants with identical payload types remain distinct via tags (e.g., `Result[string, string]`):
+
+```spl
+pub enum Expr {
+  Lit(number),
+  Neg(Expr),
+  Bin { op: string, left: Expr, right: Expr },
+}
+
+fn eval(e: Expr) -> number {
+  match e {
+    Expr::Lit(n) => n,
+    Expr::Neg(inner) => -eval(inner),
+    Expr::Bin { op: "+", left, right } => eval(left) + eval(right),
+    Expr::Bin { op: "*", left, right } => eval(left) * eval(right),
+    Expr::Bin { op: _, left: _, right: _ } => 0,
+  }
+}
+
+// Structural union narrowing, literals, or-patterns, tuples, records, and guards
+fn classify(v: number | string | Null) -> string {
+  match v {
+    null => "empty",
+    0 | 1 => "bit",
+    n: number if n > 0 => `pos:${n.to[string]()}`,
+    n: number => `neg:${n.to[string]()}`,
+    s: string => `str:${s}`,
+  }
+}
+```
+
+- **Exhaustiveness**: Every variant or union member must be covered; missing witnesses are compile errors.
+- **Guards**: Guarded arms (`pat if cond => ...`) do **not** contribute to exhaustiveness—always include an unguarded fallback.
+- **Unreachable Arms**: Shadowed arms are compile errors. Avoid writing two `Some(...)` arms on `Option`; match `Some(v) => match v { ... }, None => ...` instead.
+- **Loops & `match`**: Do not put `break;` directly inside a `match` arm inside a loop (set a `let done = false;` flag instead so JS IIFE lowering stays valid).
+
+### 4.5 UFCS (Uniform Function Call Syntax) & Pipes (`|>`)
+
+`x.foo(a, b)` resolves deterministically in strict priority order:
+
+1. **Inherent / Built-in Interface / Trait Method**: Look up `foo` on `x`'s static type, built-in interfaces (`Object`, `Numeric`, `Iterable`, etc.), or implemented traits in scope.
+2. **Free Function in Scope (UFCS)**: Desugar `x.foo(a, b)` to `foo(x, a, b)`.
+
+```spl
+fn double(n: number) -> number { n * 2 }
+fn add(a: number, b: number) -> number { a + b }
+
+let a = 5.double().add(3);              // UFCS -> add(double(5), 3) == 13
+let b = 5 |> double() |> add(3);        // Pipe -> add(double(5), 3) == 13
+let s = range(1, 6)
+  |> filter((n) => (n % 2) == 1)
+  |> reduce(0, (acc, n) => acc + n);    // 9
+```
+
+- **Ambiguity**: If two traits in scope define `foo` on the same type, or two imports define free `foo`, the compiler emits an ambiguity error; disambiguate explicitly via `Trait::foo(x, a)` or `mod::foo(x, a)`.
+- **Field Closures**: Fields never shadow methods or UFCS functions. Invoke a closure stored in a field with parentheses: `(obj.callback)(arg)`.
+
+## 5. Standard Library Quick Reference
 
 - **ADTs**: `Option[T]` (`Some(v)`, `None`), `Result[T, E]` (`Ok(v)`, `Err(e)`), `Ordering` (`Less`, `Equal`, `Greater`)
 - **Object (all values)**: `.meta() -> TypeInfo`, `.type_name() -> string`, `.to_string() -> string`, `.to[U]()`, `.try_to[U]()`, `.to_js() -> JsValue`
@@ -112,7 +242,7 @@ spl context . --deps-only
 - **Full Built-ins Reference**: See `BUILTINS.md` for complete signatures, traits, and runtime traps.
 
 
-## 5. EBNF Grammar
+## 6. EBNF Grammar
 
 (* ============================================================================
  * SPL v6 Formal Grammar (ISO/IEC 14977-style EBNF)
@@ -465,9 +595,255 @@ BLOCK_COMMENT   = "/*" , { ? any char ? } , "*/" ;
 WHITESPACE      = " " | "\t" | "\r" | "\n" ;
 
 
-## 6. Verification Gate (ALWAYS RUN AFTER EDITS)
+## 7. Verification Gate (ALWAYS RUN AFTER EDITS)
 
 ```bash
 spl check .        # Links deps, typechecks all modules, and runs all root unit tests
 spl audit . --diff # Reviews inferred effects & compares against spl.lock
 ```
+
+---
+
+# SPL v6 Built-ins Reference (`BUILTINS.md`)
+
+Complete reference of all built-in types, interfaces, traits, free functions, methods, core effects, and runtime traps available in SPL v6 without any `import` statement (identical semantics across both the ESM JS backend and the native WasmGC `--target wasm-gc` backend).
+
+---
+
+## 1. Built-in Types & Algebraic Subtyping Lattice
+
+### 1.1 Lattice Bounds & Interfaces
+
+| Type / Interface | Role | Notes |
+| --- | --- | --- |
+| `Object` | Top type ($\top$) | Every type `T` satisfies `T <: Object`. Exposes `.meta()`, `.type_name()`, `.to_string()`, `.to[U]()`, `.try_to[U]()`, `.to_js()`. |
+| `Never` | Bottom type ($\bot$) | Uninhabited. Type of diverging expressions (`return`, `break`, `continue`, `panic`, `loop` without `break`). `Never <: T` for all `T`. |
+| `Primitive` | Interface | Supertype of `Numeric`, `string`, `boolean`, `symbol`, `Null`. |
+| `Numeric` | Interface | Supertype of `number` and `bigint`. Exposes `.is_zero()`, `.sign()`, `.abs()`. |
+| `Callable` | Interface | Supertype of all function types `(A1, ...) -[E]-> R`. |
+| `Composite` | Interface | Supertype of `Array[T]`, `Record`, `Tuple`, `Enum`. |
+| `Record` | Interface | Supertype of nominal `struct`s and structural records `{ f: T, .. }`. |
+| `Tuple` | Interface | Supertype of fixed-length immutable tuples `(A, B, ...)`. |
+| `Enum` | Interface | Supertype of nominal ADT `enum` instances. |
+
+### 1.2 Immutable Primitives
+
+| Type | Value Form | Invariants |
+| --- | --- | --- |
+| `number` | `42`, `3.14`, `0xff`, `1e-3` | Strictly finite IEEE-754 float64. `NaN` and `±Infinity` are forbidden (trap); `-0` is normalized to `0`. |
+| `string` | `"hello"`, `` `x=${v}` `` | Immutable UTF-16 string. Supports `+` (concat), `==`/`!=`, `<`/`<=`/`>`/`>=`, indexing `s[i] -> Option[string]`, and `Iterable[string]`. |
+| `boolean` | `true`, `false` | Supports `!`, `and` / `or` (short-circuiting), `==`/`!=`, `<`/`<=`/`>`/`>=`. |
+| `bigint` | `0n`, `999999999999999999n` | Arbitrary-precision signed integer. Supports arithmetic, bitwise ops (except `>>>`), `==`/`!=`, `<`/`<=`/`>`/`>=`. |
+| `symbol` | Opaque token | Supports `==`/`!=`. |
+| `Null` | `null` | Singleton unit type. Not implicitly assignable to non-`Object` types. JS `undefined` does not exist in SPL. |
+
+### 1.3 Built-in Composite, Collection & Algebraic Types
+
+| Type | Variance / Mutability | Notes |
+| --- | --- | --- |
+| `Array[T]` | Mutable, **invariant** in `T` | Resizable homogeneous array. Implements `Eq`, `Iterable[T]`, `Index`, `IndexSet`. |
+| `(A, B, ...)` | Immutable, covariant | Fixed-length tuple; access elements via `.0`, `.1`, etc. |
+| `{ f: T, .. }` | Mutable by default (`readonly` / `mut`) | Row-polymorphic structural record. Closed shape after construction. |
+| `Range` | Immutable nominal struct | Lazy half-open numeric sequence returned by `range(...)`. Fields: `.start`, `.end`, `.step`. Implements `Eq`, `Iterable[number]`. |
+| `Map[K, V]` | Mutable, invariant | Key-value map. Implements `Iterable[(K, V)]` (yields `(K, V)` 2-tuples in insertion order). |
+| `Set[T]` | Mutable, invariant | Unique element set. Implements `Iterable[T]` (yields `T` in insertion order). |
+| `Option[T]` | Immutable ADT, covariant | Variants: `Some(T)`, `None`. Supports `?` propagation. |
+| `Result[T, E]` | Immutable ADT, covariant | Variants: `Ok(T)`, `Err(E)`. Supports `?` propagation. |
+| `Ordering` | Immutable ADT | Unit variants: `Less`, `Equal`, `Greater`. Returned by `Ord::cmp`. |
+
+### 1.4 Reflection, Error & FFI Types
+
+| Type | Description |
+| --- | --- |
+| `TypeInfo` | Runtime metadata descriptor returned by `x.meta()` and `meta[T]()`. |
+| `FieldInfo` | `{ name: string, type: Object, mutable: boolean }` entry in `TypeInfo.fields`. |
+| `ConstructorInfo` | `{ name: string, construct: (Array[Object]) -> Result[Object, Error] }` entry in `TypeInfo.constructors`. |
+| `Error`, `FfiError`, `BoundsError`, `ConstructError` | Open error records `{ code: string, message: string, .. }` (and `path: string` on `FfiError` from `from_js`). |
+| `JsValue` | Opaque untyped JavaScript value at FFI boundaries. |
+| `JsRef[T]` | Opaque zero-copy handle wrapping an external stateful JS object. |
+
+---
+
+## 2. Built-in Traits
+
+All built-in trait implementations on sealed built-in types (`number`, `string`, `boolean`, `bigint`, `symbol`, `Null`, `Object`, `Never`, `Array`, `Option`, `Result`, `Ordering`, `Range`, `Map`, `Set`, `JsRef`, `JsValue`) are **sealed** and cannot be overridden. User `struct` and `enum` types may implement built-in traits subject to coherence and orphan rules.
+
+| Trait | Method / Operator | Notes |
+| --- | --- | --- |
+| `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Pow` | `+`, `-`, `*`, `/`, `%`, `**` | Binary traits require matching concrete types (narrow unions first). |
+| `Neg`, `Not`, `BitNot` | `-x`, `!x`, `~x` | Unary operator traits. |
+| `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `Ushr` | `&`, `\|`, `^`, `<<`, `>>`, `>>>` | Bitwise ops on 32-bit `number` and `bigint` (no `>>>` on `bigint`). |
+| `Eq` | `fn eq(self, other: Self) -> boolean` (`==`, derived `!=`) | `!=` is derived from `!eq(...)` and cannot contradict `==`. |
+| `Ord: Eq` | `fn cmp(self, other: Self) -> Ordering` (`<`, `<=`, `>`, `>=`) | Requires `Eq`. All four ordering operators derive from `cmp`. |
+| `Index[K, V]` | `x[i]` / `get -> Option[V]` | Safe read indexing; never returns `undefined`. |
+| `IndexSet[K, V]` | `x[i] = v;` / `set -> Result[Null, BoundsError]` | Statement `x[i] = v;` traps on `Err`; `.set(i, v)` returns `Result`. |
+| `Iterable[T]` | `fn iter(self) -> () -> Option[T]` | Pull-based lazy iteration protocol. Sealed built-in impls: `Array[T]`, `Range`, `Set[T]`, `Map[K, V]` (as `(K, V)`), `string` (single-char `string`s). Powers `for x in ...`, `map`, `filter`, `reduce`, and `.to_array()`. |
+| `From[T]` / `To[U]` | `.to[U]()` | Infallible explicit conversions (e.g., any value `.to[string]()`, identity `T -> T`). |
+| `TryFrom[T]` / `TryTo[U]` | `.try_to[U]() -> Result[U, Error]` | Fallible explicit conversions (`string -> number`, `string -> bigint`, `bigint <-> number`). |
+| `FromJs` / `ToJs` | `from_js[T](raw)`, `to_js(v)` / `.to_js()` | Cycle-safe deep-cloning & runtime validation across JS/TS FFI boundaries. |
+
+---
+
+## 3. Built-in Free Functions
+
+### 3.1 Iteration & Higher-Order Functions (Effect-Polymorphic)
+
+All iteration HOFs accept **any `Iterable[T]`** (`Array[T]`, `Range`, `Set[T]`, `Map[K, V]`, `string`, or custom `impl Iterable[T]`) and automatically lower to `async` (or WasmGC CPS) when given an async callback.
+
+| Function | Signature | Behavior |
+| --- | --- | --- |
+| `range` | `range(end: number) -> Range`<br>`range(start: number, end: number) -> Range`<br>`range(start: number, end: number, step: number) -> Range` | Constructs an immutable lazy half-open `[start, end)` `Range`. Defaults: `start = 0`, `step = 1`. Supports negative steps. Traps with `SplTrap::Panic` if `step == 0`. |
+| `map` | `map[T, B, E](iter: Iterable[T], f: (T) -[E]-> B) -[E]-> Array[B]` | Pulls elements lazily from `iter`, applies `f`, and collects results into a new `Array[B]`. |
+| `filter` | `filter[T, E](iter: Iterable[T], pred: (T) -[E]-> boolean) -[E]-> Array[T]` | Pulls elements lazily from `iter` and collects those for which `pred(el)` is `true`. |
+| `reduce` | `reduce[T, U, E](iter: Iterable[T], init: U, f: (U, T) -[E]-> U) -[E]-> U` | Left-folds `iter` starting from `init` via `acc = f(acc, el)`. Total on empty iterables (returns `init`). Supports piping (`range(1, 6) \|> reduce(0, (a, b) => a + b)`). |
+| `len` | `len[T](arr: Array[T]) -> number` | Returns the length of an array (also available as `arr.len()`, `str.len()`, `range.len()`, `map.len()`, `set.len()`). |
+
+### 3.2 Constructors & Collections
+
+| Function / Value | Signature | Description |
+| --- | --- | --- |
+| `Some(v)` / `None` | `T -> Option[T]` / `Option[Never]` | `Option` constructors. |
+| `Ok(v)` / `Err(e)` | `T -> Result[T, Never]` / `E -> Result[Never, E]` | `Result` constructors. |
+| `Map[K, V]()` | `() -> Map[K, V]` | Allocates an empty typed `Map`. |
+| `Set[T]()` | `() -> Set[T]` | Allocates an empty typed `Set`. |
+| `JsRef(raw)` | `(T) -> JsRef[T]` | Wraps a JS value in an opaque zero-copy handle. |
+
+### 3.3 Checked Finite Arithmetic
+
+Non-trapping arithmetic returning `Option[number]` (`None` on division by zero, `NaN`, or `±Infinity`):
+
+- `checked_add(a: number, b: number) -> Option[number]`
+- `checked_sub(a: number, b: number) -> Option[number]`
+- `checked_mul(a: number, b: number) -> Option[number]`
+- `checked_div(a: number, b: number) -> Option[number]`
+- `checked_rem(a: number, b: number) -> Option[number]`
+- `checked_pow(a: number, b: number) -> Option[number]`
+- `checked_sqrt(x: number) -> Option[number]`
+
+### 3.4 JSON, Reflection & FFI
+
+| Function | Signature | Description |
+| --- | --- | --- |
+| `json_parse` | `(s: string) -> Result[Object, Error]` | Parses strict finite JSON into validated SPL values. |
+| `json_stringify` | `(v: Object) -> Result[string, Error]` | Serializes an SPL value to a JSON string. |
+| `meta[T]()` | `() -> TypeInfo` | Returns the reified runtime `TypeInfo` descriptor for static type `T`. |
+| `from_js[T](raw)` | `(raw: JsValue) -> Result[T, FfiError]` | Validates and cycle-safely deep-clones an untyped JS value into SPL type `T`. |
+| `to_js(v)` | `(v: Object) -> JsValue` | Cycle-safely deep-clones an SPL value into a plain JS value. |
+
+### 3.5 Assertions & Traps
+
+| Function | Signature | Description |
+| --- | --- | --- |
+| `panic` | `(msg: string) -> Never` | Immediately aborts execution with `SplTrap::Panic`. |
+| `assert` | `(cond: boolean, msg?: string) -> Null` | Traps with `SplTrap::Panic` if `cond` is `false`. |
+| `assert_eq` | `(a: T, b: T, msg?: string) -> Null` | Traps with `SplTrap::Panic` if `!splEq(a, b)`. |
+
+---
+
+## 4. Built-in Methods (by Receiver Type)
+
+### 4.1 `Object` (Every Value, Including Primitives)
+
+- `.meta() -> TypeInfo` — Runtime type descriptor.
+- `.type_name() -> string` — Canonical type name string.
+- `.to_string() -> string` — Human-readable string representation.
+- `.to[U]() -> U` — Infallible conversion (`.to[string]()`, identity).
+- `.try_to[U]() -> Result[U, Error]` — Fallible conversion (`.try_to[number]()`, `.try_to[bigint]()`).
+- `.to_js() -> JsValue` — Convert to plain JS value.
+
+### 4.2 `Numeric` (`number`, `bigint`) & `number`
+
+- **All `Numeric`**: `.is_zero() -> boolean`, `.sign() -> number` (`-1`, `0`, `1`), `.abs() -> Self`.
+- **`number` math**: `.floor() -> number`, `.ceil() -> number`, `.round() -> number`, `.sqrt() -> number` (traps if `< 0`).
+- **`number` checked**: `.checked_add(b)`, `.checked_sub(b)`, `.checked_mul(b)`, `.checked_div(b)`, `.checked_rem(b)`, `.checked_pow(b)`, `.checked_sqrt()` → `Option[number]`.
+
+### 4.3 `string`
+
+- `.len() -> number`
+- `.trim() -> string`, `.to_upper() -> string`, `.to_lower() -> string`
+- `.split(sep: string) -> Array[string]`
+- `.contains(sub: string) -> boolean`, `.starts_with(prefix: string) -> boolean`, `.ends_with(suffix: string) -> boolean`
+- Indexing: `s[i] -> Option[string]`
+- Plus all `Iterable[string]` methods (`.iter()`, `.to_array()`, `.map()`, `.filter()`, `.reduce()`).
+
+### 4.4 `Array[T]`
+
+- `.len() -> number`
+- `.push(v: T) -> Null`
+- `.pop() -> Option[T]`
+- `.get(i: number) -> Option[T]` (same as `arr[i]`)
+- `.set(i: number, v: T) -> Result[Null, BoundsError]` (`arr[i] = v;` traps on OOB)
+- Plus all `Iterable[T]` methods (`.iter()`, `.to_array()`, `.map()`, `.filter()`, `.reduce()`).
+
+### 4.5 `Range`
+
+- Fields (read-only): `.start: number`, `.end: number`, `.step: number`
+- `.len() -> number` — Exact element count computed in O(1) without allocation.
+- Plus all `Iterable[number]` methods (`.iter()`, `.to_array()`, `.map()`, `.filter()`, `.reduce()`).
+
+### 4.6 `Iterable[T]` (All Built-in & Custom Iterables)
+
+Available on `Array[T]`, `Range`, `Set[T]`, `Map[K, V]`, `string`, and every user `struct`/`enum` with `impl Iterable[T]`:
+
+- `.iter() -> () -> Option[T]` — Returns a fresh pull cursor closure.
+- `.to_array() -> Array[T]` — Materializes all remaining elements into an `Array[T]`.
+- `.map(f: (T) -[E]-> B) -[E]-> Array[B]` — Maps elements (effect-polymorphic, auto-async).
+- `.filter(pred: (T) -[E]-> boolean) -[E]-> Array[T]` — Filters elements (effect-polymorphic, auto-async).
+- `.reduce(init: U, f: (U, T) -[E]-> U) -[E]-> U` — Left-folds elements (effect-polymorphic, auto-async).
+
+### 4.7 `Option[T]` & `Result[T, E]`
+
+- `Option[T]`: `.is_some() -> boolean`, `.is_none() -> boolean`, `.unwrap_or(fallback: T) -> T`
+- `Result[T, E]`: `.is_ok() -> boolean`, `.is_err() -> boolean`, `.unwrap_or(fallback: T) -> T`
+
+### 4.8 `Map[K, V]` & `Set[T]`
+
+- `Map[K, V]`: `.get(k: K) -> Option[V]`, `.set(k: K, v: V) -> Null`, `.has(k: K) -> boolean`, `.len() -> number`, indexing `m[k] -> Option[V]` / `m[k] = v;`, plus `Iterable[(K, V)]` methods.
+- `Set[T]`: `.add(v: T) -> Null`, `.has(v: T) -> boolean`, `.len() -> number`, plus `Iterable[T]` methods.
+
+### 4.9 `TypeInfo`
+
+- `.name: string`, `.module: string`, `.kind: string`, `.typeArgs: Array[Object]`, `.fields: Array[FieldInfo]`, `.variants: Array[Object]`, `.constructors: Array[ConstructorInfo]`
+- `.construct(args: Array[Object]) -> Result[Object, ConstructError]` — Type-checked dynamic instantiation.
+
+---
+
+## 5. Built-in Core Effects
+
+All effects are inferred automatically from function bodies, audited by `spl audit`, denied by default inside `test "..." { ... }` blocks, and locally mockable via `with_effects { ... } { ... }`.
+
+### 5.1 Synchronous Core Effects
+
+| Effect | Operations |
+| --- | --- |
+| `env` | `env.get(key: string) -> Option[string]` |
+| `clock` | `clock.now_ms() -> number` |
+| `rand` | `rand.next() -> number` (uniform in `[0, 1)`) |
+| `io` | `io.println(msg: string) -> Null` |
+| `ffi` | Synchronous `extern fn ...` calls (`Result[T, Error]`) |
+
+### 5.2 Asynchronous Core Effects (Auto-Async Lowered)
+
+Using any async effect automatically lowers the enclosing function (and callers) to `async` in JS or zero-flag CPS Promises in WasmGC.
+
+| Effect | Operations |
+| --- | --- |
+| `fs` | `fs.read_file(path: string) -> Result[string, Error]`<br>`fs.write_file(path: string, content: string) -> Result[Null, Error]`<br>`fs.exists(path: string) -> boolean` |
+| `net` | `net.fetch(url: string) -> Result[{ status: number, body: string }, Error]`<br>`net.request(req: { method: string, url: string, headers: Array[Header], body: Option[string] }) -> Result[HttpResponse, Error]`<br>`net.get(url, headers) -> Result[HttpResponse, Error]`<br>`net.post(url, headers, body) -> Result[HttpResponse, Error]`<br>`net.put(url, headers, body) -> Result[HttpResponse, Error]`<br>`net.patch(url, headers, body) -> Result[HttpResponse, Error]`<br>`net.delete(url, headers) -> Result[HttpResponse, Error]`<br>`net.head(url, headers) -> Result[HttpResponse, Error]`<br>`net.options(url, headers) -> Result[HttpResponse, Error]`<br>`net.trace(url, headers) -> Result[HttpResponse, Error]`<br>*(where `Header = { name: string, value: string }` and `HttpResponse = { status: number, body: string, headers: Array[Header] }`)* |
+| `proc` | `proc.run(cmd: string, args: Array[string]) -> Result[{ code: number, stdout: string, stderr: string }, Error]` |
+| `ffi_async` | Asynchronous `async extern fn ...` calls (`Result[T, Error]`) |
+
+---
+
+## 6. Runtime Traps (`SplTrap`)
+
+Traps represent unrecoverable contract or arithmetic violations and cannot be caught inside normal SPL functions:
+
+| Trap Code | Trigger |
+| --- | --- |
+| `DivisionByZero` | `/` or `%` with divisor `0` / `0n` |
+| `NonFiniteNumber` | Arithmetic producing `NaN` or `±Infinity` (e.g., `sqrt(-1)`, overflow) |
+| `IndexOutOfBounds` | Statement assignment `arr[i] = v;` with invalid/out-of-bounds index |
+| `UnmockedEffect` | Invoking an effect operation with no handler in current `__fx` (including unmocked test effects) |
+| `Panic` | Explicit `panic(msg)`, failing `assert`/`assert_eq`, or `range(..., 0)` with zero step |
+| `InternalInvariant` | Unreachable match fallback or invalid internal runtime dispatch |
