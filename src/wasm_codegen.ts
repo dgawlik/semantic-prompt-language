@@ -28,12 +28,13 @@ import {
   encodeUleb128,
   vtRef,
 } from "./wasm_emit.js";
-import { FnWasmPlan, StructLayout, WasmProgramPlan } from "./wasm_ir.js";
+import { FnWasmPlan, StructLayout, WasmProgramPlan, analyzeCapturedMutableVars } from "./wasm_ir.js";
 import {
   DESC_ID_NULL,
   DESC_ID_OBJECT,
   DESC_ID_OPTION,
   DESC_ID_ORDERING,
+  DESC_ID_RANGE,
   DESC_ID_RESULT,
   HOST_KIND_BIGINT,
   HOST_KIND_MAP,
@@ -49,6 +50,7 @@ import {
   TAG_F64,
   TAG_HOST,
   TAG_NULL,
+  TAG_RANGE,
   TAG_RECORD,
   TAG_STRUCT,
   TAG_TUPLE,
@@ -80,6 +82,7 @@ interface CoreTypeIds {
   closureFn: number;
   splClosure: number;
   structBase: number;
+  splRange: number;
 }
 
 interface HostImports {
@@ -105,6 +108,7 @@ interface HostImports {
   mapOp: number;
   setNew: number;
   setOp: number;
+  collToArray: number;
   jsonParse: number;
   jsonStringify: number;
   metaOf: number;
@@ -135,14 +139,21 @@ interface HelperFns {
   arrPop: number;
   arrGetOpt: number;
   arrSetRes: number;
+  rangeNew: number;
+  rangeLen: number;
+  toIter: number;
+  iterToArray: number;
   arrMapSync: number;
   arrFilterSync: number;
   arrMapAsync: number;
   arrFilterAsync: number;
+  iterReduceSync: number;
+  iterReduceAsync: number;
   getField: number;
   setField: number;
   newStructByDesc: number;
   invokeClosure: number;
+  emitToIterBody: (iterableDispatchIdx: number | undefined) => void;
 }
 
 interface LocalBinding {
@@ -290,6 +301,16 @@ export function compileWasmProgram(
         fields: [{ type: VT_I32, mutable: false }],
       },
     },
+    /* 14 $SplRange      */ {
+      comp: {
+        kind: "struct",
+        fields: [
+          { type: VT_F64, mutable: false },
+          { type: VT_F64, mutable: false },
+          { type: VT_F64, mutable: false },
+        ],
+      },
+    },
   ];
 
   // Append one concrete final subtype per user nominal struct
@@ -329,6 +350,7 @@ export function compileWasmProgram(
     closureFn: 11,
     splClosure: 12,
     structBase: 13,
+    splRange: 14,
   };
 
   // --- 2. Host Imports (`wasm:js-string` + `env.*`) ---
@@ -355,6 +377,7 @@ export function compileWasmProgram(
     mapOp: mod.addImportFunc("env", "map_op", [VT_I32, VT_EXTERN, VT_ANY, VT_ANY], [VT_ANY]),
     setNew: mod.addImportFunc("env", "set_new", [], [VT_EXTERN]),
     setOp: mod.addImportFunc("env", "set_op", [VT_I32, VT_EXTERN, VT_ANY], [VT_ANY]),
+    collToArray: mod.addImportFunc("env", "coll_to_array", [VT_I32, VT_EXTERN], [VT_ANY]),
     jsonParse: mod.addImportFunc("env", "json_parse", [VT_EXTERN], [VT_ANY]),
     jsonStringify: mod.addImportFunc("env", "json_stringify", [VT_ANY], [VT_ANY]),
     metaOf: mod.addImportFunc("env", "meta_of", [VT_ANY], [VT_ANY]),
@@ -480,6 +503,8 @@ export function compileWasmProgram(
     const [traitName, methodName] = key.split("::");
     emitTraitDispatcher(mod, body, T, H, plan, traitName, methodName, traitImplFnIdx);
   }
+  // Finalize `$to_iter` now that `Iterable::iter` trait dispatcher (if any) is registered
+  helpers.emitToIterBody(traitDispatchFnIdx.get("Iterable::iter"));
 
   // Test functions: `(fx: externref) -> anyref`
   const testSpecs: WasmModuleMeta["tests"] = [];
@@ -570,16 +595,22 @@ export function compileWasmProgram(
   // Emit inherent method bodies
   for (const entry of inherentDecls) {
     const { typeName, method, body: b } = entry;
-    const captured = new Set<string>();
+    const captured = analyzeCapturedMutableVars(method.params.map((p) => p.name), method.body);
     const fctx = createFnEmitCtx(b, 2, "any", plan.isAsyncExpr(method.body), captured, new Set(method.typeParams.map((tp) => tp.name)), typeName);
     let argOffset = 0;
     if (method.hasSelf) {
       fctx.scopes[0].set("self", { idx: 0, kind: "any", boxedCell: false, structName: typeName });
     }
     for (const p of method.params) {
-      const loc = b.addLocal(VT_ANY);
-      b.localGet(1).i32Const(argOffset++).arrayGet(T.anyArr).localSet(loc);
-      fctx.scopes[0].set(p.name, { idx: loc, kind: "any", boxedCell: false });
+      if (captured.has(p.name)) {
+        const cellLoc = b.addLocal(vtRef(T.cell, true));
+        b.localGet(1).i32Const(argOffset++).arrayGet(T.anyArr).structNew(T.cell).localSet(cellLoc);
+        fctx.scopes[0].set(p.name, { idx: cellLoc, kind: "any", boxedCell: true });
+      } else {
+        const loc = b.addLocal(VT_ANY);
+        b.localGet(1).i32Const(argOffset++).arrayGet(T.anyArr).localSet(loc);
+        fctx.scopes[0].set(p.name, { idx: loc, kind: "any", boxedCell: false });
+      }
     }
     if (fctx.isAsync) {
       emitAsyncBlockTail(compilerCtx, fctx, method.body);
@@ -591,16 +622,22 @@ export function compileWasmProgram(
   // Emit trait impl method bodies
   for (const entry of traitImplDecls) {
     const { targetName, method, body: b } = entry;
-    const captured = new Set<string>();
+    const captured = analyzeCapturedMutableVars(method.params.map((p) => p.name), method.body);
     const fctx = createFnEmitCtx(b, 2, "any", plan.isAsyncExpr(method.body), captured, new Set(method.typeParams.map((tp) => tp.name)), targetName);
     let argOffset = 0;
     if (method.hasSelf) {
       fctx.scopes[0].set("self", { idx: 0, kind: "any", boxedCell: false, structName: targetName });
     }
     for (const p of method.params) {
-      const loc = b.addLocal(VT_ANY);
-      b.localGet(1).i32Const(argOffset++).arrayGet(T.anyArr).localSet(loc);
-      fctx.scopes[0].set(p.name, { idx: loc, kind: "any", boxedCell: false });
+      if (captured.has(p.name)) {
+        const cellLoc = b.addLocal(vtRef(T.cell, true));
+        b.localGet(1).i32Const(argOffset++).arrayGet(T.anyArr).structNew(T.cell).localSet(cellLoc);
+        fctx.scopes[0].set(p.name, { idx: cellLoc, kind: "any", boxedCell: true });
+      } else {
+        const loc = b.addLocal(VT_ANY);
+        b.localGet(1).i32Const(argOffset++).arrayGet(T.anyArr).localSet(loc);
+        fctx.scopes[0].set(p.name, { idx: loc, kind: "any", boxedCell: false });
+      }
     }
     if (fctx.isAsync) {
       emitAsyncBlockTail(compilerCtx, fctx, method.body);
@@ -611,7 +648,8 @@ export function compileWasmProgram(
 
   // Emit test bodies
   for (const tb of testBuilders) {
-    const fctx = createFnEmitCtx(tb.body, 0, "any", tb.isAsync, new Set(), new Set());
+    const captured = analyzeCapturedMutableVars([], tb.ast);
+    const fctx = createFnEmitCtx(tb.body, 0, "any", tb.isAsync, captured, new Set());
     if (tb.isAsync) {
       emitAsyncBlockTail(compilerCtx, fctx, tb.ast);
     } else {
@@ -924,46 +962,224 @@ function emitCoreHelpers(
     b.end();
   }
 
-  // 8. $arr_map_dispatch(arr: (ref $SplArray), fn: anyref, fx: externref) -> anyref
-  // Automatically runs sync loop if closure.is_async == 0, or CPS async loop if closure.is_async == 1!
-  const ams = mod.addFunc([vtRef(T.splArray), VT_ANY, VT_EXTERN], [VT_ANY]);
+  // 8. $range_new(start: f64, end: f64, step: f64) -> (ref $SplRange)
+  const TRAP_PANIC_CODE = plan.internString("Panic");
+  const TRAP_RANGE_STEP_MSG = plan.internString("range() step cannot be 0");
+  const TRAP_ITER_CODE = plan.internString("InternalInvariant");
+  const TRAP_ITER_MSG = plan.internString("Value is not Iterable");
+  const rNew = mod.addFunc([VT_F64, VT_F64, VT_F64], [vtRef(T.splRange)]);
   {
-    const b = ams.body;
-    const lenLoc = b.addLocal(VT_I32);
-    const iLoc = b.addLocal(VT_I32);
-    const outLoc = b.addLocal(vtRef(T.splArray, true));
-    b.localGet(0).structGet(T.splArray, 1).localSet(lenLoc);
-    b.i32Const(DESC_ID_OBJECT)
-      .i32Const(0)
-      .globalGet(cfg.gNull)
-      .localGet(lenLoc)
-      .arrayNew(T.anyArr)
-      .structNew(T.splArray)
-      .localSet(outLoc);
-    b.i32Const(0).localSet(iLoc);
-    b.block([0x40]).loop([0x40]);
-    b.localGet(iLoc).localGet(lenLoc).i32GeS().brIf(1);
-    b.localGet(outLoc).refCast(T.splArray);
-    b.localGet(1); // closure
-    b.localGet(0).structGet(T.splArray, 2).localGet(iLoc).arrayGet(T.anyArr).arrayNewFixed(T.anyArr, 1);
-    b.localGet(2); // fx
-    b.call(ic.fnIdx);
-    b.call(ap.fnIdx);
-    b.localGet(iLoc).i32Const(1).i32Add().localSet(iLoc);
-    b.br(0);
-    b.end().end();
-    b.localGet(outLoc);
+    const b = rNew.body;
+    const sLoc = b.addLocal(VT_F64);
+    const eLoc = b.addLocal(VT_F64);
+    const stLoc = b.addLocal(VT_F64);
+    b.localGet(0).call(cf.fnIdx).localSet(sLoc);
+    b.localGet(1).call(cf.fnIdx).localSet(eLoc);
+    b.localGet(2).call(cf.fnIdx).localSet(stLoc);
+    b.localGet(stLoc).f64Const(0).f64Eq();
+    b.if_([0x40]);
+    b.i32Const(TRAP_PANIC_CODE).i32Const(TRAP_RANGE_STEP_MSG).call(H.trap).unreachable();
+    b.end();
+    b.localGet(sLoc).localGet(eLoc).localGet(stLoc).structNew(T.splRange);
   }
 
-  // 9. $arr_filter_sync(arr: (ref $SplArray), fn: anyref, fx: externref) -> (ref $SplArray)
-  const afs = mod.addFunc([vtRef(T.splArray), VT_ANY, VT_EXTERN], [VT_ANY]);
+  // 8b. $range_len(r: (ref $SplRange)) -> f64
+  const rLen = mod.addFunc([vtRef(T.splRange)], [VT_F64]);
   {
-    const b = afs.body;
-    const lenLoc = b.addLocal(VT_I32);
-    const iLoc = b.addLocal(VT_I32);
-    const elLoc = b.addLocal(VT_ANY);
+    const b = rLen.body;
+    const sLoc = b.addLocal(VT_F64);
+    const eLoc = b.addLocal(VT_F64);
+    const stLoc = b.addLocal(VT_F64);
+    const nLoc = b.addLocal(VT_F64);
+    b.localGet(0).structGet(T.splRange, 0).localSet(sLoc);
+    b.localGet(0).structGet(T.splRange, 1).localSet(eLoc);
+    b.localGet(0).structGet(T.splRange, 2).localSet(stLoc);
+    b.localGet(stLoc).f64Const(0).f64Gt();
+    b.if_([0x7c]);
+    b.localGet(sLoc).localGet(eLoc).f64Ge();
+    b.if_([0x7c]).f64Const(0).else_();
+    b.localGet(eLoc).localGet(sLoc).f64Sub().localGet(stLoc).f64Div().f64Ceil().localSet(nLoc);
+    // Adjust down if start + step * (n - 1) >= end
+    b.block([0x40]).loop([0x40]);
+    b.localGet(nLoc).f64Const(0).f64Le().brIf(1);
+    b.localGet(sLoc).localGet(stLoc).localGet(nLoc).f64Const(1).f64Sub().f64Mul().f64Add().localGet(eLoc).f64Lt().brIf(1);
+    b.localGet(nLoc).f64Const(1).f64Sub().localSet(nLoc);
+    b.br(0);
+    b.end().end();
+    // Adjust up if start + step * n < end
+    b.block([0x40]).loop([0x40]);
+    b.localGet(sLoc).localGet(stLoc).localGet(nLoc).f64Mul().f64Add().localGet(eLoc).f64Ge().brIf(1);
+    b.localGet(nLoc).f64Const(1).f64Add().localSet(nLoc);
+    b.br(0);
+    b.end().end();
+    b.localGet(nLoc).call(cf.fnIdx);
+    b.end();
+    b.else_();
+    b.localGet(sLoc).localGet(eLoc).f64Le();
+    b.if_([0x7c]).f64Const(0).else_();
+    b.localGet(sLoc).localGet(eLoc).f64Sub().localGet(stLoc).f64Neg().f64Div().f64Ceil().localSet(nLoc);
+    // Adjust down if start + step * (n - 1) <= end
+    b.block([0x40]).loop([0x40]);
+    b.localGet(nLoc).f64Const(0).f64Le().brIf(1);
+    b.localGet(sLoc).localGet(stLoc).localGet(nLoc).f64Const(1).f64Sub().f64Mul().f64Add().localGet(eLoc).f64Gt().brIf(1);
+    b.localGet(nLoc).f64Const(1).f64Sub().localSet(nLoc);
+    b.br(0);
+    b.end().end();
+    // Adjust up if start + step * n > end
+    b.block([0x40]).loop([0x40]);
+    b.localGet(sLoc).localGet(stLoc).localGet(nLoc).f64Mul().f64Add().localGet(eLoc).f64Le().brIf(1);
+    b.localGet(nLoc).f64Const(1).f64Add().localSet(nLoc);
+    b.br(0);
+    b.end().end();
+    b.localGet(nLoc).call(cf.fnIdx);
+    b.end();
+    b.end();
+  }
+
+  // 8c. Native pull-iterator step closures for `$SplArray` and `$SplRange`
+  const arrIterStep = mod.addFuncWithType(T.closureFn, 3); // env=[arr, iCell]
+  mod.declareFuncRef(arrIterStep.fnIdx);
+  {
+    const b = arrIterStep.body;
+    const arrLoc = b.addLocal(vtRef(T.splArray, true));
+    const iCellLoc = b.addLocal(vtRef(T.cell, true));
+    const idxLoc = b.addLocal(VT_I32);
+    b.localGet(0).i32Const(0).arrayGet(T.anyArr).refCast(T.splArray).localSet(arrLoc);
+    b.localGet(0).i32Const(1).arrayGet(T.anyArr).refCast(T.cell).localSet(iCellLoc);
+    b.localGet(iCellLoc).structGet(T.cell, 0).refCast(T.boxF64).structGet(T.boxF64, 0).i32TruncSatF64S().localSet(idxLoc);
+    b.localGet(idxLoc).localGet(arrLoc).structGet(T.splArray, 1).i32GeS();
+    b.if_([0x6e]);
+    b.i32Const(DESC_ID_OPTION).i32Const(plan.internTag("None")).globalGet(cfg.gEmptyAnyArr).globalGet(cfg.gEmptyI32Arr).structNew(T.splEnum);
+    b.else_();
+    b.localGet(iCellLoc).localGet(idxLoc).i32Const(1).i32Add().f64ConvertI32S().structNew(T.boxF64).structSet(T.cell, 0);
+    b.i32Const(DESC_ID_OPTION)
+      .i32Const(plan.internTag("Some"))
+      .localGet(arrLoc)
+      .structGet(T.splArray, 2)
+      .localGet(idxLoc)
+      .arrayGet(T.anyArr)
+      .arrayNewFixed(T.anyArr, 1)
+      .globalGet(cfg.gEmptyI32Arr)
+      .structNew(T.splEnum);
+    b.end();
+  }
+
+  const rangeIterStep = mod.addFuncWithType(T.closureFn, 3); // env=[range, kCell]
+  mod.declareFuncRef(rangeIterStep.fnIdx);
+  {
+    const b = rangeIterStep.body;
+    const rLoc = b.addLocal(vtRef(T.splRange, true));
+    const kCellLoc = b.addLocal(vtRef(T.cell, true));
+    const kLoc = b.addLocal(VT_F64);
+    const curLoc = b.addLocal(VT_F64);
+    const endLoc = b.addLocal(VT_F64);
+    const stLoc = b.addLocal(VT_F64);
+    b.localGet(0).i32Const(0).arrayGet(T.anyArr).refCast(T.splRange).localSet(rLoc);
+    b.localGet(0).i32Const(1).arrayGet(T.anyArr).refCast(T.cell).localSet(kCellLoc);
+    b.localGet(kCellLoc).structGet(T.cell, 0).refCast(T.boxF64).structGet(T.boxF64, 0).localSet(kLoc);
+    b.localGet(rLoc).structGet(T.splRange, 1).localSet(endLoc);
+    b.localGet(rLoc).structGet(T.splRange, 2).localSet(stLoc);
+    b.localGet(rLoc).structGet(T.splRange, 0).localGet(stLoc).localGet(kLoc).f64Mul().f64Add().call(cf.fnIdx).localSet(curLoc);
+    // inBounds = step > 0 ? cur < end : cur > end
+    b.localGet(stLoc).f64Const(0).f64Gt();
+    b.if_([0x7f]).localGet(curLoc).localGet(endLoc).f64Lt().else_().localGet(curLoc).localGet(endLoc).f64Gt().end();
+    b.if_([0x6e]);
+    b.localGet(kCellLoc).localGet(kLoc).f64Const(1).f64Add().structNew(T.boxF64).structSet(T.cell, 0);
+    b.i32Const(DESC_ID_OPTION)
+      .i32Const(plan.internTag("Some"))
+      .localGet(curLoc)
+      .structNew(T.boxF64)
+      .arrayNewFixed(T.anyArr, 1)
+      .globalGet(cfg.gEmptyI32Arr)
+      .structNew(T.splEnum);
+    b.else_();
+    b.i32Const(DESC_ID_OPTION).i32Const(plan.internTag("None")).globalGet(cfg.gEmptyAnyArr).globalGet(cfg.gEmptyI32Arr).structNew(T.splEnum);
+    b.end();
+  }
+
+  // 8d. $to_iter(val: anyref, fx: externref) -> anyref (`$SplClosure` `() -> Option[T]`)
+  // Body is populated after `traitDispatchFnIdx` is emitted via `emitToIterBody`.
+  const toIter = mod.addFunc([VT_ANY, VT_EXTERN], [VT_ANY]);
+  const emitToIterBody = (iterableDispatchIdx: number | undefined): void => {
+    const b = toIter.body;
+    // Case 1: $SplArray
+    b.localGet(0).refTest(T.splArray);
+    b.if_([0x40]);
+    b.refFunc(arrIterStep.fnIdx)
+      .localGet(0)
+      .f64Const(0)
+      .structNew(T.boxF64)
+      .structNew(T.cell)
+      .arrayNewFixed(T.anyArr, 2)
+      .i32Const(0)
+      .structNew(T.splClosure)
+      .return_();
+    b.end();
+
+    // Case 2: $SplRange
+    b.localGet(0).refTest(T.splRange);
+    b.if_([0x40]);
+    b.refFunc(rangeIterStep.fnIdx)
+      .localGet(0)
+      .f64Const(0)
+      .structNew(T.boxF64)
+      .structNew(T.cell)
+      .arrayNewFixed(T.anyArr, 2)
+      .i32Const(0)
+      .structNew(T.splClosure)
+      .return_();
+    b.end();
+
+    // Case 3: $BoxHost (string, Set, Map) -> coll_to_array -> $arrIterStep
+    b.localGet(0).refTest(T.boxHost);
+    b.if_([0x40]);
+    const hkLoc = b.addLocal(VT_I32);
+    b.localGet(0).refCast(T.boxHost).structGet(T.boxHost, 0).localSet(hkLoc);
+    b.localGet(hkLoc)
+      .i32Const(HOST_KIND_STRING)
+      .i32Eq()
+      .localGet(hkLoc)
+      .i32Const(HOST_KIND_SET)
+      .i32Eq()
+      .i32Or()
+      .localGet(hkLoc)
+      .i32Const(HOST_KIND_MAP)
+      .i32Eq()
+      .i32Or();
+    b.if_([0x40]);
+    b.refFunc(arrIterStep.fnIdx)
+      .localGet(hkLoc)
+      .localGet(0)
+      .refCast(T.boxHost)
+      .structGet(T.boxHost, 1)
+      .call(H.collToArray)
+      .f64Const(0)
+      .structNew(T.boxF64)
+      .structNew(T.cell)
+      .arrayNewFixed(T.anyArr, 2)
+      .i32Const(0)
+      .structNew(T.splClosure)
+      .return_();
+    b.end();
+    b.end();
+
+    // Case 4: User nominal struct/enum implementing `Iterable[T]`
+    if (iterableDispatchIdx !== undefined) {
+      b.localGet(0).globalGet(cfg.gEmptyAnyArr).localGet(1).returnCall(iterableDispatchIdx);
+    } else {
+      b.i32Const(TRAP_ITER_CODE).i32Const(TRAP_ITER_MSG).call(H.trap).unreachable();
+    }
+  };
+
+  // 8e. $iter_to_array(iterable: anyref, fx: externref) -> anyref (`$SplArray`)
+  const iterToArr = mod.addFunc([VT_ANY, VT_EXTERN], [VT_ANY]);
+  {
+    const b = iterToArr.body;
+    const nextLoc = b.addLocal(VT_ANY);
+    const stepLoc = b.addLocal(vtRef(T.splEnum, true));
     const outLoc = b.addLocal(vtRef(T.splArray, true));
-    b.localGet(0).structGet(T.splArray, 1).localSet(lenLoc);
+    const someTag = plan.internTag("Some");
+    b.localGet(0).localGet(1).call(toIter.fnIdx).localSet(nextLoc);
     b.i32Const(DESC_ID_OBJECT)
       .i32Const(0)
       .globalGet(cfg.gNull)
@@ -971,65 +1187,141 @@ function emitCoreHelpers(
       .arrayNew(T.anyArr)
       .structNew(T.splArray)
       .localSet(outLoc);
-    b.i32Const(0).localSet(iLoc);
     b.block([0x40]).loop([0x40]);
-    b.localGet(iLoc).localGet(lenLoc).i32GeS().brIf(1);
-    b.localGet(0).structGet(T.splArray, 2).localGet(iLoc).arrayGet(T.anyArr).localSet(elLoc);
-    b.localGet(1).localGet(elLoc).arrayNewFixed(T.anyArr, 1).localGet(2).call(ic.fnIdx);
-    b.refCast(T.boxBool).structGet(T.boxBool, 0);
-    b.if_([0x40]);
-    b.localGet(outLoc).refCast(T.splArray).localGet(elLoc).call(ap.fnIdx);
-    b.end();
-    b.localGet(iLoc).i32Const(1).i32Add().localSet(iLoc);
+    b.localGet(nextLoc).globalGet(cfg.gEmptyAnyArr).localGet(1).call(ic.fnIdx).refCast(T.splEnum).localTee(stepLoc);
+    b.structGet(T.splEnum, 1).i32Const(someTag).i32Ne().brIf(1);
+    b.localGet(outLoc).refCast(T.splArray).localGet(stepLoc).structGet(T.splEnum, 2).i32Const(0).arrayGet(T.anyArr).call(ap.fnIdx);
     b.br(0);
     b.end().end();
     b.localGet(outLoc);
   }
 
-  // 10. $arr_map_async(arr: (ref $SplArray), fn: anyref, fx: externref) -> anyref (Promise)
-  // Implemented cleanly with a recursive WasmGC CPS step closure!
-  const mapStep = mod.addFuncWithType(T.closureFn, 3); // (env=[arr, fn, out, iCell], args=[prevVal], fx) -> Promise
+  // 8f. $iter_map_sync(iterable: anyref, fn: anyref, fx: externref) -> anyref
+  const ams = mod.addFunc([VT_ANY, VT_ANY, VT_EXTERN], [VT_ANY]);
+  {
+    const b = ams.body;
+    const nextLoc = b.addLocal(VT_ANY);
+    const stepLoc = b.addLocal(vtRef(T.splEnum, true));
+    const outLoc = b.addLocal(vtRef(T.splArray, true));
+    const someTag = plan.internTag("Some");
+    b.localGet(0).localGet(2).call(toIter.fnIdx).localSet(nextLoc);
+    b.i32Const(DESC_ID_OBJECT)
+      .i32Const(0)
+      .globalGet(cfg.gNull)
+      .i32Const(4)
+      .arrayNew(T.anyArr)
+      .structNew(T.splArray)
+      .localSet(outLoc);
+    b.block([0x40]).loop([0x40]);
+    b.localGet(nextLoc).globalGet(cfg.gEmptyAnyArr).localGet(2).call(ic.fnIdx).refCast(T.splEnum).localTee(stepLoc);
+    b.structGet(T.splEnum, 1).i32Const(someTag).i32Ne().brIf(1);
+    b.localGet(outLoc).refCast(T.splArray);
+    b.localGet(1)
+      .localGet(stepLoc)
+      .structGet(T.splEnum, 2)
+      .i32Const(0)
+      .arrayGet(T.anyArr)
+      .arrayNewFixed(T.anyArr, 1)
+      .localGet(2)
+      .call(ic.fnIdx);
+    b.call(ap.fnIdx);
+    b.br(0);
+    b.end().end();
+    b.localGet(outLoc);
+  }
+
+  // 9. $iter_filter_sync(iterable: anyref, fn: anyref, fx: externref) -> anyref
+  const afs = mod.addFunc([VT_ANY, VT_ANY, VT_EXTERN], [VT_ANY]);
+  {
+    const b = afs.body;
+    const nextLoc = b.addLocal(VT_ANY);
+    const stepLoc = b.addLocal(vtRef(T.splEnum, true));
+    const elLoc = b.addLocal(VT_ANY);
+    const outLoc = b.addLocal(vtRef(T.splArray, true));
+    const someTag = plan.internTag("Some");
+    b.localGet(0).localGet(2).call(toIter.fnIdx).localSet(nextLoc);
+    b.i32Const(DESC_ID_OBJECT)
+      .i32Const(0)
+      .globalGet(cfg.gNull)
+      .i32Const(4)
+      .arrayNew(T.anyArr)
+      .structNew(T.splArray)
+      .localSet(outLoc);
+    b.block([0x40]).loop([0x40]);
+    b.localGet(nextLoc).globalGet(cfg.gEmptyAnyArr).localGet(2).call(ic.fnIdx).refCast(T.splEnum).localTee(stepLoc);
+    b.structGet(T.splEnum, 1).i32Const(someTag).i32Ne().brIf(1);
+    b.localGet(stepLoc).structGet(T.splEnum, 2).i32Const(0).arrayGet(T.anyArr).localSet(elLoc);
+    b.localGet(1).localGet(elLoc).arrayNewFixed(T.anyArr, 1).localGet(2).call(ic.fnIdx);
+    b.refCast(T.boxBool).structGet(T.boxBool, 0);
+    b.if_([0x40]);
+    b.localGet(outLoc).refCast(T.splArray).localGet(elLoc).call(ap.fnIdx);
+    b.end();
+    b.br(0);
+    b.end().end();
+    b.localGet(outLoc);
+  }
+
+  // 9b. $iter_reduce_sync(iterable: anyref, init: anyref, fn: anyref, fx: externref) -> anyref
+  const irs = mod.addFunc([VT_ANY, VT_ANY, VT_ANY, VT_EXTERN], [VT_ANY]);
+  {
+    const b = irs.body;
+    const nextLoc = b.addLocal(VT_ANY);
+    const stepLoc = b.addLocal(vtRef(T.splEnum, true));
+    const accLoc = b.addLocal(VT_ANY);
+    const someTag = plan.internTag("Some");
+    b.localGet(0).localGet(3).call(toIter.fnIdx).localSet(nextLoc);
+    b.localGet(1).localSet(accLoc);
+    b.block([0x40]).loop([0x40]);
+    b.localGet(nextLoc).globalGet(cfg.gEmptyAnyArr).localGet(3).call(ic.fnIdx).refCast(T.splEnum).localTee(stepLoc);
+    b.structGet(T.splEnum, 1).i32Const(someTag).i32Ne().brIf(1);
+    b.localGet(2)
+      .localGet(accLoc)
+      .localGet(stepLoc)
+      .structGet(T.splEnum, 2)
+      .i32Const(0)
+      .arrayGet(T.anyArr)
+      .arrayNewFixed(T.anyArr, 2)
+      .localGet(3)
+      .call(ic.fnIdx)
+      .localSet(accLoc);
+    b.br(0);
+    b.end().end();
+    b.localGet(accLoc);
+  }
+
+  // 10. $iter_map_async(iterable: anyref, fn: anyref, fx: externref) -> anyref (Promise)
+  const mapStep = mod.addFuncWithType(T.closureFn, 3); // (env=[nextCl, fn, out, startedCell], args=[prevVal], fx) -> Promise
   mod.declareFuncRef(mapStep.fnIdx);
-  const ama = mod.addFunc([vtRef(T.splArray), VT_ANY, VT_EXTERN], [VT_ANY]);
+  const ama = mod.addFunc([VT_ANY, VT_ANY, VT_EXTERN], [VT_ANY]);
   {
     const b = mapStep.body;
-    const arrLoc = b.addLocal(vtRef(T.splArray, true));
+    const nextLoc = b.addLocal(VT_ANY);
     const fnLoc = b.addLocal(VT_ANY);
     const outLoc = b.addLocal(vtRef(T.splArray, true));
-    const iCellLoc = b.addLocal(vtRef(T.cell, true));
-    const idxLoc = b.addLocal(VT_I32);
-    const lenLoc = b.addLocal(VT_I32);
+    const startedCell = b.addLocal(vtRef(T.cell, true));
+    const stepLoc = b.addLocal(vtRef(T.splEnum, true));
+    const someTag = plan.internTag("Some");
 
-    b.localGet(0).i32Const(0).arrayGet(T.anyArr).refCast(T.splArray).localSet(arrLoc);
+    b.localGet(0).i32Const(0).arrayGet(T.anyArr).localSet(nextLoc);
     b.localGet(0).i32Const(1).arrayGet(T.anyArr).localSet(fnLoc);
     b.localGet(0).i32Const(2).arrayGet(T.anyArr).refCast(T.splArray).localSet(outLoc);
-    b.localGet(0).i32Const(3).arrayGet(T.anyArr).refCast(T.cell).localSet(iCellLoc);
+    b.localGet(0).i32Const(3).arrayGet(T.anyArr).refCast(T.cell).localSet(startedCell);
 
-    b.localGet(iCellLoc).structGet(T.cell, 0).refCast(T.boxF64).structGet(T.boxF64, 0).i32TruncSatF64S().localSet(idxLoc);
-    // If idx > 0, push previous mapped result args[0] into out
-    b.localGet(idxLoc).i32Const(0).i32GtS();
+    b.localGet(startedCell).structGet(T.cell, 0).refCast(T.boxBool).structGet(T.boxBool, 0);
     b.if_([0x40]);
     b.localGet(outLoc).refCast(T.splArray).localGet(1).i32Const(0).arrayGet(T.anyArr).call(ap.fnIdx);
     b.end();
 
-    b.localGet(arrLoc).structGet(T.splArray, 1).localSet(lenLoc);
-    b.localGet(idxLoc).localGet(lenLoc).i32GeS();
+    b.localGet(nextLoc).globalGet(cfg.gEmptyAnyArr).localGet(2).call(ic.fnIdx).refCast(T.splEnum).localTee(stepLoc);
+    b.structGet(T.splEnum, 1).i32Const(someTag).i32Ne();
     b.if_([0x6e]);
     b.localGet(outLoc).call(H.promiseResolve);
     b.else_();
-    // Advance iCell to idx + 1
-    b.localGet(iCellLoc)
-      .localGet(idxLoc)
-      .i32Const(1)
-      .i32Add()
-      .f64ConvertI32S()
-      .structNew(T.boxF64)
-      .structSet(T.cell, 0);
-    // Call fn(arr[idx], fx), then chain mapStep
+    b.localGet(startedCell).i32Const(1).structNew(T.boxBool).structSet(T.cell, 0);
     b.localGet(fnLoc)
-      .localGet(arrLoc)
-      .structGet(T.splArray, 2)
-      .localGet(idxLoc)
+      .localGet(stepLoc)
+      .structGet(T.splEnum, 2)
+      .i32Const(0)
       .arrayGet(T.anyArr)
       .arrayNewFixed(T.anyArr, 1)
       .localGet(2)
@@ -1051,38 +1343,39 @@ function emitCoreHelpers(
       .structNew(T.splArray)
       .localSet(outLoc);
     b.localGet(0)
+      .localGet(2)
+      .call(toIter.fnIdx)
       .localGet(1)
       .localGet(outLoc)
-      .f64Const(0)
-      .structNew(T.boxF64)
+      .i32Const(0)
+      .structNew(T.boxBool)
       .structNew(T.cell)
       .arrayNewFixed(T.anyArr, 4)
       .localSet(envLoc);
     b.localGet(envLoc).refCast(T.anyArr).globalGet(cfg.gEmptyAnyArr).localGet(2).call(mapStep.fnIdx);
   }
 
-  // 11. $arr_filter_async(arr: (ref $SplArray), fn: anyref, fx: externref) -> anyref (Promise)
-  const filtStep = mod.addFuncWithType(T.closureFn, 3); // (env=[arr, fn, out, iCell, lastElCell], args=[predBool], fx)
+  // 11. $iter_filter_async(iterable: anyref, fn: anyref, fx: externref) -> anyref (Promise)
+  const filtStep = mod.addFuncWithType(T.closureFn, 3); // (env=[nextCl, fn, out, startedCell, lastElCell], args=[predBool], fx)
   mod.declareFuncRef(filtStep.fnIdx);
-  const afa = mod.addFunc([vtRef(T.splArray), VT_ANY, VT_EXTERN], [VT_ANY]);
+  const afa = mod.addFunc([VT_ANY, VT_ANY, VT_EXTERN], [VT_ANY]);
   {
     const b = filtStep.body;
-    const arrLoc = b.addLocal(vtRef(T.splArray, true));
+    const nextLoc = b.addLocal(VT_ANY);
     const fnLoc = b.addLocal(VT_ANY);
     const outLoc = b.addLocal(vtRef(T.splArray, true));
-    const iCellLoc = b.addLocal(vtRef(T.cell, true));
+    const startedCell = b.addLocal(vtRef(T.cell, true));
     const lastElCell = b.addLocal(vtRef(T.cell, true));
-    const idxLoc = b.addLocal(VT_I32);
-    const lenLoc = b.addLocal(VT_I32);
+    const stepLoc = b.addLocal(vtRef(T.splEnum, true));
+    const someTag = plan.internTag("Some");
 
-    b.localGet(0).i32Const(0).arrayGet(T.anyArr).refCast(T.splArray).localSet(arrLoc);
+    b.localGet(0).i32Const(0).arrayGet(T.anyArr).localSet(nextLoc);
     b.localGet(0).i32Const(1).arrayGet(T.anyArr).localSet(fnLoc);
     b.localGet(0).i32Const(2).arrayGet(T.anyArr).refCast(T.splArray).localSet(outLoc);
-    b.localGet(0).i32Const(3).arrayGet(T.anyArr).refCast(T.cell).localSet(iCellLoc);
+    b.localGet(0).i32Const(3).arrayGet(T.anyArr).refCast(T.cell).localSet(startedCell);
     b.localGet(0).i32Const(4).arrayGet(T.anyArr).refCast(T.cell).localSet(lastElCell);
 
-    b.localGet(iCellLoc).structGet(T.cell, 0).refCast(T.boxF64).structGet(T.boxF64, 0).i32TruncSatF64S().localSet(idxLoc);
-    b.localGet(idxLoc).i32Const(0).i32GtS();
+    b.localGet(startedCell).structGet(T.cell, 0).refCast(T.boxBool).structGet(T.boxBool, 0);
     b.if_([0x40]);
     b.localGet(1).i32Const(0).arrayGet(T.anyArr).refCast(T.boxBool).structGet(T.boxBool, 0);
     b.if_([0x40]);
@@ -1090,21 +1383,15 @@ function emitCoreHelpers(
     b.end();
     b.end();
 
-    b.localGet(arrLoc).structGet(T.splArray, 1).localSet(lenLoc);
-    b.localGet(idxLoc).localGet(lenLoc).i32GeS();
+    b.localGet(nextLoc).globalGet(cfg.gEmptyAnyArr).localGet(2).call(ic.fnIdx).refCast(T.splEnum).localTee(stepLoc);
+    b.structGet(T.splEnum, 1).i32Const(someTag).i32Ne();
     b.if_([0x6e]);
     b.localGet(outLoc).call(H.promiseResolve);
     b.else_();
     const elLoc = b.addLocal(VT_ANY);
-    b.localGet(arrLoc).structGet(T.splArray, 2).localGet(idxLoc).arrayGet(T.anyArr).localSet(elLoc);
+    b.localGet(stepLoc).structGet(T.splEnum, 2).i32Const(0).arrayGet(T.anyArr).localSet(elLoc);
     b.localGet(lastElCell).localGet(elLoc).structSet(T.cell, 0);
-    b.localGet(iCellLoc)
-      .localGet(idxLoc)
-      .i32Const(1)
-      .i32Add()
-      .f64ConvertI32S()
-      .structNew(T.boxF64)
-      .structSet(T.cell, 0);
+    b.localGet(startedCell).i32Const(1).structNew(T.boxBool).structSet(T.cell, 0);
     b.localGet(fnLoc).localGet(elLoc).arrayNewFixed(T.anyArr, 1).localGet(2).call(ic.fnIdx);
     b.refFunc(filtStep.fnIdx).localGet(0).i32Const(1).structNew(T.splClosure);
     b.localGet(2);
@@ -1123,16 +1410,79 @@ function emitCoreHelpers(
       .structNew(T.splArray)
       .localSet(outLoc);
     b.localGet(0)
+      .localGet(2)
+      .call(toIter.fnIdx)
       .localGet(1)
       .localGet(outLoc)
-      .f64Const(0)
-      .structNew(T.boxF64)
+      .i32Const(0)
+      .structNew(T.boxBool)
       .structNew(T.cell)
       .globalGet(cfg.gNull)
       .structNew(T.cell)
       .arrayNewFixed(T.anyArr, 5)
       .localSet(envLoc);
     b.localGet(envLoc).refCast(T.anyArr).globalGet(cfg.gEmptyAnyArr).localGet(2).call(filtStep.fnIdx);
+  }
+
+  // 11b. $iter_reduce_async(iterable: anyref, init: anyref, fn: anyref, fx: externref) -> anyref (Promise)
+  const redStep = mod.addFuncWithType(T.closureFn, 3); // (env=[nextCl, fn, accCell, startedCell], args=[nextAcc], fx)
+  mod.declareFuncRef(redStep.fnIdx);
+  const ira = mod.addFunc([VT_ANY, VT_ANY, VT_ANY, VT_EXTERN], [VT_ANY]);
+  {
+    const b = redStep.body;
+    const nextLoc = b.addLocal(VT_ANY);
+    const fnLoc = b.addLocal(VT_ANY);
+    const accCell = b.addLocal(vtRef(T.cell, true));
+    const startedCell = b.addLocal(vtRef(T.cell, true));
+    const stepLoc = b.addLocal(vtRef(T.splEnum, true));
+    const someTag = plan.internTag("Some");
+
+    b.localGet(0).i32Const(0).arrayGet(T.anyArr).localSet(nextLoc);
+    b.localGet(0).i32Const(1).arrayGet(T.anyArr).localSet(fnLoc);
+    b.localGet(0).i32Const(2).arrayGet(T.anyArr).refCast(T.cell).localSet(accCell);
+    b.localGet(0).i32Const(3).arrayGet(T.anyArr).refCast(T.cell).localSet(startedCell);
+
+    b.localGet(startedCell).structGet(T.cell, 0).refCast(T.boxBool).structGet(T.boxBool, 0);
+    b.if_([0x40]);
+    b.localGet(accCell).localGet(1).i32Const(0).arrayGet(T.anyArr).structSet(T.cell, 0);
+    b.end();
+
+    b.localGet(nextLoc).globalGet(cfg.gEmptyAnyArr).localGet(2).call(ic.fnIdx).refCast(T.splEnum).localTee(stepLoc);
+    b.structGet(T.splEnum, 1).i32Const(someTag).i32Ne();
+    b.if_([0x6e]);
+    b.localGet(accCell).structGet(T.cell, 0).call(H.promiseResolve);
+    b.else_();
+    b.localGet(startedCell).i32Const(1).structNew(T.boxBool).structSet(T.cell, 0);
+    b.localGet(fnLoc)
+      .localGet(accCell)
+      .structGet(T.cell, 0)
+      .localGet(stepLoc)
+      .structGet(T.splEnum, 2)
+      .i32Const(0)
+      .arrayGet(T.anyArr)
+      .arrayNewFixed(T.anyArr, 2)
+      .localGet(2)
+      .call(ic.fnIdx);
+    b.refFunc(redStep.fnIdx).localGet(0).i32Const(1).structNew(T.splClosure);
+    b.localGet(2);
+    b.call(H.promiseThen);
+    b.end();
+  }
+  {
+    const b = ira.body;
+    const envLoc = b.addLocal(vtRef(T.anyArr, true));
+    b.localGet(0)
+      .localGet(3)
+      .call(toIter.fnIdx)
+      .localGet(2)
+      .localGet(1)
+      .structNew(T.cell)
+      .i32Const(0)
+      .structNew(T.boxBool)
+      .structNew(T.cell)
+      .arrayNewFixed(T.anyArr, 4)
+      .localSet(envLoc);
+    b.localGet(envLoc).refCast(T.anyArr).globalGet(cfg.gEmptyAnyArr).localGet(3).call(redStep.fnIdx);
   }
 
   // 12. $spl_get_field(obj: anyref, fieldId: i32) -> anyref (Row Polymorphism + TypeInfo + Structs + Records)
@@ -1185,6 +1535,19 @@ function emitCoreHelpers(
       b.end();
     }
 
+    // Case D: `$SplRange` fields (`start`, `end`, `step`)
+    b.localGet(0).refTest(T.splRange);
+    b.if_([0x40]);
+    const rngLoc = b.addLocal(vtRef(T.splRange, true));
+    b.localGet(0).refCast(T.splRange).localSet(rngLoc);
+    b.localGet(1).i32Const(plan.internField("start")).i32Eq();
+    b.if_([0x40]).localGet(rngLoc).structGet(T.splRange, 0).structNew(T.boxF64).return_().end();
+    b.localGet(1).i32Const(plan.internField("end")).i32Eq();
+    b.if_([0x40]).localGet(rngLoc).structGet(T.splRange, 1).structNew(T.boxF64).return_().end();
+    b.localGet(1).i32Const(plan.internField("step")).i32Eq();
+    b.if_([0x40]).localGet(rngLoc).structGet(T.splRange, 2).structNew(T.boxF64).return_().end();
+    b.end();
+
     b.i32Const(cfg.TRAP_FIELD_CODE).i32Const(cfg.TRAP_FIELD_MSG).call(H.trap).unreachable();
   }
 
@@ -1229,6 +1592,19 @@ function emitCoreHelpers(
       b.end();
     }
 
+    // Case D: `$SplRange` fields (`start`, `end`, `step`)
+    b.localGet(0).refTest(T.splRange);
+    b.if_([0x40]);
+    const rngLoc = b.addLocal(vtRef(T.splRange, true));
+    b.localGet(0).refCast(T.splRange).localSet(rngLoc);
+    b.localGet(1).i32Const(plan.internField("start")).i32Eq();
+    b.if_([0x40]).localGet(rngLoc).structGet(T.splRange, 0).structNew(T.boxF64).return_().end();
+    b.localGet(1).i32Const(plan.internField("end")).i32Eq();
+    b.if_([0x40]).localGet(rngLoc).structGet(T.splRange, 1).structNew(T.boxF64).return_().end();
+    b.localGet(1).i32Const(plan.internField("step")).i32Eq();
+    b.if_([0x40]).localGet(rngLoc).structGet(T.splRange, 2).structNew(T.boxF64).return_().end();
+    b.end();
+
     b.i32Const(cfg.TRAP_FIELD_CODE).i32Const(cfg.TRAP_FIELD_MSG).call(H.trap).unreachable();
   }
 
@@ -1261,14 +1637,21 @@ function emitCoreHelpers(
     arrPop: apop.fnIdx,
     arrGetOpt: ag.fnIdx,
     arrSetRes: aset.fnIdx,
+    rangeNew: rNew.fnIdx,
+    rangeLen: rLen.fnIdx,
+    toIter: toIter.fnIdx,
+    iterToArray: iterToArr.fnIdx,
     arrMapSync: ams.fnIdx,
     arrFilterSync: afs.fnIdx,
     arrMapAsync: ama.fnIdx,
     arrFilterAsync: afa.fnIdx,
+    iterReduceSync: irs.fnIdx,
+    iterReduceAsync: ira.fnIdx,
     getField: gf.fnIdx,
     setField: sf.fnIdx,
     newStructByDesc: nsd.fnIdx,
     invokeClosure: ic.fnIdx,
+    emitToIterBody,
   };
 }
 
@@ -1305,6 +1688,7 @@ function emitHostMarshalingIntrinsics(
     b.localGet(0).refTest(T.splRecord).if_([0x40]).i32Const(TAG_RECORD).return_().end();
     b.localGet(0).refTest(T.splEnum).if_([0x40]).i32Const(TAG_ENUM).return_().end();
     b.localGet(0).refTest(T.splClosure).if_([0x40]).i32Const(TAG_CLOSURE).return_().end();
+    b.localGet(0).refTest(T.splRange).if_([0x40]).i32Const(TAG_RANGE).return_().end();
     b.localGet(0).refTest(T.structBase).if_([0x40]).i32Const(TAG_STRUCT).return_().end();
     b.i32Const(-1);
   });
@@ -1433,6 +1817,7 @@ function emitHostMarshalingIntrinsics(
     b.localGet(0).refTest(T.splTuple).if_([0x40]).localGet(0).refCast(T.splTuple).structGet(T.splTuple, 0).return_().end();
     b.localGet(0).refTest(T.splRecord).if_([0x40]).localGet(0).refCast(T.splRecord).structGet(T.splRecord, 0).return_().end();
     b.localGet(0).refTest(T.splEnum).if_([0x40]).localGet(0).refCast(T.splEnum).structGet(T.splEnum, 0).return_().end();
+    b.localGet(0).refTest(T.splRange).if_([0x40]).i32Const(DESC_ID_RANGE).return_().end();
     b.localGet(0).refTest(T.structBase).if_([0x40]).localGet(0).refCast(T.structBase).structGet(T.structBase, 0).return_().end();
     b.i32Const(DESC_ID_OBJECT);
   });
@@ -1458,6 +1843,18 @@ function emitHostMarshalingIntrinsics(
   });
   def("__w_closure_is_async", [VT_ANY], [VT_I32], (b) => {
     b.localGet(0).refCast(T.splClosure).structGet(T.splClosure, 2);
+  });
+  def("__w_new_range", [VT_F64, VT_F64, VT_F64], [VT_ANY], (b) => {
+    b.localGet(0).localGet(1).localGet(2).call(helpers.rangeNew);
+  });
+  def("__w_range_start", [VT_ANY], [VT_F64], (b) => {
+    b.localGet(0).refCast(T.splRange).structGet(T.splRange, 0);
+  });
+  def("__w_range_end", [VT_ANY], [VT_F64], (b) => {
+    b.localGet(0).refCast(T.splRange).structGet(T.splRange, 1);
+  });
+  def("__w_range_step", [VT_ANY], [VT_F64], (b) => {
+    b.localGet(0).refCast(T.splRange).structGet(T.splRange, 2);
   });
 }
 
@@ -1898,21 +2295,24 @@ function emitExpr(S: EmitterShared, ctx: FnEmitCtx, expr: Expr, want: WasmScalar
       return;
     }
     case "for_expr": {
-      const arrLoc = b.addLocal(vtRef(S.T.splArray, true));
-      const lenLoc = b.addLocal(VT_I32);
-      const iLoc = b.addLocal(VT_I32);
+      const nextLoc = b.addLocal(VT_ANY);
+      const stepLoc = b.addLocal(vtRef(S.T.splEnum, true));
+      const someTag = S.plan.internTag("Some");
       emitExpr(S, ctx, expr.iter, "any");
-      b.refCast(S.T.splArray).localTee(arrLoc).structGet(S.T.splArray, 1).localSet(lenLoc);
-      b.i32Const(0).localSet(iLoc);
+      emitPushFx(ctx, S);
+      b.call(S.helpers.toIter).localSet(nextLoc);
 
-      // block $break { loop $outer { if i >= len br $break; block $cont { body }; i++; br $outer } }
+      // block $break { loop $outer { step = next(); if step.tag != Some br $break; block $cont { body }; br $outer } }
       b.block([0x40]);
       ctx.blockDepth++;
       const breakDepth = ctx.blockDepth;
       b.loop([0x40]);
       ctx.blockDepth++;
       const outerDepth = ctx.blockDepth;
-      b.localGet(iLoc).localGet(lenLoc).i32GeS().brIf(ctx.blockDepth - breakDepth);
+      b.localGet(nextLoc).globalGet(S.gEmptyAnyArr);
+      emitPushFx(ctx, S);
+      b.call(S.helpers.invokeClosure).refCast(S.T.splEnum).localTee(stepLoc);
+      b.structGet(S.T.splEnum, 1).i32Const(someTag).i32Ne().brIf(ctx.blockDepth - breakDepth);
 
       b.block([0x40]);
       ctx.blockDepth++;
@@ -1922,15 +2322,20 @@ function emitExpr(S: EmitterShared, ctx: FnEmitCtx, expr: Expr, want: WasmScalar
       ctx.scopes.push(new Map());
       const useCell = ctx.capturedMutableVars.has(expr.binding);
       const iterTy = S.plan.resolveTy(S.checked.exprInfo.get(expr.iter)?.type);
-      const elemKind: WasmScalarKind =
-        !useCell && iterTy?.kind === "array" ? S.plan.scalarKindForTy(iterTy.elem) : "any";
+      const elemKind: WasmScalarKind = !useCell
+        ? iterTy?.kind === "array"
+          ? S.plan.scalarKindForTy(iterTy.elem)
+          : iterTy?.kind === "struct" && iterTy.name === "Range"
+            ? "f64"
+            : "any"
+        : "any";
       if (useCell) {
         const cellLoc = b.addLocal(vtRef(S.T.cell, true));
-        b.localGet(arrLoc).structGet(S.T.splArray, 2).localGet(iLoc).arrayGet(S.T.anyArr).structNew(S.T.cell).localSet(cellLoc);
+        b.localGet(stepLoc).structGet(S.T.splEnum, 2).i32Const(0).arrayGet(S.T.anyArr).structNew(S.T.cell).localSet(cellLoc);
         ctx.scopes[ctx.scopes.length - 1].set(expr.binding, { idx: cellLoc, kind: "any", boxedCell: true });
       } else {
         const elLoc = b.addLocal(scalarToValType(elemKind));
-        b.localGet(arrLoc).structGet(S.T.splArray, 2).localGet(iLoc).arrayGet(S.T.anyArr);
+        b.localGet(stepLoc).structGet(S.T.splEnum, 2).i32Const(0).arrayGet(S.T.anyArr);
         emitCoerce(b, S.T, "any", elemKind);
         b.localSet(elLoc);
         ctx.scopes[ctx.scopes.length - 1].set(expr.binding, { idx: elLoc, kind: elemKind, boxedCell: false });
@@ -1941,7 +2346,6 @@ function emitExpr(S: EmitterShared, ctx: FnEmitCtx, expr: Expr, want: WasmScalar
       ctx.blockDepth--;
       b.end(); // $cont
 
-      b.localGet(iLoc).i32Const(1).i32Add().localSet(iLoc);
       b.br(ctx.blockDepth - outerDepth);
       ctx.blockDepth -= 2;
       b.end().end();
@@ -2146,6 +2550,13 @@ function emitExpr(S: EmitterShared, ctx: FnEmitCtx, expr: Expr, want: WasmScalar
       }
       const objTy = S.plan.resolveTy(S.checked.exprInfo.get(expr.object)?.type);
       const sName = getStructNameFromTy(objTy);
+      if (sName === "Range" && (expr.field === "start" || expr.field === "end" || expr.field === "step")) {
+        const slot = expr.field === "start" ? 0 : expr.field === "end" ? 1 : 2;
+        emitExpr(S, ctx, expr.object, "any");
+        b.refCast(S.T.splRange).structGet(S.T.splRange, slot);
+        emitCoerce(b, S.T, "f64", want);
+        return;
+      }
       const layout = sName ? S.plan.structLayouts.get(sName) : undefined;
       const fl = layout?.fields.find((f) => f.name === expr.field);
       if (layout && fl) {
@@ -2640,25 +3051,68 @@ function emitCallExpr(
       emitCoerce(b, S.T, "any", want);
       return;
     }
+    if (name === "range") {
+      if (expr.args.length === 1) {
+        b.f64Const(0);
+        emitExpr(S, ctx, expr.args[0], "f64");
+        b.f64Const(1);
+      } else if (expr.args.length === 2) {
+        emitExpr(S, ctx, expr.args[0], "f64");
+        emitExpr(S, ctx, expr.args[1], "f64");
+        b.f64Const(1);
+      } else {
+        emitExpr(S, ctx, expr.args[0], "f64");
+        emitExpr(S, ctx, expr.args[1], "f64");
+        emitExpr(S, ctx, expr.args[2], "f64");
+      }
+      b.call(S.helpers.rangeNew);
+      emitCoerce(b, S.T, "any", want);
+      return;
+    }
     if (name === "map" || name === "filter") {
-      emitExpr(S, ctx, expr.args[0], "any");
-      b.refCast(S.T.splArray);
+      const iterTmp = b.addLocal(VT_ANY);
       const cbLoc = b.addLocal(VT_ANY);
-      emitExpr(S, ctx, expr.args[1], "any");
-      b.localTee(cbLoc);
-      emitPushFx(ctx, S);
-      // Dispatch sync vs async dynamically using `$SplClosure.is_async`!
-      b.localGet(cbLoc).refTest(S.T.splClosure);
-      const arrTmp = b.addLocal(vtRef(S.T.splArray, true));
-      const fxTmp = b.addLocal(VT_EXTERN);
       const isAsyncLoc = b.addLocal(VT_I32);
-      b.if_([0x7f]).localGet(cbLoc).refCast(S.T.splClosure).structGet(S.T.splClosure, 2).else_().i32Const(0).end().localSet(isAsyncLoc);
-      b.localSet(fxTmp).drop().localSet(arrTmp);
+      emitExpr(S, ctx, expr.args[0], "any");
+      b.localSet(iterTmp);
+      emitExpr(S, ctx, expr.args[1], "any");
+      b.localSet(cbLoc);
+      // Dispatch sync vs async dynamically using `$SplClosure.is_async`!
+      b.localGet(cbLoc).refTest(S.T.splClosure).if_([0x7f]).localGet(cbLoc).refCast(S.T.splClosure).structGet(S.T.splClosure, 2).else_().i32Const(0).end().localSet(isAsyncLoc);
       b.localGet(isAsyncLoc);
       b.if_([0x6e]);
-      b.localGet(arrTmp).refCast(S.T.splArray).localGet(cbLoc).localGet(fxTmp).call(name === "map" ? S.helpers.arrMapAsync : S.helpers.arrFilterAsync);
+      b.localGet(iterTmp).localGet(cbLoc);
+      emitPushFx(ctx, S);
+      b.call(name === "map" ? S.helpers.arrMapAsync : S.helpers.arrFilterAsync);
       b.else_();
-      b.localGet(arrTmp).refCast(S.T.splArray).localGet(cbLoc).localGet(fxTmp).call(name === "map" ? S.helpers.arrMapSync : S.helpers.arrFilterSync);
+      b.localGet(iterTmp).localGet(cbLoc);
+      emitPushFx(ctx, S);
+      b.call(name === "map" ? S.helpers.arrMapSync : S.helpers.arrFilterSync);
+      b.end();
+      emitCoerce(b, S.T, "any", want);
+      return;
+    }
+    if (name === "reduce") {
+      const iterTmp = b.addLocal(VT_ANY);
+      const initTmp = b.addLocal(VT_ANY);
+      const cbLoc = b.addLocal(VT_ANY);
+      const isAsyncLoc = b.addLocal(VT_I32);
+      emitExpr(S, ctx, expr.args[0], "any");
+      b.localSet(iterTmp);
+      emitExpr(S, ctx, expr.args[1], "any");
+      b.localSet(initTmp);
+      emitExpr(S, ctx, expr.args[2], "any");
+      b.localSet(cbLoc);
+      b.localGet(cbLoc).refTest(S.T.splClosure).if_([0x7f]).localGet(cbLoc).refCast(S.T.splClosure).structGet(S.T.splClosure, 2).else_().i32Const(0).end().localSet(isAsyncLoc);
+      b.localGet(isAsyncLoc);
+      b.if_([0x6e]);
+      b.localGet(iterTmp).localGet(initTmp).localGet(cbLoc);
+      emitPushFx(ctx, S);
+      b.call(S.helpers.iterReduceAsync);
+      b.else_();
+      b.localGet(iterTmp).localGet(initTmp).localGet(cbLoc);
+      emitPushFx(ctx, S);
+      b.call(S.helpers.iterReduceSync);
       b.end();
       emitCoerce(b, S.T, "any", want);
       return;
@@ -3059,25 +3513,70 @@ function emitBuiltinMethod(
       b.call(S.helpers.arrSetRes);
       emitCoerce(b, S.T, "any", want);
       return;
+    case "range.len":
+      emitExpr(S, ctx, expr.object, "any");
+      b.refCast(S.T.splRange).call(S.helpers.rangeLen);
+      emitCoerce(b, S.T, "f64", want);
+      return;
+    case "iter.iter":
+      emitExpr(S, ctx, expr.object, "any");
+      emitPushFx(ctx, S);
+      b.call(S.helpers.toIter);
+      emitCoerce(b, S.T, "any", want);
+      return;
+    case "iter.to_array":
+      emitExpr(S, ctx, expr.object, "any");
+      emitPushFx(ctx, S);
+      b.call(S.helpers.iterToArray);
+      emitCoerce(b, S.T, "any", want);
+      return;
     case "arr.map":
-    case "arr.filter": {
-      const arrTmp = b.addLocal(vtRef(S.T.splArray, true));
+    case "arr.filter":
+    case "iter.map":
+    case "iter.filter": {
+      const iterTmp = b.addLocal(VT_ANY);
       const cbLoc = b.addLocal(VT_ANY);
       const isAsyncLoc = b.addLocal(VT_I32);
+      const isMap = id === "arr.map" || id === "iter.map";
       emitExpr(S, ctx, expr.object, "any");
-      b.refCast(S.T.splArray).localSet(arrTmp);
+      b.localSet(iterTmp);
       emitExpr(S, ctx, expr.args[0], "any");
       b.localSet(cbLoc);
       b.localGet(cbLoc).refTest(S.T.splClosure).if_([0x7f]).localGet(cbLoc).refCast(S.T.splClosure).structGet(S.T.splClosure, 2).else_().i32Const(0).end().localSet(isAsyncLoc);
       b.localGet(isAsyncLoc);
       b.if_([0x6e]);
-      b.localGet(arrTmp).refCast(S.T.splArray).localGet(cbLoc);
+      b.localGet(iterTmp).localGet(cbLoc);
       emitPushFx(ctx, S);
-      b.call(id === "arr.map" ? S.helpers.arrMapAsync : S.helpers.arrFilterAsync);
+      b.call(isMap ? S.helpers.arrMapAsync : S.helpers.arrFilterAsync);
       b.else_();
-      b.localGet(arrTmp).refCast(S.T.splArray).localGet(cbLoc);
+      b.localGet(iterTmp).localGet(cbLoc);
       emitPushFx(ctx, S);
-      b.call(id === "arr.map" ? S.helpers.arrMapSync : S.helpers.arrFilterSync);
+      b.call(isMap ? S.helpers.arrMapSync : S.helpers.arrFilterSync);
+      b.end();
+      emitCoerce(b, S.T, "any", want);
+      return;
+    }
+    case "iter.reduce": {
+      const iterTmp = b.addLocal(VT_ANY);
+      const initTmp = b.addLocal(VT_ANY);
+      const cbLoc = b.addLocal(VT_ANY);
+      const isAsyncLoc = b.addLocal(VT_I32);
+      emitExpr(S, ctx, expr.object, "any");
+      b.localSet(iterTmp);
+      emitExpr(S, ctx, expr.args[0], "any");
+      b.localSet(initTmp);
+      emitExpr(S, ctx, expr.args[1], "any");
+      b.localSet(cbLoc);
+      b.localGet(cbLoc).refTest(S.T.splClosure).if_([0x7f]).localGet(cbLoc).refCast(S.T.splClosure).structGet(S.T.splClosure, 2).else_().i32Const(0).end().localSet(isAsyncLoc);
+      b.localGet(isAsyncLoc);
+      b.if_([0x6e]);
+      b.localGet(iterTmp).localGet(initTmp).localGet(cbLoc);
+      emitPushFx(ctx, S);
+      b.call(S.helpers.iterReduceAsync);
+      b.else_();
+      b.localGet(iterTmp).localGet(initTmp).localGet(cbLoc);
+      emitPushFx(ctx, S);
+      b.call(S.helpers.iterReduceSync);
       b.end();
       emitCoerce(b, S.T, "any", want);
       return;
@@ -3533,6 +4032,47 @@ function emitAsyncStmtsAndTail(
       return;
     }
 
+    if (st.kind === "assign_stmt" && st.target.kind === "lv_field") {
+      const lv = st.target;
+      const objTy = S.plan.resolveTy(S.checked.exprInfo.get(lv.object)?.type);
+      const sName = getStructNameFromTy(objTy);
+      const layout = sName ? S.plan.structLayouts.get(sName) : undefined;
+      const fieldLayout = layout?.fields.find((f) => f.name === lv.field);
+      if (layout && fieldLayout) {
+        emitExpr(S, cctx, lv.object, "any");
+        cb.refCast(layout.typeIdx);
+        cb.localGet(1).i32Const(0).arrayGet(S.T.anyArr);
+        emitCoerce(cb, S.T, "any", fieldLayout.scalarKind);
+        cb.structSet(layout.typeIdx, fieldLayout.slotIdx);
+      } else {
+        const fid = S.plan.internField(lv.field);
+        emitExpr(S, cctx, lv.object, "any");
+        cb.i32Const(fid).localGet(1).i32Const(0).arrayGet(S.T.anyArr).call(S.helpers.setField);
+      }
+      emitAsyncStmtsAndTail(S, cctx, stmts, i + 1, tail);
+
+      emitAsyncSingleExpr(S, ctx, st.value);
+      emitContClosure(b, S, fnIdx, snapshot);
+      emitPushFx(ctx, S);
+      b.call(S.H.promiseThen);
+      return;
+    }
+
+    if (st.kind === "assign_stmt" && st.target.kind === "lv_index") {
+      emitExpr(S, cctx, st.target.object, "any");
+      cb.refCast(S.T.splArray);
+      emitExpr(S, cctx, st.target.index, "f64");
+      cb.localGet(1).i32Const(0).arrayGet(S.T.anyArr);
+      cb.i32Const(1).call(S.helpers.arrSetRes).drop();
+      emitAsyncStmtsAndTail(S, cctx, stmts, i + 1, tail);
+
+      emitAsyncSingleExpr(S, ctx, st.value);
+      emitContClosure(b, S, fnIdx, snapshot);
+      emitPushFx(ctx, S);
+      b.call(S.H.promiseThen);
+      return;
+    }
+
     if (st.kind === "expr_stmt") {
       emitAsyncStmtsAndTail(S, cctx, stmts, i + 1, tail);
       emitAsyncSingleExpr(S, ctx, st.expr);
@@ -3730,11 +4270,10 @@ function emitAsyncSingleExpr(S: EmitterShared, ctx: FnEmitCtx, expr: Expr): void
     case "for_expr": {
       emitAsyncLiftExprs(S, ctx, [expr.iter], (cctx, [iterRes]) => {
         const cb = cctx.b;
-        const arrLoc = cb.addLocal(vtRef(S.T.splArray, true));
+        const nextLoc = cb.addLocal(VT_ANY);
         emitExpr(S, cctx, iterRes, "any");
-        cb.refCast(S.T.splArray).localSet(arrLoc);
-        const iCell = cb.addLocal(vtRef(S.T.cell, true));
-        cb.f64Const(0).structNew(S.T.boxF64).structNew(S.T.cell).localSet(iCell);
+        emitPushFx(cctx, S);
+        cb.call(S.helpers.toIter).localSet(nextLoc);
 
         const snapshot = snapshotAllLocals(cctx);
         const { fnIdx: stepFn, body: sb } = S.mod.addFuncWithType(S.T.closureFn, 3);
@@ -3742,24 +4281,21 @@ function emitAsyncSingleExpr(S: EmitterShared, ctx: FnEmitCtx, expr: Expr): void
         const sctx = createFnEmitCtx(sb, 2, "any", true, cctx.capturedMutableVars, cctx.typeParamNames, cctx.selfStructName);
         restoreSnapshot(sb, S, sctx, snapshot);
 
-        const aSlot = snapshot.length;
-        const iSlot = snapshot.length + 1;
-        const sArr = sb.addLocal(vtRef(S.T.splArray, true));
-        const sICell = sb.addLocal(vtRef(S.T.cell, true));
-        const idxLoc = sb.addLocal(VT_I32);
-        const lenLoc = sb.addLocal(VT_I32);
-        sb.localGet(0).i32Const(aSlot).arrayGet(S.T.anyArr).refCast(S.T.splArray).localSet(sArr);
-        sb.localGet(0).i32Const(iSlot).arrayGet(S.T.anyArr).refCast(S.T.cell).localSet(sICell);
-        sb.localGet(sICell).structGet(S.T.cell, 0).refCast(S.T.boxF64).structGet(S.T.boxF64, 0).i32TruncSatF64S().localSet(idxLoc);
-        sb.localGet(sArr).structGet(S.T.splArray, 1).localSet(lenLoc);
+        const nSlot = snapshot.length;
+        const sNext = sb.addLocal(VT_ANY);
+        const stepEnum = sb.addLocal(vtRef(S.T.splEnum, true));
+        const someTag = S.plan.internTag("Some");
+        sb.localGet(0).i32Const(nSlot).arrayGet(S.T.anyArr).localSet(sNext);
 
-        sb.localGet(idxLoc).localGet(lenLoc).i32GeS();
+        sb.localGet(sNext).globalGet(S.gEmptyAnyArr);
+        emitPushFx(sctx, S);
+        sb.call(S.helpers.invokeClosure).refCast(S.T.splEnum).localTee(stepEnum);
+        sb.structGet(S.T.splEnum, 1).i32Const(someTag).i32Ne();
         sb.if_([0x6e]);
         sb.globalGet(S.gNull).call(S.H.promiseResolve);
         sb.else_();
         const elLoc = sb.addLocal(VT_ANY);
-        sb.localGet(sArr).structGet(S.T.splArray, 2).localGet(idxLoc).arrayGet(S.T.anyArr).localSet(elLoc);
-        sb.localGet(sICell).localGet(idxLoc).i32Const(1).i32Add().f64ConvertI32S().structNew(S.T.boxF64).structSet(S.T.cell, 0);
+        sb.localGet(stepEnum).structGet(S.T.splEnum, 2).i32Const(0).arrayGet(S.T.anyArr).localSet(elLoc);
         sctx.scopes.push(new Map());
         sctx.scopes[sctx.scopes.length - 1].set(expr.binding, { idx: elLoc, kind: "any", boxedCell: false });
         emitAsyncBlockTail(S, sctx, expr.body);
@@ -3769,13 +4305,13 @@ function emitAsyncSingleExpr(S: EmitterShared, ctx: FnEmitCtx, expr: Expr): void
         sb.call(S.H.promiseThen);
         sb.end();
 
-        // Build env = [...snapshot, arr, iCell] and start step 0
+        // Build env = [...snapshot, nextCl] and start step 0
         const envArr = cb.addLocal(vtRef(S.T.anyArr, true));
         for (const entry of snapshot) {
           cb.localGet(entry.binding.idx);
           if (!entry.binding.boxedCell) emitCoerce(cb, S.T, entry.binding.kind, "any");
         }
-        cb.localGet(arrLoc).localGet(iCell).arrayNewFixed(S.T.anyArr, snapshot.length + 2).localSet(envArr);
+        cb.localGet(nextLoc).arrayNewFixed(S.T.anyArr, snapshot.length + 1).localSet(envArr);
         cb.localGet(envArr).refCast(S.T.anyArr).globalGet(S.gEmptyAnyArr);
         emitPushFx(cctx, S);
         cb.call(stepFn);

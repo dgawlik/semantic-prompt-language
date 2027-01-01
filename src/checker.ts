@@ -78,6 +78,7 @@ export const BUILTIN_TRAITS = new Set([
   "Ord",
   "Index",
   "IndexSet",
+  "Iterable",
   "From",
   "To",
   "TryFrom",
@@ -99,6 +100,7 @@ export const SEALED_BUILTIN_TYPES = new Set([
   "Option",
   "Result",
   "Ordering",
+  "Range",
   "Map",
   "Set",
   "JsRef",
@@ -411,6 +413,7 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
           const args = ast.typeArgs.map((a) => resolveType(a, typeParamMap, aliasStack, structStack));
           return { kind: "struct", name: ast.name, typeArgs: args, fields: new Map() };
         }
+        if (ast.name === "Range") return makeRangeTy();
         if (ast.name === "TypeInfo") return makeTypeInfoTy();
         if (ast.name === "FieldInfo") return makeFieldInfoTy();
         if (ast.name === "ConstructorInfo") return makeCtorInfoTy();
@@ -559,6 +562,29 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
       }
     }
 
+    // Check Iterable[T] impl shape (§3.4)
+    if (traitName === "Iterable") {
+      if (d.traitRef.typeArgs.length !== 1) {
+        report("E_TRAIT_ARITY", `Trait 'Iterable[T]' expects 1 type argument, got ${d.traitRef.typeArgs.length}`, d.traitRef.span);
+      }
+      const iterMethod = d.methods.find((m) => m.name === "iter");
+      if (!iterMethod) {
+        report("E_MISSING_METHOD", `Impl of 'Iterable' for '${targetName}' is missing required method 'fn iter(self) -> () -> Option[T]' (§3.4)`, d.span);
+      } else {
+        if (iterMethod.params.length !== 0) {
+          report("E_ARITY", `Method 'Iterable::iter' takes only 'self' (0 extra parameters), got ${iterMethod.params.length}`, iterMethod.span);
+        }
+        if (iterMethod.retType && traitArgs[0]) {
+          const declaredRet = resolveType(iterMethod.retType, tpMap);
+          solver.constrain(
+            declaredRet,
+            { kind: "fn", params: [], effects: makeEffectSet([], [solver.freshEffectVar()]), ret: makeOptionTy(traitArgs[0]) },
+            iterMethod.retType.span
+          );
+        }
+      }
+    }
+
     // Check Ord requires Eq (§3.3)
     if (traitName === "Ord") {
       const hasEq = traitImpls.some((ti) => ti.traitName === "Eq" && ti.targetName === targetName) ||
@@ -666,7 +692,7 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
             "ToJs",
           ].includes(traitName);
         case "string":
-          return ["Add", "Eq", "Ord", "FromJs", "ToJs"].includes(traitName);
+          return ["Add", "Eq", "Ord", "Iterable", "FromJs", "ToJs"].includes(traitName);
         case "boolean":
           return ["Not", "Eq", "Ord", "FromJs", "ToJs"].includes(traitName);
         case "symbol":
@@ -674,11 +700,19 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
           return ["Eq", "FromJs", "ToJs"].includes(traitName);
       }
     }
-    if (ty.kind === "array" || ty.kind === "tuple" || ty.kind === "record" || ty.kind === "enum") {
+    if (ty.kind === "array") {
+      return traitName === "Eq" || traitName === "Iterable" || traitName === "FromJs" || traitName === "ToJs";
+    }
+    if (ty.kind === "tuple" || ty.kind === "record" || ty.kind === "enum") {
+      if (ty.kind === "enum" && traitName === "Iterable") {
+        return traitImpls.some((ti) => ti.traitName === "Iterable" && ti.targetName === ty.name);
+      }
       return traitName === "Eq" || traitName === "FromJs" || traitName === "ToJs";
     }
     if (ty.kind === "struct") {
       if (traitName === "FromJs" || traitName === "ToJs") return true;
+      if (ty.name === "Range" && (traitName === "Eq" || traitName === "Iterable")) return true;
+      if ((ty.name === "Set" || ty.name === "Map") && traitName === "Iterable") return true;
       return traitImpls.some((ti) => ti.traitName === traitName && ti.targetName === ty.name);
     }
     if (ty.kind === "param") {
@@ -693,6 +727,43 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
       if (found) return { typeName: ty.name, impl: found.impl };
     }
     return undefined;
+  };
+
+  /** Returns the element type `T` if `ty` implements `Iterable[T]`, or `undefined` if not iterable. */
+  const tryIterableElem = (ty: Ty): Ty | undefined => {
+    const res = solver.resolvePositive(ty);
+    if (res.kind === "array") return res.elem;
+    if (res.kind === "prim" && res.name === "string") return TY_STRING;
+    if (res.kind === "struct" && res.name === "Range") return TY_NUMBER;
+    if (res.kind === "struct" && res.name === "Set") return res.typeArgs[0] ?? TY_TOP;
+    if (res.kind === "struct" && res.name === "Map") {
+      return makeTupleTy([res.typeArgs[0] ?? TY_TOP, res.typeArgs[1] ?? TY_TOP]);
+    }
+    if (res.kind === "struct" || res.kind === "enum") {
+      const ti = traitImpls.find((t) => t.traitName === "Iterable" && t.targetName === res.name);
+      if (ti && ti.traitArgs[0]) {
+        const subMap = new Map<string, Ty>();
+        ti.impl.typeParams.forEach((tp, idx) => {
+          if (res.typeArgs[idx]) subMap.set(tp.name, res.typeArgs[idx]);
+        });
+        return substituteParams(ti.traitArgs[0], subMap);
+      }
+    }
+    if (res.kind === "param" && res.bounds.includes("Iterable")) {
+      return solver.freshVar();
+    }
+    return undefined;
+  };
+
+  const requireIterableElem = (ty: Ty, span: Span): Ty => {
+    const res = solver.resolvePositive(ty);
+    if (res.kind === "var") {
+      return solver.freshVar();
+    }
+    const elem = tryIterableElem(res);
+    if (elem) return elem;
+    report("E_NOT_ITERABLE", `Type '${formatTy(res)}' does not implement built-in trait 'Iterable' (§3.4)`, span);
+    return TY_TOP;
   };
 
   // Context for checking a function / method / test body
@@ -1428,7 +1499,30 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
             args: [expr.left, ...expr.right.args],
             span: expr.span,
           };
-          const res = checkCallExpr(syntheticCall, [lt, ...expr.right.args.map((a) => checkExpr(a, scope, ctx))], scope, ctx);
+          const calleeName = expr.right.callee.kind === "ident" ? expr.right.callee.name : undefined;
+          const elemHint = tryIterableElem(lt);
+          let rightArgTys: Ty[];
+          if (
+            (calleeName === "map" || calleeName === "filter") &&
+            expr.right.args.length === 1 &&
+            expr.right.args[0].kind === "lambda" &&
+            elemHint
+          ) {
+            rightArgTys = [checkLambdaExpr(expr.right.args[0], scope, ctx, [elemHint])];
+          } else if (
+            calleeName === "reduce" &&
+            expr.right.args.length === 2 &&
+            expr.right.args[1].kind === "lambda"
+          ) {
+            const initTy = checkExpr(expr.right.args[0], scope, ctx);
+            rightArgTys = [
+              initTy,
+              checkLambdaExpr(expr.right.args[1], scope, ctx, [solver.resolvePositive(initTy), elemHint]),
+            ];
+          } else {
+            rightArgTys = expr.right.args.map((a) => checkExpr(a, scope, ctx));
+          }
+          const res = checkCallExpr(syntheticCall, [lt, ...rightArgTys], scope, ctx);
           return recordInfo(res);
         }
         const fnTy = checkExpr(expr.right, scope, ctx);
@@ -1551,8 +1645,21 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
         }
 
         const objTy = checkExpr(expr.object, scope, ctx);
-        const argTys = expr.args.map((a) => checkExpr(a, scope, ctx));
         const res = solver.resolvePositive(objTy);
+        const iterElemHint = tryIterableElem(res);
+        const argTys = expr.args.map((a, idx) => {
+          if (iterElemHint && a.kind === "lambda") {
+            if ((expr.method === "map" || expr.method === "filter") && idx === 0) {
+              return checkLambdaExpr(a, scope, ctx, [iterElemHint]);
+            }
+            if (expr.method === "reduce" && idx === 1 && expr.args.length === 2) {
+              const initInfo = exprInfo.get(expr.args[0]);
+              const accHint = initInfo ? solver.resolvePositive(initInfo.type) : undefined;
+              return checkLambdaExpr(a, scope, ctx, [accHint, iterElemHint]);
+            }
+          }
+          return checkExpr(a, scope, ctx);
+        });
 
         // UFCS Priority 1: Inherent / Built-in Interface / Trait Method (§4.3)
         // 1a. Inherent methods on nominal struct/enum
@@ -1592,8 +1699,8 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
           }
         }
 
-        // 1c. Built-in Interface & Standard Methods (Object, Numeric, Array, string, To/TryTo/ToJs, etc.)
-        const builtinMethod = checkBuiltinMethod(res, expr.method, expr.typeArgs, argTys, ctx, resolveType, solver, expr.span, report);
+        // 1c. Built-in Interface & Standard Methods (Object, Numeric, Array, string, Iterable, Range, To/TryTo/ToJs, etc.)
+        const builtinMethod = checkBuiltinMethod(res, expr.method, expr.typeArgs, argTys, expr.args, ctx, resolveType, tryIterableElem, solver, expr.span, report);
         if (builtinMethod) {
           return recordInfo(builtinMethod.ret, {
             methodCall: { kind: "builtin_iface", targetName: builtinMethod.id },
@@ -1624,7 +1731,28 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
       }
 
       case "call": {
-        const argTys = expr.args.map((a) => checkExpr(a, scope, ctx));
+        const calleeName = expr.callee.kind === "ident" ? expr.callee.name : undefined;
+        let argTys: Ty[];
+        if (
+          (calleeName === "map" || calleeName === "filter") &&
+          expr.args.length === 2 &&
+          expr.args[1].kind === "lambda"
+        ) {
+          const iterTy = checkExpr(expr.args[0], scope, ctx);
+          const elemHint = tryIterableElem(iterTy);
+          argTys = [iterTy, checkLambdaExpr(expr.args[1], scope, ctx, elemHint ? [elemHint] : undefined)];
+        } else if (calleeName === "reduce" && expr.args.length === 3 && expr.args[2].kind === "lambda") {
+          const iterTy = checkExpr(expr.args[0], scope, ctx);
+          const initTy = checkExpr(expr.args[1], scope, ctx);
+          const elemHint = tryIterableElem(iterTy);
+          argTys = [
+            iterTy,
+            initTy,
+            checkLambdaExpr(expr.args[2], scope, ctx, [solver.resolvePositive(initTy), elemHint]),
+          ];
+        } else {
+          argTys = expr.args.map((a) => checkExpr(a, scope, ctx));
+        }
         return recordInfo(checkCallExpr(expr, argTys, scope, ctx));
       }
 
@@ -1681,10 +1809,9 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
 
       case "for_expr": {
         const iterTy = checkExpr(expr.iter, scope, ctx);
-        const elemVar = solver.freshVar();
-        solver.constrain(iterTy, makeArrayTy(elemVar), expr.iter.span);
+        const elemTy = requireIterableElem(iterTy, expr.iter.span);
         const loopScope = scope.child();
-        loopScope.set(expr.binding, { type: elemVar, weak: false });
+        loopScope.set(expr.binding, { type: elemTy, weak: false });
         const prevLoop = ctx.inLoop;
         ctx.inLoop = true;
         checkBlock(expr.body, loopScope, ctx);
@@ -1707,32 +1834,7 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
       }
 
       case "lambda": {
-        const lamScope = scope.child();
-        const pTys = expr.params.map((p) => {
-          const t = p.type ? resolveType(p.type, ctx.typeParamMap) : solver.freshVar();
-          lamScope.set(p.name, { type: t, weak: false });
-          return t;
-        });
-        const retVar = expr.retType ? resolveType(expr.retType, ctx.typeParamMap) : solver.freshVar();
-        const lamCtx: CheckCtx = {
-          currentFn: ctx.currentFn,
-          expectedRet: retVar,
-          typeParamMap: ctx.typeParamMap,
-          effects: new Set(),
-          paramFnNames: new Set(expr.params.map((p) => p.name)),
-          isEffectPolymorphic: false,
-          inLoop: false,
-          mockedEffects: ctx.mockedEffects,
-          inTest: ctx.inTest,
-        };
-        const bodyTy = checkExpr(expr.body, lamScope, lamCtx);
-        solver.constrain(bodyTy, retVar, expr.body.span);
-        return recordInfo({
-          kind: "fn",
-          params: pTys,
-          effects: makeEffectSet(lamCtx.effects),
-          ret: retVar,
-        });
+        return checkLambdaExpr(expr, scope, ctx);
       }
 
       case "with_effects": {
@@ -1754,6 +1856,47 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
         return recordInfo(resTy);
       }
     }
+  };
+
+  const checkLambdaExpr = (
+    expr: Extract<Expr, { kind: "lambda" }>,
+    scope: Scope,
+    ctx: CheckCtx,
+    expectedParamTys?: Array<Ty | undefined>
+  ): Ty => {
+    const lamScope = scope.child();
+    const pTys = expr.params.map((p, idx) => {
+      const hint = expectedParamTys?.[idx];
+      const t = p.type
+        ? resolveType(p.type, ctx.typeParamMap)
+        : hint && hint.kind !== "var"
+          ? hint
+          : solver.freshVar();
+      lamScope.set(p.name, { type: t, weak: false });
+      return t;
+    });
+    const retVar = expr.retType ? resolveType(expr.retType, ctx.typeParamMap) : solver.freshVar();
+    const lamCtx: CheckCtx = {
+      currentFn: ctx.currentFn,
+      expectedRet: retVar,
+      typeParamMap: ctx.typeParamMap,
+      effects: new Set(),
+      paramFnNames: new Set(expr.params.map((p) => p.name)),
+      isEffectPolymorphic: false,
+      inLoop: false,
+      mockedEffects: ctx.mockedEffects,
+      inTest: ctx.inTest,
+    };
+    const bodyTy = checkExpr(expr.body, lamScope, lamCtx);
+    solver.constrain(bodyTy, retVar, expr.body.span);
+    const fnTy: Ty = {
+      kind: "fn",
+      params: pTys,
+      effects: makeEffectSet(lamCtx.effects),
+      ret: retVar,
+    };
+    exprInfo.set(expr, { type: fnTy, effects: new Set(lamCtx.effects) });
+    return fnTy;
   };
 
   const checkCallExpr = (
@@ -1808,11 +1951,18 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
         }
         return TY_NULL;
       }
+      if (name === "range") {
+        if (argTys.length < 1 || argTys.length > 3) {
+          report("E_ARITY", `'range' expects 1, 2, or 3 arguments, got ${argTys.length}`, expr.span);
+        } else {
+          argTys.forEach((t, i) => solver.constrain(t, TY_NUMBER, expr.args[i].span));
+        }
+        return makeRangeTy();
+      }
       if (name === "map" && argTys.length === 2) {
-        const a = solver.freshVar();
+        const a = requireIterableElem(argTys[0], expr.args[0].span);
         const b = solver.freshVar();
         const effVar = solver.freshEffectVar();
-        solver.constrain(argTys[0], makeArrayTy(a), expr.args[0].span);
         solver.constrain(argTys[1], { kind: "fn", params: [a], effects: makeEffectSet([], [effVar]), ret: b }, expr.args[1].span);
         const fnRes = solver.resolvePositive(argTys[1]);
         if (fnRes.kind === "fn") {
@@ -1824,8 +1974,7 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
         return makeArrayTy(b);
       }
       if (name === "filter" && argTys.length === 2) {
-        const a = solver.freshVar();
-        solver.constrain(argTys[0], makeArrayTy(a), expr.args[0].span);
+        const a = requireIterableElem(argTys[0], expr.args[0].span);
         solver.constrain(argTys[1], { kind: "fn", params: [a], effects: makeEffectSet([], [solver.freshEffectVar()]), ret: TY_BOOLEAN }, expr.args[1].span);
         const fnRes = solver.resolvePositive(argTys[1]);
         if (fnRes.kind === "fn") {
@@ -1835,6 +1984,28 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
           ctx.isEffectPolymorphic = true;
         }
         return makeArrayTy(a);
+      }
+      if (name === "reduce") {
+        if (argTys.length !== 3) {
+          report("E_ARITY", `'reduce' expects 3 arguments (iterable, init, reducer), got ${argTys.length}`, expr.span);
+          return TY_TOP;
+        }
+        const elemTy = requireIterableElem(argTys[0], expr.args[0].span);
+        const accVar = solver.freshVar();
+        solver.constrain(argTys[1], accVar, expr.args[1].span);
+        solver.constrain(
+          argTys[2],
+          { kind: "fn", params: [accVar, elemTy], effects: makeEffectSet([], [solver.freshEffectVar()]), ret: accVar },
+          expr.args[2].span
+        );
+        const fnRes = solver.resolvePositive(argTys[2]);
+        if (fnRes.kind === "fn") {
+          for (const e of fnRes.effects.fixed) ctx.effects.add(e);
+        }
+        if (expr.args[2].kind === "ident" && ctx.paramFnNames.has(expr.args[2].name)) {
+          ctx.isEffectPolymorphic = true;
+        }
+        return accVar;
       }
       if (name === "extern" || externs.has(name)) {
         const ext = externs.get(name)!;
@@ -2245,8 +2416,10 @@ function checkBuiltinMethod(
   method: string,
   typeArgs: TypeAst[] | undefined,
   argTys: Ty[],
-  ctx: { typeParamMap: Map<string, Ty>; effects: Set<string>; isEffectPolymorphic: boolean },
+  rawArgs: Expr[],
+  ctx: { typeParamMap: Map<string, Ty>; effects: Set<string>; paramFnNames: Set<string>; isEffectPolymorphic: boolean },
   resolveType: (ast: TypeAst, map: Map<string, Ty>) => Ty,
+  tryIterableElem: (ty: Ty) => Ty | undefined,
   solver: TypeSolver,
   span: Span,
   report: (code: string, msg: string, span?: Span) => void
@@ -2325,13 +2498,75 @@ function checkBuiltinMethod(
       solver.constrain(argTys[0], { kind: "fn", params: [recv.elem], effects: makeEffectSet([], [solver.freshEffectVar()]), ret: b }, span);
       const fr = solver.resolvePositive(argTys[0]);
       if (fr.kind === "fn") for (const e of fr.effects.fixed) ctx.effects.add(e);
-      return { id: "arr.map", ret: makeArrayTy(b) };
+      if (rawArgs[0]?.kind === "ident" && ctx.paramFnNames.has(rawArgs[0].name)) ctx.isEffectPolymorphic = true;
+      return { id: "iter.map", ret: makeArrayTy(b) };
     }
     if (method === "filter" && argTys[0]) {
       solver.constrain(argTys[0], { kind: "fn", params: [recv.elem], effects: makeEffectSet([], [solver.freshEffectVar()]), ret: TY_BOOLEAN }, span);
       const fr = solver.resolvePositive(argTys[0]);
       if (fr.kind === "fn") for (const e of fr.effects.fixed) ctx.effects.add(e);
-      return { id: "arr.filter", ret: makeArrayTy(recv.elem) };
+      if (rawArgs[0]?.kind === "ident" && ctx.paramFnNames.has(rawArgs[0].name)) ctx.isEffectPolymorphic = true;
+      return { id: "iter.filter", ret: makeArrayTy(recv.elem) };
+    }
+    if (method === "reduce") {
+      if (argTys.length !== 2) {
+        report("E_ARITY", `Method 'reduce' expects 2 arguments (init, reducer), got ${argTys.length}`, span);
+        return { id: "iter.reduce", ret: TY_TOP };
+      }
+      const accVar = solver.freshVar();
+      solver.constrain(argTys[0], accVar, span);
+      solver.constrain(argTys[1], { kind: "fn", params: [accVar, recv.elem], effects: makeEffectSet([], [solver.freshEffectVar()]), ret: accVar }, span);
+      const fr = solver.resolvePositive(argTys[1]);
+      if (fr.kind === "fn") for (const e of fr.effects.fixed) ctx.effects.add(e);
+      if (rawArgs[1]?.kind === "ident" && ctx.paramFnNames.has(rawArgs[1].name)) ctx.isEffectPolymorphic = true;
+      return { id: "iter.reduce", ret: accVar };
+    }
+  }
+
+  // Range methods (§3.4)
+  if (recv.kind === "struct" && recv.name === "Range") {
+    if (method === "len") return { id: "range.len", ret: TY_NUMBER };
+  }
+
+  // Iterable[T] built-in & derived methods (`iter`, `to_array`, `map`, `filter`, `reduce`) (§3.4)
+  const iterElem = tryIterableElem(recv);
+  if (iterElem) {
+    if (method === "iter") {
+      return {
+        id: "iter.iter",
+        ret: { kind: "fn", params: [], effects: makeEffectSet(), ret: makeOptionTy(iterElem) },
+      };
+    }
+    if (method === "to_array") {
+      return { id: "iter.to_array", ret: makeArrayTy(iterElem) };
+    }
+    if (method === "map" && argTys[0]) {
+      const b = solver.freshVar();
+      solver.constrain(argTys[0], { kind: "fn", params: [iterElem], effects: makeEffectSet([], [solver.freshEffectVar()]), ret: b }, span);
+      const fr = solver.resolvePositive(argTys[0]);
+      if (fr.kind === "fn") for (const e of fr.effects.fixed) ctx.effects.add(e);
+      if (rawArgs[0]?.kind === "ident" && ctx.paramFnNames.has(rawArgs[0].name)) ctx.isEffectPolymorphic = true;
+      return { id: "iter.map", ret: makeArrayTy(b) };
+    }
+    if (method === "filter" && argTys[0]) {
+      solver.constrain(argTys[0], { kind: "fn", params: [iterElem], effects: makeEffectSet([], [solver.freshEffectVar()]), ret: TY_BOOLEAN }, span);
+      const fr = solver.resolvePositive(argTys[0]);
+      if (fr.kind === "fn") for (const e of fr.effects.fixed) ctx.effects.add(e);
+      if (rawArgs[0]?.kind === "ident" && ctx.paramFnNames.has(rawArgs[0].name)) ctx.isEffectPolymorphic = true;
+      return { id: "iter.filter", ret: makeArrayTy(iterElem) };
+    }
+    if (method === "reduce") {
+      if (argTys.length !== 2) {
+        report("E_ARITY", `Method 'reduce' expects 2 arguments (init, reducer), got ${argTys.length}`, span);
+        return { id: "iter.reduce", ret: TY_TOP };
+      }
+      const accVar = solver.freshVar();
+      solver.constrain(argTys[0], accVar, span);
+      solver.constrain(argTys[1], { kind: "fn", params: [accVar, iterElem], effects: makeEffectSet([], [solver.freshEffectVar()]), ret: accVar }, span);
+      const fr = solver.resolvePositive(argTys[1]);
+      if (fr.kind === "fn") for (const e of fr.effects.fixed) ctx.effects.add(e);
+      if (rawArgs[1]?.kind === "ident" && ctx.paramFnNames.has(rawArgs[1].name)) ctx.isEffectPolymorphic = true;
+      return { id: "iter.reduce", ret: accVar };
     }
   }
 
@@ -2396,6 +2631,19 @@ function checkBuiltinMethod(
   }
 
   return undefined;
+}
+
+function makeRangeTy(): Ty {
+  return {
+    kind: "struct",
+    name: "Range",
+    typeArgs: [],
+    fields: new Map<string, Ty>([
+      ["start", TY_NUMBER],
+      ["end", TY_NUMBER],
+      ["step", TY_NUMBER],
+    ]),
+  };
 }
 
 function makeFieldInfoTy(): Ty {

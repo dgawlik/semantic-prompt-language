@@ -29,6 +29,7 @@ import {
   DESC_ID_OBJECT,
   DESC_ID_OPTION,
   DESC_ID_ORDERING,
+  DESC_ID_RANGE,
   DESC_ID_RESULT,
   DESC_ID_SET,
   DESC_ID_STRING,
@@ -98,12 +99,12 @@ export class WasmProgramPlan {
     this.internTag("Equal"); // 5
     this.internTag("Greater"); // 6
 
-    // Seed common reflection/error field names
-    for (const f of ["code", "message", "name", "module", "kind", "fields", "variants"]) {
+    // Seed common reflection/error/range field names
+    for (const f of ["code", "message", "name", "module", "kind", "fields", "variants", "start", "end", "step"]) {
       this.internField(f);
     }
 
-    // Seed fixed built-in descriptors (0..14)
+    // Seed fixed built-in descriptors (0..15)
     this.descriptors.push(
       { id: DESC_ID_OBJECT, kind: "object", name: "Object" },
       { id: DESC_ID_NEVER, kind: "never", name: "Never" },
@@ -146,6 +147,17 @@ export class WasmProgramPlan {
           { name: "Less", tagId: this.internTag("Less"), payloadKind: "unit" },
           { name: "Equal", tagId: this.internTag("Equal"), payloadKind: "unit" },
           { name: "Greater", tagId: this.internTag("Greater"), payloadKind: "unit" },
+        ],
+      },
+      {
+        id: DESC_ID_RANGE,
+        kind: "struct",
+        name: "Range",
+        module: "std::core",
+        fields: [
+          { name: "start", fieldId: this.internField("start"), descId: DESC_ID_NUMBER, mutable: false },
+          { name: "end", fieldId: this.internField("end"), descId: DESC_ID_NUMBER, mutable: false },
+          { name: "step", fieldId: this.internField("step"), descId: DESC_ID_NUMBER, mutable: false },
         ],
       }
     );
@@ -367,6 +379,7 @@ export class WasmProgramPlan {
       case "struct":
         if (r.name === "Map") return DESC_ID_MAP;
         if (r.name === "Set") return DESC_ID_SET;
+        if (r.name === "Range") return DESC_ID_RANGE;
         return this.structLayouts.get(r.name)?.descId ?? DESC_ID_OBJECT;
       case "enum":
         return this.enumDescIds.get(r.name) ?? DESC_ID_OBJECT;
@@ -456,6 +469,7 @@ export class WasmProgramPlan {
         if (typeParams.has(t.name)) return DESC_ID_OBJECT;
         if (t.name === "Map") return DESC_ID_MAP;
         if (t.name === "Set") return DESC_ID_SET;
+        if (t.name === "Range") return DESC_ID_RANGE;
         if (t.name === "JsRef") return this.getOrCreateDesc("jsref", () => ({ kind: "jsref", name: "JsRef" }));
         if (t.name === "Option") return DESC_ID_OPTION;
         if (t.name === "Result") return DESC_ID_RESULT;
@@ -573,8 +587,16 @@ export class WasmProgramPlan {
         }
         if (this.isAsyncExpr(expr.object)) return true;
         if (expr.args.some((a) => this.isAsyncExpr(a))) return true;
-        if (info?.methodCall?.targetName === "arr.map" || info?.methodCall?.targetName === "arr.filter") {
+        if (
+          info?.methodCall?.targetName === "arr.map" ||
+          info?.methodCall?.targetName === "arr.filter" ||
+          info?.methodCall?.targetName === "iter.map" ||
+          info?.methodCall?.targetName === "iter.filter"
+        ) {
           if (expr.args[0] && this.callbackIsAsync(expr.args[0])) return true;
+        }
+        if (info?.methodCall?.targetName === "iter.reduce") {
+          if (expr.args[1] && this.callbackIsAsync(expr.args[1])) return true;
         }
         return false;
       }
@@ -588,6 +610,9 @@ export class WasmProgramPlan {
             expr.args[1] &&
             this.callbackIsAsync(expr.args[1])
           ) {
+            return true;
+          }
+          if (expr.callee.name === "reduce" && expr.args[2] && this.callbackIsAsync(expr.args[2])) {
             return true;
           }
           const ext = this.checked.externs.get(expr.callee.name);
@@ -681,7 +706,15 @@ function blockUsesFx(block: BlockExpr, checked: CheckedProgram): boolean {
             return;
           }
         }
-        if (mc?.targetName === "arr.map" || mc?.targetName === "arr.filter") {
+        if (
+          mc?.targetName === "arr.map" ||
+          mc?.targetName === "arr.filter" ||
+          mc?.targetName === "iter.iter" ||
+          mc?.targetName === "iter.to_array" ||
+          mc?.targetName === "iter.map" ||
+          mc?.targetName === "iter.filter" ||
+          mc?.targetName === "iter.reduce"
+        ) {
           uses = true;
           return;
         }
@@ -715,6 +748,7 @@ function blockUsesFx(block: BlockExpr, checked: CheckedProgram): boolean {
               "JsRef",
               "Map",
               "Set",
+              "range",
               "json_parse",
               "json_stringify",
             ].includes(e.callee.name)
@@ -760,8 +794,7 @@ function blockUsesFx(block: BlockExpr, checked: CheckedProgram): boolean {
         visitExpr(e.body);
         return;
       case "for_expr":
-        visitExpr(e.iter);
-        visitExpr(e.body);
+        uses = true;
         return;
       case "binary":
         visitExpr(e.left);

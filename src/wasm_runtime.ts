@@ -31,8 +31,9 @@ export const TAG_RECORD = 6;
 export const TAG_ENUM = 7;
 export const TAG_CLOSURE = 8;
 export const TAG_STRUCT = 9;
+export const TAG_RANGE = 10;
 
-// Fixed built-in TypeDescriptor IDs (0..13)
+// Fixed built-in TypeDescriptor IDs (0..15)
 export const DESC_ID_OBJECT = 0;
 export const DESC_ID_NEVER = 1;
 export const DESC_ID_NUMBER = 2;
@@ -48,6 +49,7 @@ export const DESC_ID_SET = 11;
 export const DESC_ID_OPTION = 12;
 export const DESC_ID_RESULT = 13;
 export const DESC_ID_ORDERING = 14;
+export const DESC_ID_RANGE = 15;
 
 export interface WasmDescSpec {
   id: number;
@@ -149,6 +151,10 @@ export interface WasmRawIntrinsics {
   __w_invoke_closure(cl: unknown, args: unknown, fx: unknown): unknown;
   __w_closure_is_async(cl: unknown): number;
   __w_obj_desc(obj: unknown): number;
+  __w_new_range(start: number, end: number, step: number): unknown;
+  __w_range_start(r: unknown): number;
+  __w_range_end(r: unknown): number;
+  __w_range_step(r: unknown): number;
   [name: string]: unknown;
 }
 
@@ -188,6 +194,7 @@ function buildDescriptors(
   map.set(DESC_ID_OPTION, rt.DESC_OPTION());
   map.set(DESC_ID_RESULT, rt.DESC_RESULT());
   map.set(DESC_ID_ORDERING, rt.DESC_ORDERING);
+  map.set(DESC_ID_RANGE, rt.DESC_RANGE);
 
   // First pass: create placeholders for all custom descriptors (supports recursive structs/enums)
   for (const spec of meta.descriptors) {
@@ -250,7 +257,7 @@ function buildDescriptors(
 
   // Second pass: finalize all descriptors
   for (const spec of meta.descriptors) {
-    if (spec.id <= DESC_ID_ORDERING) continue;
+    if (spec.id <= DESC_ID_RANGE) continue;
     if (spec.kind === "struct") {
       const pending = map.get(spec.id)!;
       const fields = (spec.fields ?? []).map((f) => ({
@@ -404,6 +411,13 @@ export async function instantiateSplWasm(
         }
         return rt.splEnumUnit(desc, enumName, tagName);
       }
+      case TAG_RANGE: {
+        return new rt.SplRange(
+          intr.__w_range_start(val),
+          intr.__w_range_end(val),
+          intr.__w_range_step(val)
+        );
+      }
       case TAG_CLOSURE: {
         const cl = val;
         const isAsync = intr.__w_closure_is_async(cl) !== 0;
@@ -438,6 +452,10 @@ export async function instantiateSplWasm(
       const obj = val as Record<string | symbol, unknown>;
       if (seen.has(obj)) return seen.get(obj);
 
+      // SplRange
+      if (obj instanceof rt.SplRange) {
+        return intr.__w_new_range(obj.start, obj.end, obj.step);
+      }
       // JsRef
       if (obj instanceof rt.JsRef) {
         return intr.__w_box_host(HOST_KIND_JSREF, obj);
@@ -731,6 +749,39 @@ export async function instantiateSplWasm(
           default:
             return intr.__w_null();
         }
+      },
+
+      // Convert host-boxed Iterable (`string`, `Set`, `Map`) to `$SplArray` for uniform pull iteration
+      coll_to_array: (kind: number, ext: unknown): unknown => {
+        if (kind === HOST_KIND_STRING) {
+          const s = String(ext ?? "");
+          const wArr = intr.__w_new_array(DESC_ID_OBJECT, Math.max(s.length, 1));
+          for (let i = 0; i < s.length; i++) {
+            intr.__w_arr_push(wArr, intr.__w_box_host(HOST_KIND_STRING, s[i]));
+          }
+          return wArr;
+        }
+        if (kind === HOST_KIND_SET) {
+          const jsSet = ext as rt.SplSet<unknown>;
+          const items = jsSet.to_array();
+          const wArr = intr.__w_new_array(DESC_ID_OBJECT, Math.max(items.length, 1));
+          for (const it of items) intr.__w_arr_push(wArr, jsToWasm(it));
+          return wArr;
+        }
+        if (kind === HOST_KIND_MAP) {
+          const jsMap = ext as rt.SplMap<unknown, unknown>;
+          const keys = jsMap.keys();
+          const vals = jsMap.values();
+          const wArr = intr.__w_new_array(DESC_ID_OBJECT, Math.max(keys.length, 1));
+          for (let i = 0; i < keys.length; i++) {
+            const wTup = intr.__w_new_tuple(DESC_ID_OBJECT, 2);
+            intr.__w_tup_set(wTup, 0, jsToWasm(keys[i]));
+            intr.__w_tup_set(wTup, 1, jsToWasm(vals[i]));
+            intr.__w_arr_push(wArr, wTup);
+          }
+          return wArr;
+        }
+        throw new rt.SplTrap("InternalInvariant", `Host value kind ${kind} is not Iterable`);
       },
 
       // JSON

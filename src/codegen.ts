@@ -50,11 +50,25 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
         }
         if (isAsyncExpr(expr.object, polyParamNames)) return true;
         if (expr.args.some((a) => isAsyncExpr(a, polyParamNames))) return true;
-        if (info?.methodCall?.targetName === "arr.map" || info?.methodCall?.targetName === "arr.filter") {
+        if (
+          info?.methodCall?.targetName === "arr.map" ||
+          info?.methodCall?.targetName === "arr.filter" ||
+          info?.methodCall?.targetName === "iter.map" ||
+          info?.methodCall?.targetName === "iter.filter"
+        ) {
           if (
             expr.args[0] &&
             (callbackIsAsync(expr.args[0]) ||
               (expr.args[0].kind === "ident" && Boolean(polyParamNames?.has(expr.args[0].name))))
+          ) {
+            return true;
+          }
+        }
+        if (info?.methodCall?.targetName === "iter.reduce") {
+          if (
+            expr.args[1] &&
+            (callbackIsAsync(expr.args[1]) ||
+              (expr.args[1].kind === "ident" && Boolean(polyParamNames?.has(expr.args[1].name))))
           ) {
             return true;
           }
@@ -79,6 +93,14 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
             expr.args[1] &&
             (callbackIsAsync(expr.args[1]) ||
               (expr.args[1].kind === "ident" && Boolean(polyParamNames?.has(expr.args[1].name))))
+          ) {
+            return true;
+          }
+          if (
+            expr.callee.name === "reduce" &&
+            expr.args[2] &&
+            (callbackIsAsync(expr.args[2]) ||
+              (expr.args[2].kind === "ident" && Boolean(polyParamNames?.has(expr.args[2].name))))
           ) {
             return true;
           }
@@ -215,6 +237,7 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
           return `__rt.DESC_RESULT(${ast.typeArgs[0] ? emitTypeAstDesc(ast.typeArgs[0], typeParamNames) : "__rt.DESC_OBJECT"}, ${ast.typeArgs[1] ? emitTypeAstDesc(ast.typeArgs[1], typeParamNames) : "__rt.DESC_OBJECT"})`;
         }
         if (ast.name === "Ordering") return "__rt.DESC_ORDERING";
+        if (ast.name === "Range") return "__rt.DESC_RANGE";
         if (checked.structs.has(ast.name) || checked.enums.has(ast.name)) {
           return `__DESC_${ast.name}`;
         }
@@ -241,6 +264,7 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
       case "union":
         return `__rt.makeUnionDesc([${r.members.map((m) => emitTyDesc(m, typeParamNames)).join(", ")}])`;
       case "struct":
+        if (r.name === "Range") return "__rt.DESC_RANGE";
         if (checked.structs.has(r.name)) return `__DESC_${r.name}`;
         return "__rt.DESC_OBJECT";
       case "enum":
@@ -385,8 +409,11 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
         return `while (true) {\n${emitBlockBody(expr.body, ectx, false)}\n}`;
       case "while_expr":
         return `while (${emitExpr(expr.cond, ectx)}) {\n${emitBlockBody(expr.body, ectx, false)}\n}`;
-      case "for_expr":
-        return `for (let ${expr.binding} of ${emitExpr(expr.iter, ectx)}) {\n${emitBlockBody(expr.body, ectx, false)}\n}`;
+      case "for_expr": {
+        const nextVar = freshTmp("__next");
+        const stepVar = freshTmp("__step");
+        return `{\nconst ${nextVar} = __getIter(${emitExpr(expr.iter, ectx)}, __fx);\nwhile (true) {\nconst ${stepVar} = ${nextVar}();\nif (!__rt.isEnumTag(${stepVar}, "Option", "Some")) break;\nlet ${expr.binding} = ${stepVar}._values[0];\n${emitBlockBody(expr.body, ectx, false)}\n}\n}`;
+      }
       case "block":
         return `{\n${emitBlockBody(expr, ectx, false)}\n}`;
       default:
@@ -711,21 +738,30 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
           if (name === "Some") return `__rt.Some(${args[0]})`;
           if (name === "Ok") return `__rt.Ok(${args[0]})`;
           if (name === "Err") return `__rt.Err(${args[0]})`;
+          if (name === "range") return `__rt.splRange(${args.join(", ")})`;
           if (name === "map") {
             const useAsync = (ectx.asyncMode && expr.args[1]?.kind === "ident" && ectx.polyParamNames.has(expr.args[1].name)) ||
               (expr.args[1] && callbackIsAsync(expr.args[1]));
             if (useAsync) {
-              return `(await (async (__arr, __fn) => { const __out = __rt.splArray(__rt.DESC_OBJECT, []); for (const __el of __arr) __out.push(await __fn(__el)); return __out; })(${args[0]}, ${args[1]}))`;
+              return `(await __rt.splMapAsync(${args[0]}, ${args[1]}, (__t) => __dispatchTrait("Iterable", "iter", __t, [], __fx)))`;
             }
-            return `__rt.splArray(__rt.DESC_OBJECT, ${args[0]}.map(${args[1]}))`;
+            return `__rt.splMapSync(${args[0]}, ${args[1]}, (__t) => __dispatchTrait("Iterable", "iter", __t, [], __fx))`;
           }
           if (name === "filter") {
             const useAsync = (ectx.asyncMode && expr.args[1]?.kind === "ident" && ectx.polyParamNames.has(expr.args[1].name)) ||
               (expr.args[1] && callbackIsAsync(expr.args[1]));
             if (useAsync) {
-              return `(await (async (__arr, __fn) => { const __out = __rt.splArray(__rt.DESC_OBJECT, []); for (const __el of __arr) { if (await __fn(__el)) __out.push(__el); } return __out; })(${args[0]}, ${args[1]}))`;
+              return `(await __rt.splFilterAsync(${args[0]}, ${args[1]}, (__t) => __dispatchTrait("Iterable", "iter", __t, [], __fx)))`;
             }
-            return `__rt.splArray(__rt.DESC_OBJECT, ${args[0]}.filter(${args[1]}))`;
+            return `__rt.splFilterSync(${args[0]}, ${args[1]}, (__t) => __dispatchTrait("Iterable", "iter", __t, [], __fx))`;
+          }
+          if (name === "reduce") {
+            const useAsync = (ectx.asyncMode && expr.args[2]?.kind === "ident" && ectx.polyParamNames.has(expr.args[2].name)) ||
+              (expr.args[2] && callbackIsAsync(expr.args[2]));
+            if (useAsync) {
+              return `(await __rt.splReduceAsync(${args[0]}, ${args[1]}, ${args[2]}, (__t) => __dispatchTrait("Iterable", "iter", __t, [], __fx)))`;
+            }
+            return `__rt.splReduceSync(${args[0]}, ${args[1]}, ${args[2]}, (__t) => __dispatchTrait("Iterable", "iter", __t, [], __fx))`;
           }
 
           const ext = checked.externs.get(name);
@@ -808,8 +844,10 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
       case "for_expr": {
         const asyncFor = ectx.asyncMode && isAsyncExpr(expr, ectx.polyParamNames);
         const iter = emitExpr(expr.iter, ectx);
+        const nextVar = freshTmp("__next");
+        const stepVar = freshTmp("__step");
         const body = emitBlockBody(expr.body, ectx, false);
-        const code = `for (let ${expr.binding} of ${iter}) {\n${body}\n}\nreturn null;`;
+        const code = `const ${nextVar} = __getIter(${iter}, __fx);\nwhile (true) {\nconst ${stepVar} = ${nextVar}();\nif (!__rt.isEnumTag(${stepVar}, "Option", "Some")) break;\nlet ${expr.binding} = ${stepVar}._values[0];\n${body}\n}\nreturn null;`;
         return asyncFor ? `(await (async () => {\n${code}\n})())` : `((() => {\n${code}\n})())`;
       }
 
@@ -913,19 +951,40 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
         return `__rt.splIndexGet(${obj}, ${args[0]})`;
       case "arr.set":
         return `__rt.splIndexSet(${obj}, ${args[0]}, ${args[1]})`;
-      case "arr.map": {
-        const useAsync = rawArgs[0] && callbackIsAsync(rawArgs[0]);
+      case "range.len":
+        return `${obj}.len()`;
+      case "iter.iter":
+        return `__getIter(${obj}, __fx)`;
+      case "iter.to_array":
+        return `__rt.splToArray(${obj}, (__t) => __dispatchTrait("Iterable", "iter", __t, [], __fx))`;
+      case "arr.map":
+      case "iter.map": {
+        const useAsync =
+          (ectx.asyncMode && rawArgs[0]?.kind === "ident" && ectx.polyParamNames.has(rawArgs[0].name)) ||
+          (rawArgs[0] && callbackIsAsync(rawArgs[0]));
         if (useAsync) {
-          return `(await (async (__arr, __fn) => { const __out = __rt.splArray(__rt.DESC_OBJECT, []); for (const __el of __arr) __out.push(await __fn(__el)); return __out; })(${obj}, ${args[0]}))`;
+          return `(await __rt.splMapAsync(${obj}, ${args[0]}, (__t) => __dispatchTrait("Iterable", "iter", __t, [], __fx)))`;
         }
-        return `__rt.splArray(__rt.DESC_OBJECT, ${obj}.map(${args[0]}))`;
+        return `__rt.splMapSync(${obj}, ${args[0]}, (__t) => __dispatchTrait("Iterable", "iter", __t, [], __fx))`;
       }
-      case "arr.filter": {
-        const useAsync = rawArgs[0] && callbackIsAsync(rawArgs[0]);
+      case "arr.filter":
+      case "iter.filter": {
+        const useAsync =
+          (ectx.asyncMode && rawArgs[0]?.kind === "ident" && ectx.polyParamNames.has(rawArgs[0].name)) ||
+          (rawArgs[0] && callbackIsAsync(rawArgs[0]));
         if (useAsync) {
-          return `(await (async (__arr, __fn) => { const __out = __rt.splArray(__rt.DESC_OBJECT, []); for (const __el of __arr) { if (await __fn(__el)) __out.push(__el); } return __out; })(${obj}, ${args[0]}))`;
+          return `(await __rt.splFilterAsync(${obj}, ${args[0]}, (__t) => __dispatchTrait("Iterable", "iter", __t, [], __fx)))`;
         }
-        return `__rt.splArray(__rt.DESC_OBJECT, ${obj}.filter(${args[0]}))`;
+        return `__rt.splFilterSync(${obj}, ${args[0]}, (__t) => __dispatchTrait("Iterable", "iter", __t, [], __fx))`;
+      }
+      case "iter.reduce": {
+        const useAsync =
+          (ectx.asyncMode && rawArgs[1]?.kind === "ident" && ectx.polyParamNames.has(rawArgs[1].name)) ||
+          (rawArgs[1] && callbackIsAsync(rawArgs[1]));
+        if (useAsync) {
+          return `(await __rt.splReduceAsync(${obj}, ${args[0]}, ${args[1]}, (__t) => __dispatchTrait("Iterable", "iter", __t, [], __fx)))`;
+        }
+        return `__rt.splReduceSync(${obj}, ${args[0]}, ${args[1]}, (__t) => __dispatchTrait("Iterable", "iter", __t, [], __fx))`;
       }
       case "opt.is_some":
         return `__rt.isEnumTag(${obj}, "Option", "Some")`;
@@ -993,6 +1052,9 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
   lines.push(`const __TRAIT_TABLE = {\n${traitDispatchEntries.join("\n")}\n};`);
   lines.push(
     `function __dispatchTrait(traitName, methodName, self, args, __fx) { const tn = __rt.splTypeName(self).split("[")[0]; const fn = __TRAIT_TABLE[\`\${traitName}::\${methodName}::\${tn}\`]; if (!fn) throw new __rt.SplTrap("InternalInvariant", \`No impl of \${traitName}::\${methodName} for \${tn}\`); return fn(self, ...args, __fx); }`
+  );
+  lines.push(
+    `function __getIter(iterable, __fx) { return __rt.splIter(iterable, (__t) => __dispatchTrait("Iterable", "iter", __t, [], __fx)); }`
   );
 
   // --- Emit Functions (with Dual Sync/$async Companions for Effect-Polymorphic HOFs §5.2) ---

@@ -887,6 +887,15 @@ export class SplMap<K, V> {
   values(): V[] {
     return splArray(this.valDesc, Array.from(this.inner.values()));
   }
+  iter(): () => SplOption<Readonly<[K, V]>> {
+    const it = this.inner.entries();
+    const elemDesc = makeTupleDesc([this.keyDesc, this.valDesc]);
+    return () => {
+      const next = it.next();
+      if (next.done) return None;
+      return Some(splTuple<[K, V]>([this.keyDesc, this.valDesc], [next.value[0], next.value[1]]), elemDesc);
+    };
+  }
 }
 
 export class SplSet<T> {
@@ -918,6 +927,205 @@ export class SplSet<T> {
   to_array(): T[] {
     return splArray(this.elemDesc, Array.from(this.inner.values()));
   }
+  iter(): () => SplOption<T> {
+    const it = this.inner.values();
+    return () => {
+      const next = it.next();
+      return next.done ? None : Some(next.value, this.elemDesc);
+    };
+  }
+}
+
+export const DESC_RANGE: TypeDescriptor = makeStructDesc("std::core", "Range", [
+  { name: "start", type: DESC_NUMBER, mutable: false },
+  { name: "end", type: DESC_NUMBER, mutable: false },
+  { name: "step", type: DESC_NUMBER, mutable: false },
+]);
+
+export class SplRange {
+  public readonly start: number;
+  public readonly end: number;
+  public readonly step: number;
+  constructor(start: number, end: number, step: number) {
+    this.start = splNormNum(start, "range.start");
+    this.end = splNormNum(end, "range.end");
+    this.step = splNormNum(step, "range.step");
+    if (this.step === 0) {
+      throw new SplTrap("Panic", "range() step cannot be 0");
+    }
+    attachMeta(this, DESC_RANGE);
+    Object.freeze(this);
+  }
+  len(): number {
+    if (this.step > 0) {
+      if (this.start >= this.end) return 0;
+      let n = Math.ceil((this.end - this.start) / this.step);
+      while (n > 0 && !(this.start + this.step * (n - 1) < this.end)) n--;
+      while (this.start + this.step * n < this.end) n++;
+      return splNormNum(n, "range.len");
+    }
+    if (this.start <= this.end) return 0;
+    let n = Math.ceil((this.start - this.end) / (-this.step));
+    while (n > 0 && !(this.start + this.step * (n - 1) > this.end)) n--;
+    while (this.start + this.step * n > this.end) n++;
+    return splNormNum(n, "range.len");
+  }
+  iter(): () => SplOption<number> {
+    let k = 0;
+    const { start, end, step } = this;
+    return () => {
+      const cur = splNormNum(start + step * k, "range.next");
+      if (step > 0 ? cur < end : cur > end) {
+        k += 1;
+        return Some(cur, DESC_NUMBER);
+      }
+      return None;
+    };
+  }
+}
+
+export function splRange(a: number, b?: number, c?: number): SplRange {
+  if (b === undefined) return new SplRange(0, a, 1);
+  if (c === undefined) return new SplRange(a, b, 1);
+  return new SplRange(a, b, c);
+}
+
+export function splIter(
+  iterable: unknown,
+  traitDispatch?: (target: unknown) => () => SplOption<unknown>
+): () => SplOption<unknown> {
+  if (Array.isArray(iterable)) {
+    const meta = splMeta(iterable);
+    const elemDesc = meta.elem ?? DESC_OBJECT;
+    let i = 0;
+    return () => {
+      if (i >= iterable.length) return None;
+      const v = iterable[i++];
+      return Some(v, elemDesc);
+    };
+  }
+  if (iterable instanceof SplRange) return iterable.iter();
+  if (iterable instanceof SplSet) return iterable.iter();
+  if (iterable instanceof SplMap) return iterable.iter();
+  if (typeof iterable === "string") {
+    let i = 0;
+    return () => {
+      if (i >= iterable.length) return None;
+      return Some(iterable[i++], DESC_STRING);
+    };
+  }
+  if (traitDispatch) {
+    return traitDispatch(iterable);
+  }
+  throw new SplTrap("InternalInvariant", `Value of type '${splTypeName(iterable)}' is not Iterable`);
+}
+
+export function splToArray(
+  iterable: unknown,
+  traitDispatch?: (target: unknown) => () => SplOption<unknown>
+): unknown[] {
+  const next = splIter(iterable, traitDispatch);
+  const out: unknown[] = [];
+  while (true) {
+    const step = next();
+    if (!isEnumTag(step, "Option", "Some")) break;
+    out.push(step._values![0]);
+  }
+  return splArray(DESC_OBJECT, out);
+}
+
+export function splMapSync(
+  iterable: unknown,
+  fn: (el: unknown) => unknown,
+  traitDispatch?: (target: unknown) => () => SplOption<unknown>
+): unknown[] {
+  const next = splIter(iterable, traitDispatch);
+  const out: unknown[] = [];
+  while (true) {
+    const step = next();
+    if (!isEnumTag(step, "Option", "Some")) break;
+    out.push(fn(step._values![0]));
+  }
+  return splArray(DESC_OBJECT, out);
+}
+
+export async function splMapAsync(
+  iterable: unknown,
+  fn: (el: unknown) => Promise<unknown> | unknown,
+  traitDispatch?: (target: unknown) => () => SplOption<unknown>
+): Promise<unknown[]> {
+  const next = splIter(iterable, traitDispatch);
+  const out: unknown[] = [];
+  while (true) {
+    const step = next();
+    if (!isEnumTag(step, "Option", "Some")) break;
+    out.push(await fn(step._values![0]));
+  }
+  return splArray(DESC_OBJECT, out);
+}
+
+export function splFilterSync(
+  iterable: unknown,
+  fn: (el: unknown) => boolean,
+  traitDispatch?: (target: unknown) => () => SplOption<unknown>
+): unknown[] {
+  const next = splIter(iterable, traitDispatch);
+  const out: unknown[] = [];
+  while (true) {
+    const step = next();
+    if (!isEnumTag(step, "Option", "Some")) break;
+    const el = step._values![0];
+    if (fn(el)) out.push(el);
+  }
+  return splArray(DESC_OBJECT, out);
+}
+
+export async function splFilterAsync(
+  iterable: unknown,
+  fn: (el: unknown) => Promise<boolean> | boolean,
+  traitDispatch?: (target: unknown) => () => SplOption<unknown>
+): Promise<unknown[]> {
+  const next = splIter(iterable, traitDispatch);
+  const out: unknown[] = [];
+  while (true) {
+    const step = next();
+    if (!isEnumTag(step, "Option", "Some")) break;
+    const el = step._values![0];
+    if (await fn(el)) out.push(el);
+  }
+  return splArray(DESC_OBJECT, out);
+}
+
+export function splReduceSync(
+  iterable: unknown,
+  init: unknown,
+  fn: (acc: unknown, el: unknown) => unknown,
+  traitDispatch?: (target: unknown) => () => SplOption<unknown>
+): unknown {
+  const next = splIter(iterable, traitDispatch);
+  let acc = init;
+  while (true) {
+    const step = next();
+    if (!isEnumTag(step, "Option", "Some")) break;
+    acc = fn(acc, step._values![0]);
+  }
+  return acc;
+}
+
+export async function splReduceAsync(
+  iterable: unknown,
+  init: unknown,
+  fn: (acc: unknown, el: unknown) => Promise<unknown> | unknown,
+  traitDispatch?: (target: unknown) => () => SplOption<unknown>
+): Promise<unknown> {
+  const next = splIter(iterable, traitDispatch);
+  let acc = init;
+  while (true) {
+    const step = next();
+    if (!isEnumTag(step, "Option", "Some")) break;
+    acc = await fn(acc, step._values![0]);
+  }
+  return acc;
 }
 
 // ============================================================================
@@ -944,6 +1152,7 @@ export function splToString(val: unknown): string {
       }
       return name;
     }
+    if (val instanceof SplRange) return `Range(${val.start}, ${val.end}, ${val.step})`;
     if (Array.isArray(val)) return `[${val.map(splToString).join(", ")}]`;
     const meta = splMeta(val);
     const fs = Object.entries(val as Record<string, unknown>)

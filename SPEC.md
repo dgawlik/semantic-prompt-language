@@ -148,6 +148,38 @@ Every operator maps to a standard trait overridable for user types (except short
 | Propagation | `expr?` | Built-in on `Option[T]` / `Result[T, E]` | Early-returns `None` / `Err(e)` from enclosing function. |
 | Pipe | `x \|> f(a)` | Syntactic desugaring to `f(x, a)` | Chains left-to-right; cannot mix unparenthesized with binary ops. |
 
+### 3.4 Iteration Protocol (`Iterable[T]`), `Range` & `reduce`
+
+SPL provides a built-in, pull-based, lazy iteration trait backed uniformly by both the ESM JS and native WasmGC backends:
+
+```spl
+trait Iterable[T] {
+  fn iter(self) -> () -> Option[T];
+}
+```
+
+- **Protocol**: Calling `x.iter()` returns a fresh pull-based cursor closure `() -> Option[T]`. Each call yields `Some(item)` until exhausted, after which it yields `None`. Because each `.iter()` creates an independent cursor, iterables remain safely re-iterable and O(1)-memory lazy.
+- **Sealed Built-in Implementations**:
+  - `Array[T]: Iterable[T]` (elements in index order)
+  - `Range: Iterable[number]` (half-open lazy numeric sequence)
+  - `Set[T]: Iterable[T]` (elements in insertion order)
+  - `Map[K, V]: Iterable[(K, V)]` (key/value 2-tuples in insertion order)
+  - `string: Iterable[string]` (single-character UTF-16 code-unit strings in index order)
+- **User Implementations**: Nominal `struct` and `enum` types may implement `impl Iterable[T] for MyType { fn iter(self) -> () -> Option[T] { ... } }`, subject to standard coherence and orphan rules (§3.1).
+- **Unified Language & HOF Integration**:
+  - `for x in iter { ... }` accepts any `Iterable[T]` (pulling lazily; `break` stops pulling immediately; supports async loop bodies via automatic async / WasmGC CPS lowering).
+  - Built-in HOFs & methods work uniformly on any `Iterable[T]` and are effect-polymorphic (auto-lowering to async when given an async callback):
+    - `map(iter, f)` / `iter.map(f) -> Array[B]`
+    - `filter(iter, f)` / `iter.filter(f) -> Array[T]`
+    - `reduce(iter, init, f)` / `iter.reduce(init, f) -> U` (explicit accumulator `init: U`, total on empty iterables)
+    - `iter.to_array() -> Array[T]`
+- **Built-in `range(...)` & `Range`**:
+  - `range(end)` ≡ `range(0, end, 1)`
+  - `range(start, end)` ≡ `range(start, end, 1)`
+  - `range(start, end, step)` produces an immutable lazy `Range` (`{ readonly start: number, readonly end: number, readonly step: number }`) yielding `start + step * k` while `< end` (if `step > 0`) or `> end` (if `step < 0`).
+  - `step == 0` traps immediately with `SplTrap::Panic` to prevent non-termination.
+  - Exposes `.start`, `.end`, `.step`, `.len() -> number`, `.iter()`, `.to_array()`, `.map()`, `.filter()`, `.reduce()`, and structural `Eq`.
+
 ---
 
 ## 4. Syntax, Expressions, UFCS & Pattern Matching

@@ -105,10 +105,11 @@ spl context . --deps-only
 - **Object (all values)**: `.meta() -> TypeInfo`, `.type_name() -> string`, `.to_string() -> string`, `.to[U]()`, `.try_to[U]()`, `.to_js() -> JsValue`
 - **Numeric / Math**: `.is_zero()`, `.sign()`, `.abs()`, `.floor()`, `.ceil()`, `.round()`, `.sqrt()`, `.checked_add/sub/mul/div/rem/pow(b)`, `.checked_sqrt()`
 - **String**: `.len()`, `.trim()`, `.to_upper()`, `.to_lower()`, `.split(sep)`, `.contains(s)`, `.starts_with(s)`, `.ends_with(s)`
-- **Array / HOFs**: `arr[i]`, `.get(i)`, `.set(i, v)`, `.len()`, `.push(v)`, `.pop()`, `.map(f)`, `.filter(f)`, `map(arr, f)`, `filter(arr, f)`
-- **Collections & JSON**: `Map[K, V]()` (`.get`/`.set`/`.has`/`.len`), `Set[T]()` (`.add`/`.has`/`.len`), `json_parse(s)`, `json_stringify(v)`
+- **Array / Range / Iterable / HOFs**: `Iterable[T]` (`fn iter(self) -> () -> Option[T]`), `range(end)` / `range(start, end)` / `range(start, end, step)` (`.start`, `.end`, `.step`, `.len()`), `for x in iter`, `arr[i]`, `.get(i)`, `.set(i, v)`, `.len()`, `.push(v)`, `.pop()`, `.iter()`, `.to_array()`, `.map(f)`, `.filter(f)`, `.reduce(init, f)`, `map(iter, f)`, `filter(iter, f)`, `reduce(iter, init, f)`
+- **Collections & JSON**: `Map[K, V]()` (`.get`/`.set`/`.has`/`.len`/iterable `(K, V)`), `Set[T]()` (`.add`/`.has`/`.len`/iterable `T`), `json_parse(s)`, `json_stringify(v)`
 - **Reflection & FFI**: `meta[T]()` (`.name`, `.module`, `.kind`, `.fields`, `.construct(args)`), `from_js[T](raw)`, `to_js(v)`, `JsRef(raw)`
 - **Core Effects**: `fs.{read_file, write_file, exists}`, `net.{fetch, request, get, post, put, patch, delete, head, options, trace}`, `proc.{run}`, `env.{get}`, `clock.{now_ms}`, `rand.{next}`, `io.{println}`
+- **Full Built-ins Reference**: See `BUILTINS.md` for complete signatures, traits, and runtime traps.
 
 
 ## 5. EBNF Grammar
