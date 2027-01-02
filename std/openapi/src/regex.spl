@@ -1,0 +1,569 @@
+module regex;
+
+import yaml::chars::{char_at, is_digit};
+import self::model::{OpenApiError, make_error};
+
+// Pure-SPL ReDoS-proof Thompson NFA Regex Engine (O(m * n) guaranteed)
+// Supports: ^ $ . [...] [^...] \d \D \w \W \s \S * + ? {n} {n,} {n,m} (...) (?:...) |
+
+struct CharClass {
+  negated: boolean,
+  singles: Array[string],
+  ranges: Array[(string, string)],
+  shorthands: Array[string],
+}
+
+enum Inst {
+  Char(string),
+  Any,
+  Class(CharClass),
+  StartAnchor,
+  EndAnchor,
+  Split(number, number),
+  Jump(number),
+  Match,
+}
+
+enum RxNode {
+  Empty,
+  Lit(string),
+  Dot,
+  Cls(CharClass),
+  AnchorStart,
+  AnchorEnd,
+  Seq(Array[RxNode]),
+  Alt(Array[RxNode]),
+  Star(RxNode),
+  Plus(RxNode),
+  Opt(RxNode),
+  Repeat { inner: RxNode, min_c: number, max_c: Option[number] },
+}
+
+struct RxParser {
+  src: string,
+  pos: number,
+  depth: number,
+}
+
+fn is_word_char(ch: string) -> boolean {
+  ((ch >= "a") and (ch <= "z"))
+    or ((ch >= "A") and (ch <= "Z"))
+    or ((ch >= "0") and (ch <= "9"))
+    or (ch == "_")
+}
+
+fn is_ws_char(ch: string) -> boolean {
+  (ch == " ") or (ch == "\t") or (ch == "\n") or (ch == "\r")
+}
+
+fn match_shorthand(kind: string, ch: string) -> boolean {
+  if kind == "d" {
+    is_digit(ch)
+  } else if kind == "D" {
+    !(is_digit(ch))
+  } else if kind == "w" {
+    is_word_char(ch)
+  } else if kind == "W" {
+    !(is_word_char(ch))
+  } else if kind == "s" {
+    is_ws_char(ch)
+  } else if kind == "S" {
+    !(is_ws_char(ch))
+  } else {
+    false
+  }
+}
+
+fn match_char_class(cls: CharClass, ch: string) -> boolean {
+  let matched = false;
+  for s in cls.singles {
+    if s == ch { matched = true; }
+  }
+  if !matched {
+    for r in cls.ranges {
+      if (ch >= r.0) and (ch <= r.1) { matched = true; }
+    }
+  }
+  if !matched {
+    for sh in cls.shorthands {
+      if match_shorthand(sh, ch) { matched = true; }
+    }
+  }
+  if cls.negated { !matched } else { matched }
+}
+
+fn rx_peek(p: RxParser) -> string {
+  char_at(p.src, p.pos)
+}
+
+fn rx_eof(p: RxParser) -> boolean {
+  p.pos >= p.src.len()
+}
+
+fn parse_escape_atom(p: RxParser) -> Result[RxNode, OpenApiError] {
+  p.pos = p.pos + 1;
+  if rx_eof(p) {
+    return Err(make_error("InvalidRegex", "Trailing backslash in regex pattern", p.src));
+  }
+  let ch = rx_peek(p);
+  p.pos = p.pos + 1;
+  if (ch == "d") or (ch == "D") or (ch == "w") or (ch == "W") or (ch == "s") or (ch == "S") {
+    let sh: Array[string] = [ch];
+    return Ok(RxNode::Cls(CharClass { negated: false, singles: [], ranges: [], shorthands: sh }));
+  }
+  if ch == "n" { return Ok(RxNode::Lit("\n")); }
+  if ch == "r" { return Ok(RxNode::Lit("\r")); }
+  if ch == "t" { return Ok(RxNode::Lit("\t")); }
+  Ok(RxNode::Lit(ch))
+}
+
+fn parse_class_char(p: RxParser) -> Result[(boolean, string), OpenApiError] {
+  let ch = rx_peek(p);
+  if ch == "\\" {
+    p.pos = p.pos + 1;
+    if rx_eof(p) {
+      return Err(make_error("InvalidRegex", "Trailing backslash inside character class", p.src));
+    }
+    let esc = rx_peek(p);
+    p.pos = p.pos + 1;
+    if (esc == "d") or (esc == "D") or (esc == "w") or (esc == "W") or (esc == "s") or (esc == "S") {
+      return Ok((true, esc));
+    }
+    if esc == "n" { return Ok((false, "\n")); }
+    if esc == "r" { return Ok((false, "\r")); }
+    if esc == "t" { return Ok((false, "\t")); }
+    return Ok((false, esc));
+  }
+  p.pos = p.pos + 1;
+  Ok((false, ch))
+}
+
+fn parse_char_class(p: RxParser) -> Result[RxNode, OpenApiError] {
+  p.pos = p.pos + 1; // consume '['
+  let negated = false;
+  if (!(rx_eof(p))) and (rx_peek(p) == "^") {
+    negated = true;
+    p.pos = p.pos + 1;
+  }
+  let singles: Array[string] = [];
+  let ranges: Array[(string, string)] = [];
+  let shorthands: Array[string] = [];
+  let first = true;
+  let closed = false;
+  while (!(rx_eof(p))) and (!closed) {
+    if (!first) and (rx_peek(p) == "]") {
+      p.pos = p.pos + 1;
+      closed = true;
+    } else {
+      first = false;
+      let item = parse_class_char(p)?;
+      if item.0 {
+        shorthands.push(item.1);
+      } else if (!(rx_eof(p))) and (rx_peek(p) == "-") and ((p.pos + 1) < p.src.len()) and (char_at(p.src, p.pos + 1) != "]") {
+        p.pos = p.pos + 1; // consume '-'
+        let end_item = parse_class_char(p)?;
+        if end_item.0 {
+          return Err(make_error("InvalidRegex", "Cannot use shorthand class as range endpoint", p.src));
+        }
+        if item.1 > end_item.1 {
+          return Err(make_error("InvalidRegex", "Out-of-order range in character class", p.src));
+        }
+        ranges.push((item.1, end_item.1));
+      } else {
+        singles.push(item.1);
+      }
+    }
+  }
+  if !closed {
+    return Err(make_error("InvalidRegex", "Unterminated character class '['", p.src));
+  }
+  Ok(RxNode::Cls(CharClass {
+    negated: negated,
+    singles: singles,
+    ranges: ranges,
+    shorthands: shorthands,
+  }))
+}
+
+fn parse_uint_in_braces(p: RxParser) -> Option[number] {
+  let digits = "";
+  let done = false;
+  while (!(rx_eof(p))) and (!done) {
+    let ch = rx_peek(p);
+    if is_digit(ch) {
+      digits = digits + ch;
+      p.pos = p.pos + 1;
+    } else {
+      done = true;
+    }
+  }
+  if digits.len() == 0 {
+    return None;
+  }
+  match digits.try_to[number]() {
+    Ok(n) => Some(n),
+    Err(_) => None,
+  }
+}
+
+fn parse_atom(p: RxParser) -> Result[RxNode, OpenApiError] {
+  if p.depth > 32 {
+    return Err(make_error("InvalidRegex", "Regex nesting depth exceeded limit", p.src));
+  }
+  let ch = rx_peek(p);
+  if ch == "^" {
+    p.pos = p.pos + 1;
+    return Ok(RxNode::AnchorStart);
+  }
+  if ch == "$" {
+    p.pos = p.pos + 1;
+    return Ok(RxNode::AnchorEnd);
+  }
+  if ch == "." {
+    p.pos = p.pos + 1;
+    return Ok(RxNode::Dot);
+  }
+  if ch == "\\" {
+    return parse_escape_atom(p);
+  }
+  if ch == "[" {
+    return parse_char_class(p);
+  }
+  if ch == "(" {
+    p.pos = p.pos + 1;
+    // Support non-capturing group `(?:...)`
+    if ((p.pos + 1) < p.src.len()) and (char_at(p.src, p.pos) == "?") and (char_at(p.src, p.pos + 1) == ":") {
+      p.pos = p.pos + 2;
+    }
+    p.depth = p.depth + 1;
+    let inner = parse_alt(p)?;
+    p.depth = p.depth - 1;
+    if rx_eof(p) or (rx_peek(p) != ")") {
+      return Err(make_error("InvalidRegex", "Unclosed group '(' in regex pattern", p.src));
+    }
+    p.pos = p.pos + 1;
+    return Ok(inner);
+  }
+  if (ch == "*") or (ch == "+") or (ch == "?") {
+    return Err(make_error("InvalidRegex", `Nothing to repeat before '${ch}'`, p.src));
+  }
+  p.pos = p.pos + 1;
+  Ok(RxNode::Lit(ch))
+}
+
+fn parse_quantified(p: RxParser) -> Result[RxNode, OpenApiError] {
+  let node = parse_atom(p)?;
+  let looping = true;
+  while (!(rx_eof(p))) and looping {
+    let ch = rx_peek(p);
+    if ch == "*" {
+      p.pos = p.pos + 1;
+      // Optional lazy modifier `?` has same match existence in boolean Thompson NFA
+      if (!(rx_eof(p))) and (rx_peek(p) == "?") { p.pos = p.pos + 1; }
+      node = RxNode::Star(node);
+    } else if ch == "+" {
+      p.pos = p.pos + 1;
+      if (!(rx_eof(p))) and (rx_peek(p) == "?") { p.pos = p.pos + 1; }
+      node = RxNode::Plus(node);
+    } else if ch == "?" {
+      p.pos = p.pos + 1;
+      if (!(rx_eof(p))) and (rx_peek(p) == "?") { p.pos = p.pos + 1; }
+      node = RxNode::Opt(node);
+    } else if ch == "{" {
+      let saved = p.pos;
+      p.pos = p.pos + 1;
+      match parse_uint_in_braces(p) {
+        Some(min_c) => {
+          if (!(rx_eof(p))) and (rx_peek(p) == "}") {
+            p.pos = p.pos + 1;
+            if min_c > 128 {
+              return Err(make_error("InvalidRegex", "Regex repetition count exceeds safety cap (128)", p.src));
+            }
+            node = RxNode::Repeat { inner: node, min_c: min_c, max_c: Some(min_c) };
+          } else if (!(rx_eof(p))) and (rx_peek(p) == ",") {
+            p.pos = p.pos + 1;
+            if (!(rx_eof(p))) and (rx_peek(p) == "}") {
+              p.pos = p.pos + 1;
+              if min_c > 128 {
+                return Err(make_error("InvalidRegex", "Regex repetition count exceeds safety cap (128)", p.src));
+              }
+              node = RxNode::Repeat { inner: node, min_c: min_c, max_c: None };
+            } else {
+              match parse_uint_in_braces(p) {
+                Some(max_c) => {
+                  if (!(rx_eof(p))) and (rx_peek(p) == "}") {
+                    p.pos = p.pos + 1;
+                    if (max_c < min_c) or (max_c > 128) {
+                      return Err(make_error("InvalidRegex", "Invalid regex repetition bounds", p.src));
+                    }
+                    node = RxNode::Repeat { inner: node, min_c: min_c, max_c: Some(max_c) };
+                  } else {
+                    p.pos = saved;
+                    looping = false;
+                  }
+                },
+                None => {
+                  p.pos = saved;
+                  looping = false;
+                },
+              }
+            }
+          } else {
+            p.pos = saved;
+            looping = false;
+          }
+        },
+        None => {
+          p.pos = saved;
+          looping = false;
+        },
+      }
+    } else {
+      looping = false;
+    }
+  }
+  Ok(node)
+}
+
+fn parse_seq(p: RxParser) -> Result[RxNode, OpenApiError] {
+  let parts: Array[RxNode] = [];
+  let looping = true;
+  while (!(rx_eof(p))) and looping {
+    let ch = rx_peek(p);
+    if (ch == "|") or (ch == ")") {
+      looping = false;
+    } else {
+      let item = parse_quantified(p)?;
+      parts.push(item);
+    }
+  }
+  if parts.len() == 0 {
+    return Ok(RxNode::Empty);
+  }
+  if parts.len() == 1 {
+    match parts[0] {
+      Some(one) => return Ok(one),
+      None => return Ok(RxNode::Empty),
+    }
+  }
+  Ok(RxNode::Seq(parts))
+}
+
+fn parse_alt(p: RxParser) -> Result[RxNode, OpenApiError] {
+  let branches: Array[RxNode] = [];
+  let first = parse_seq(p)?;
+  branches.push(first);
+  while (!(rx_eof(p))) and (rx_peek(p) == "|") {
+    p.pos = p.pos + 1;
+    let nxt = parse_seq(p)?;
+    branches.push(nxt);
+  }
+  if branches.len() == 1 {
+    match branches[0] {
+      Some(one) => return Ok(one),
+      None => return Ok(RxNode::Empty),
+    }
+  }
+  Ok(RxNode::Alt(branches))
+}
+
+fn emit_node(node: RxNode, prog: Array[Inst]) {
+  match node {
+    RxNode::Empty => {},
+    RxNode::Lit(ch) => { prog.push(Inst::Char(ch)); },
+    RxNode::Dot => { prog.push(Inst::Any); },
+    RxNode::Cls(cls) => { prog.push(Inst::Class(cls)); },
+    RxNode::AnchorStart => { prog.push(Inst::StartAnchor); },
+    RxNode::AnchorEnd => { prog.push(Inst::EndAnchor); },
+    RxNode::Seq(parts) => {
+      for part in parts {
+        emit_node(part, prog);
+      }
+    },
+    RxNode::Alt(branches) => {
+      let jump_patches: Array[number] = [];
+      let i = 0;
+      while i < branches.len() {
+        let br = match branches[i] { Some(b) => b, None => RxNode::Empty };
+        if (i + 1) < branches.len() {
+          let split_idx = prog.len();
+          prog.push(Inst::Split(split_idx + 1, 0));
+          emit_node(br, prog);
+          let jmp_idx = prog.len();
+          prog.push(Inst::Jump(0));
+          jump_patches.push(jmp_idx);
+          let next_start = prog.len();
+          prog[split_idx] = Inst::Split(split_idx + 1, next_start);
+        } else {
+          emit_node(br, prog);
+        }
+        i = i + 1;
+      }
+      let end_pc = prog.len();
+      for jp in jump_patches {
+        prog[jp] = Inst::Jump(end_pc);
+      }
+    },
+    RxNode::Star(inner) => {
+      let split_idx = prog.len();
+      prog.push(Inst::Split(split_idx + 1, 0));
+      emit_node(inner, prog);
+      prog.push(Inst::Jump(split_idx));
+      let after = prog.len();
+      prog[split_idx] = Inst::Split(split_idx + 1, after);
+    },
+    RxNode::Plus(inner) => {
+      let start_pc = prog.len();
+      emit_node(inner, prog);
+      let after = prog.len() + 1;
+      prog.push(Inst::Split(start_pc, after));
+    },
+    RxNode::Opt(inner) => {
+      let split_idx = prog.len();
+      prog.push(Inst::Split(split_idx + 1, 0));
+      emit_node(inner, prog);
+      let after = prog.len();
+      prog[split_idx] = Inst::Split(split_idx + 1, after);
+    },
+    RxNode::Repeat { inner, min_c, max_c } => {
+      let i = 0;
+      while i < min_c {
+        emit_node(inner, prog);
+        i = i + 1;
+      }
+      match max_c {
+        Some(mx) => {
+          let extra = mx - min_c;
+          let k = 0;
+          while k < extra {
+            emit_node(RxNode::Opt(inner), prog);
+            k = k + 1;
+          }
+        },
+        None => {
+          emit_node(RxNode::Star(inner), prog);
+        },
+      }
+    },
+  }
+}
+
+pub fn compile_regex(pattern: string) -> Result[Array[Inst], OpenApiError] {
+  let p = RxParser { src: pattern, pos: 0, depth: 0 };
+  let ast = parse_alt(p)?;
+  if !(rx_eof(p)) {
+    return Err(make_error("InvalidRegex", `Unexpected '${rx_peek(p)}' in regex pattern`, pattern));
+  }
+  let prog: Array[Inst] = [];
+  emit_node(ast, prog);
+  prog.push(Inst::Match);
+  Ok(prog)
+}
+
+fn add_state(prog: Array[Inst], states: Array[number], seen: Array[boolean], pc: number, pos: number, input_len: number) {
+  let already = match seen[pc] { Some(b) => b, None => true };
+  if already {
+    return;
+  }
+  seen[pc] = true;
+  match prog[pc] {
+    Some(inst) => match inst {
+      Inst::Split(a, b) => {
+        add_state(prog, states, seen, a, pos, input_len);
+        add_state(prog, states, seen, b, pos, input_len);
+      },
+      Inst::Jump(target) => {
+        add_state(prog, states, seen, target, pos, input_len);
+      },
+      Inst::StartAnchor => {
+        if pos == 0 {
+          add_state(prog, states, seen, pc + 1, pos, input_len);
+        }
+      },
+      Inst::EndAnchor => {
+        if pos == input_len {
+          add_state(prog, states, seen, pc + 1, pos, input_len);
+        }
+      },
+      _ => {
+        states.push(pc);
+      },
+    },
+    None => {},
+  }
+}
+
+fn make_seen(n: number) -> Array[boolean] {
+  let out: Array[boolean] = [];
+  let i = 0;
+  while i < n {
+    out.push(false);
+    i = i + 1;
+  }
+  out
+}
+
+fn has_match_state(prog: Array[Inst], states: Array[number]) -> boolean {
+  for pc in states {
+    match prog[pc] {
+      Some(inst) => match inst {
+        Inst::Match => { return true; },
+        _ => {},
+      },
+      None => {},
+    }
+  }
+  false
+}
+
+pub fn regex_match(pattern: string, input: string) -> Result[boolean, OpenApiError] {
+  let prog = compile_regex(pattern)?;
+  let n_states = prog.len();
+  let in_len = input.len();
+
+  // Unanchored NFA simulation: spawn pc=0 at every position i=0..in_len (O(m*n) guaranteed!)
+  let cur_states: Array[number] = [];
+  let cur_seen = make_seen(n_states);
+  add_state(prog, cur_states, cur_seen, 0, 0, in_len);
+  if has_match_state(prog, cur_states) {
+    return Ok(true);
+  }
+
+  let i = 0;
+  while i < in_len {
+    let ch = char_at(input, i);
+    let next_states: Array[number] = [];
+    let next_seen = make_seen(n_states);
+    for pc in cur_states {
+      match prog[pc] {
+        Some(inst) => match inst {
+          Inst::Char(lit) => {
+            if ch == lit {
+              add_state(prog, next_states, next_seen, pc + 1, i + 1, in_len);
+            }
+          },
+          Inst::Any => {
+            if ch != "\n" {
+              add_state(prog, next_states, next_seen, pc + 1, i + 1, in_len);
+            }
+          },
+          Inst::Class(cls) => {
+            if match_char_class(cls, ch) {
+              add_state(prog, next_states, next_seen, pc + 1, i + 1, in_len);
+            }
+          },
+          _ => {},
+        },
+        None => {},
+      }
+    }
+    // Start a fresh unanchored thread at i + 1
+    add_state(prog, next_states, next_seen, 0, i + 1, in_len);
+    if has_match_state(prog, next_states) {
+      return Ok(true);
+    }
+    cur_states = next_states;
+    i = i + 1;
+  }
+  Ok(false)
+}

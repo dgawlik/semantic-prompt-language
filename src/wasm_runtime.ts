@@ -480,6 +480,10 @@ export async function instantiateSplWasm(
       const obj = val as Record<string | symbol, unknown>;
       if (seen.has(obj)) return seen.get(obj);
 
+      // TypeDescriptor (recursive-safe zero-copy host box)
+      if (rt.isTypeDescriptor(obj)) {
+        return intr.__w_box_host(HOST_KIND_TYPEINFO, obj);
+      }
       // SplRange
       if (obj instanceof rt.SplRange) {
         return intr.__w_new_range(obj.start, obj.end, obj.step);
@@ -502,7 +506,14 @@ export async function instantiateSplWasm(
         const rawEnumName = (obj[rt.SPL_ENUM_NAME] as string) ?? metaDesc?.name ?? "Option";
         const enumName = rawEnumName.split("[")[0];
         const tagName = obj[rt.SPL_ENUM_TAG] as string;
-        const descId = hintDescId ?? descIdByEnumName.get(enumName) ?? DESC_ID_OPTION;
+        const descId =
+          enumName === "Option"
+            ? DESC_ID_OPTION
+            : enumName === "Result"
+              ? DESC_ID_RESULT
+              : enumName === "Ordering"
+                ? DESC_ID_ORDERING
+                : (descIdByEnumName.get(enumName) ?? hintDescId ?? DESC_ID_OPTION);
         const tagId = tagIdByName.get(tagName) ?? 0;
         const values = obj._values as unknown[] | undefined;
         const fields = obj._fields as Record<string, unknown> | undefined;

@@ -1,0 +1,414 @@
+module schema_val;
+
+import yaml;
+import yaml::types::{YamlValue};
+import self::model::{
+  RefOr,
+  AdditionalProperties,
+  ValidationSeverity,
+  ValidationMode,
+  ValidationIssue,
+  OpenApiDoc,
+  Schema,
+  make_issue,
+};
+import self::ref::{resolve_schema};
+import self::regex::{regex_match};
+import self::format::{validate_string_format, validate_number_format};
+
+fn yaml_type_label(val: YamlValue) -> string {
+  match val {
+    YamlValue::Null => "null",
+    YamlValue::Bool(_) => "boolean",
+    YamlValue::Num(n) => if n == n.floor() { "integer" } else { "number" },
+    YamlValue::Str(_) => "string",
+    YamlValue::Seq(_) => "array",
+    YamlValue::Map(_) => "object",
+  }
+}
+
+fn matches_schema_type(expected: string, val: YamlValue) -> boolean {
+  if expected == "null" {
+    match val { YamlValue::Null => true, _ => false }
+  } else if expected == "boolean" {
+    match val { YamlValue::Bool(_) => true, _ => false }
+  } else if expected == "integer" {
+    match val { YamlValue::Num(n) => n == n.floor(), _ => false }
+  } else if expected == "number" {
+    match val { YamlValue::Num(_) => true, _ => false }
+  } else if expected == "string" {
+    match val { YamlValue::Str(_) => true, _ => false }
+  } else if expected == "array" {
+    match val { YamlValue::Seq(_) => true, _ => false }
+  } else if expected == "object" {
+    match val { YamlValue::Map(_) => true, _ => false }
+  } else {
+    true
+  }
+}
+
+fn is_multiple_of(val: number, mult: number) -> boolean {
+  if mult <= 0 {
+    return false;
+  }
+  match val.checked_div(mult) {
+    Some(q) => {
+      let nearest = q.round();
+      let diff = (q - nearest).abs();
+      diff < 0.000000001
+    },
+    None => false,
+  }
+}
+
+fn validate_rec(
+  doc: OpenApiDoc,
+  schema_ref: RefOr[Schema],
+  val: YamlValue,
+  mode: ValidationMode,
+  path: string,
+  depth: number,
+  issues: Array[ValidationIssue]
+) {
+  if depth > 64 {
+    issues.push(make_issue(ValidationSeverity::Error, "MaxDepthExceeded", "Schema validation exceeded max depth (64)", path));
+    return;
+  }
+  let s = match resolve_schema(doc, schema_ref) {
+    Ok(sc) => sc,
+    Err(e) => {
+      issues.push(make_issue(ValidationSeverity::Error, e.code, e.message, path));
+      return;
+    },
+  };
+
+  // Nullable handling (OpenAPI 3.0.3 §4.7.24)
+  match val {
+    YamlValue::Null => {
+      if s.nullable {
+        return;
+      }
+      match s.schema_type {
+        Some(t) => {
+          if t != "null" {
+            issues.push(make_issue(ValidationSeverity::Error, "TypeMismatch", `Expected '${t}' (not nullable), got null`, path));
+            return;
+          }
+        },
+        None => {},
+      }
+    },
+    _ => {},
+  }
+
+  // Enum check
+  match s.enum_vals {
+    Some(allowed) => {
+      let found = false;
+      for a in allowed {
+        if val == a { found = true; }
+      }
+      if !found {
+        issues.push(make_issue(ValidationSeverity::Error, "EnumMismatch", "Value is not one of the allowed enum values", path));
+      }
+    },
+    None => {},
+  }
+
+  // Type check
+  match s.schema_type {
+    Some(expected) => {
+      if !(matches_schema_type(expected, val)) {
+        issues.push(make_issue(ValidationSeverity::Error, "TypeMismatch", `Expected '${expected}', got '${yaml_type_label(val)}'`, path));
+        return;
+      }
+    },
+    None => {},
+  }
+
+  // Scalar & container keyword checks
+  match val {
+    YamlValue::Num(n) => {
+      match s.minimum {
+        Some(mn) => {
+          if s.exclusive_minimum {
+            if n <= mn {
+              issues.push(make_issue(ValidationSeverity::Error, "MinimumViolation", `Value ${n.to[string]()} must be strictly greater than ${mn.to[string]()}`, path));
+            }
+          } else if n < mn {
+            issues.push(make_issue(ValidationSeverity::Error, "MinimumViolation", `Value ${n.to[string]()} must be >= ${mn.to[string]()}`, path));
+          }
+        },
+        None => {},
+      }
+      match s.maximum {
+        Some(mx) => {
+          if s.exclusive_maximum {
+            if n >= mx {
+              issues.push(make_issue(ValidationSeverity::Error, "MaximumViolation", `Value ${n.to[string]()} must be strictly less than ${mx.to[string]()}`, path));
+            }
+          } else if n > mx {
+            issues.push(make_issue(ValidationSeverity::Error, "MaximumViolation", `Value ${n.to[string]()} must be <= ${mx.to[string]()}`, path));
+          }
+        },
+        None => {},
+      }
+      match s.multiple_of {
+        Some(m) => {
+          if !(is_multiple_of(n, m)) {
+            issues.push(make_issue(ValidationSeverity::Error, "MultipleOfViolation", `Value ${n.to[string]()} is not a multiple of ${m.to[string]()}`, path));
+          }
+        },
+        None => {},
+      }
+      match s.format {
+        Some(fmt) => {
+          if !(validate_number_format(fmt, n)) {
+            issues.push(make_issue(ValidationSeverity::Error, "FormatViolation", `Number ${n.to[string]()} does not match format '${fmt}'`, path));
+          }
+        },
+        None => {},
+      }
+    },
+    YamlValue::Str(str_val) => {
+      match s.min_length {
+        Some(mn) => {
+          if str_val.len() < mn {
+            issues.push(make_issue(ValidationSeverity::Error, "MinLengthViolation", `String length ${str_val.len().to[string]()} is less than minLength ${mn.to[string]()}`, path));
+          }
+        },
+        None => {},
+      }
+      match s.max_length {
+        Some(mx) => {
+          if str_val.len() > mx {
+            issues.push(make_issue(ValidationSeverity::Error, "MaxLengthViolation", `String length ${str_val.len().to[string]()} exceeds maxLength ${mx.to[string]()}`, path));
+          }
+        },
+        None => {},
+      }
+      match s.pattern {
+        Some(pat) => match regex_match(pat, str_val) {
+          Ok(matched) => {
+            if !matched {
+              issues.push(make_issue(ValidationSeverity::Error, "PatternViolation", `String does not match pattern '${pat}'`, path));
+            }
+          },
+          Err(e) => {
+            issues.push(make_issue(ValidationSeverity::Error, e.code, e.message, path));
+          },
+        },
+        None => {},
+      }
+      match s.format {
+        Some(fmt) => {
+          if !(validate_string_format(fmt, str_val)) {
+            issues.push(make_issue(ValidationSeverity::Error, "FormatViolation", `String '${str_val}' does not match format '${fmt}'`, path));
+          }
+        },
+        None => {},
+      }
+    },
+    YamlValue::Seq(items) => {
+      match s.min_items {
+        Some(mn) => {
+          if items.len() < mn {
+            issues.push(make_issue(ValidationSeverity::Error, "MinItemsViolation", `Array length ${items.len().to[string]()} is less than minItems ${mn.to[string]()}`, path));
+          }
+        },
+        None => {},
+      }
+      match s.max_items {
+        Some(mx) => {
+          if items.len() > mx {
+            issues.push(make_issue(ValidationSeverity::Error, "MaxItemsViolation", `Array length ${items.len().to[string]()} exceeds maxItems ${mx.to[string]()}`, path));
+          }
+        },
+        None => {},
+      }
+      if s.unique_items {
+        let i = 0;
+        let dup_found = false;
+        while (i < items.len()) and (!dup_found) {
+          let j = i + 1;
+          while (j < items.len()) and (!dup_found) {
+            match items[i] {
+              Some(a) => match items[j] {
+                Some(b) => {
+                  if a == b {
+                    dup_found = true;
+                    issues.push(make_issue(ValidationSeverity::Error, "UniqueItemsViolation", `Duplicate array item at index ${j.to[string]()}`, `${path}[${j.to[string]()}]`));
+                  }
+                },
+                None => {},
+              },
+              None => {},
+            }
+            j = j + 1;
+          }
+          i = i + 1;
+        }
+      }
+      match s.items {
+        Some(item_schema) => {
+          let i = 0;
+          while i < items.len() {
+            match items[i] {
+              Some(el) => {
+                validate_rec(doc, item_schema, el, mode, `${path}[${i.to[string]()}]`, depth + 1, issues);
+              },
+              None => {},
+            }
+            i = i + 1;
+          }
+        },
+        None => {},
+      }
+    },
+    YamlValue::Map(m) => {
+      match s.min_properties {
+        Some(mn) => {
+          if m.len() < mn {
+            issues.push(make_issue(ValidationSeverity::Error, "MinPropertiesViolation", `Object has ${m.len().to[string]()} properties, minimum is ${mn.to[string]()}`, path));
+          }
+        },
+        None => {},
+      }
+      match s.max_properties {
+        Some(mx) => {
+          if m.len() > mx {
+            issues.push(make_issue(ValidationSeverity::Error, "MaxPropertiesViolation", `Object has ${m.len().to[string]()} properties, maximum is ${mx.to[string]()}`, path));
+          }
+        },
+        None => {},
+      }
+      // Required properties (respecting readOnly in Request mode & writeOnly in Response mode)
+      for req_key in s.required {
+        if !(m.has(req_key)) {
+          let skip_req = match s.properties.get(req_key) {
+            Some(prop_ref) => match resolve_schema(doc, prop_ref) {
+              Ok(ps) => match mode {
+                ValidationMode::Request => ps.read_only,
+                ValidationMode::Response => ps.write_only,
+                ValidationMode::Default => false,
+              },
+              Err(_) => false,
+            },
+            None => false,
+          };
+          if !skip_req {
+            issues.push(make_issue(ValidationSeverity::Error, "RequiredPropertyMissing", `Missing required property '${req_key}'`, `${path}.${req_key}`));
+          }
+        }
+      }
+      // Validate each present property
+      for entry in m {
+        let k = entry.0;
+        let v = entry.1;
+        let prop_path = `${path}.${k}`;
+        match s.properties.get(k) {
+          Some(prop_schema) => {
+            validate_rec(doc, prop_schema, v, mode, prop_path, depth + 1, issues);
+          },
+          None => match s.additional_properties {
+            Some(ap) => match ap {
+              AdditionalProperties::Bool(allowed) => {
+                if !allowed {
+                  issues.push(make_issue(ValidationSeverity::Error, "AdditionalPropertyForbidden", `Additional property '${k}' is not allowed`, prop_path));
+                }
+              },
+              AdditionalProperties::Schema(ap_schema) => {
+                validate_rec(doc, ap_schema, v, mode, prop_path, depth + 1, issues);
+              },
+            },
+            None => {},
+          },
+        }
+      }
+    },
+    _ => {},
+  }
+
+  // Composition keywords: allOf, oneOf, anyOf, not, discriminator
+  if s.all_of.len() > 0 {
+    for sub in s.all_of {
+      validate_rec(doc, sub, val, mode, path, depth + 1, issues);
+    }
+  }
+  if s.one_of.len() > 0 {
+    let matched_count = 0;
+    for sub in s.one_of {
+      let sub_issues: Array[ValidationIssue] = [];
+      validate_rec(doc, sub, val, mode, path, depth + 1, sub_issues);
+      if sub_issues.len() == 0 {
+        matched_count = matched_count + 1;
+      }
+    }
+    if matched_count != 1 {
+      issues.push(make_issue(ValidationSeverity::Error, "OneOfViolation", `Expected value to match exactly 1 oneOf schema, matched ${matched_count.to[string]()}`, path));
+    }
+  }
+  if s.any_of.len() > 0 {
+    let matched_count = 0;
+    for sub in s.any_of {
+      let sub_issues: Array[ValidationIssue] = [];
+      validate_rec(doc, sub, val, mode, path, depth + 1, sub_issues);
+      if sub_issues.len() == 0 {
+        matched_count = matched_count + 1;
+      }
+    }
+    if matched_count == 0 {
+      issues.push(make_issue(ValidationSeverity::Error, "AnyOfViolation", "Value did not match any anyOf schema", path));
+    }
+  }
+  match s.not_schema {
+    Some(ns) => {
+      let sub_issues: Array[ValidationIssue] = [];
+      validate_rec(doc, ns, val, mode, path, depth + 1, sub_issues);
+      if sub_issues.len() == 0 {
+        issues.push(make_issue(ValidationSeverity::Error, "NotViolation", "Value must not match the 'not' schema", path));
+      }
+    },
+    None => {},
+  }
+  match s.discriminator {
+    Some(disc) => match val {
+      YamlValue::Map(m) => match m.get(disc.property_name) {
+        Some(dv) => match dv {
+          YamlValue::Str(tag_val) => {
+            let target_ref = match disc.mapping.get(tag_val) {
+              Some(mapped) => mapped,
+              None => `#/components/schemas/${tag_val}`,
+            };
+            validate_rec(doc, RefOr::Ref(target_ref), val, mode, path, depth + 1, issues);
+          },
+          _ => {
+            issues.push(make_issue(ValidationSeverity::Error, "DiscriminatorInvalid", `Discriminator property '${disc.property_name}' must be a string`, `${path}.${disc.property_name}`));
+          },
+        },
+        None => {
+          issues.push(make_issue(ValidationSeverity::Error, "DiscriminatorMissing", `Missing discriminator property '${disc.property_name}'`, `${path}.${disc.property_name}`));
+        },
+      },
+      _ => {},
+    },
+    None => {},
+  }
+}
+
+pub fn validate_value_with_mode(doc: OpenApiDoc, schema: RefOr[Schema], val: YamlValue, mode: ValidationMode) -> Array[ValidationIssue] {
+  let issues: Array[ValidationIssue] = [];
+  validate_rec(doc, schema, val, mode, "$", 0, issues);
+  issues
+}
+
+pub fn validate_value(doc: OpenApiDoc, schema: RefOr[Schema], val: YamlValue) -> Array[ValidationIssue] {
+  validate_value_with_mode(doc, schema, val, ValidationMode::Default)
+}
+
+pub fn validate_spl_value(doc: OpenApiDoc, schema: RefOr[Schema], val: Object) -> Array[ValidationIssue] {
+  match yaml::to_yaml_value(val) {
+    Ok(yv) => validate_value(doc, schema, yv),
+    Err(e) => [make_issue(ValidationSeverity::Error, e.code, e.message, e.path)],
+  }
+}

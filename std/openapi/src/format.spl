@@ -1,0 +1,300 @@
+module format;
+
+import yaml::chars::{char_at, slice_str, slice_from, is_digit, is_hex_digit};
+
+fn is_alpha(ch: string) -> boolean {
+  ((ch >= "a") and (ch <= "z")) or ((ch >= "A") and (ch <= "Z"))
+}
+
+fn is_alnum(ch: string) -> boolean {
+  is_alpha(ch) or is_digit(ch)
+}
+
+fn parse_fixed_digits(s: string, start: number, count: number) -> Option[number] {
+  if (start + count) > s.len() {
+    return None;
+  }
+  let sub = slice_str(s, start, start + count);
+  let i = 0;
+  while i < count {
+    if !(is_digit(char_at(sub, i))) {
+      return None;
+    }
+    i = i + 1;
+  }
+  match sub.try_to[number]() {
+    Ok(n) => Some(n),
+    Err(_) => None,
+  }
+}
+
+fn is_leap_year(year: number) -> boolean {
+  (((year % 4) == 0) and ((year % 100) != 0)) or ((year % 400) == 0)
+}
+
+fn days_in_month(year: number, month: number) -> number {
+  if (month == 1) or (month == 3) or (month == 5) or (month == 7) or (month == 8) or (month == 10) or (month == 12) {
+    31
+  } else if (month == 4) or (month == 6) or (month == 9) or (month == 11) {
+    30
+  } else if month == 2 {
+    if is_leap_year(year) { 29 } else { 28 }
+  } else {
+    0
+  }
+}
+
+pub fn is_valid_date(s: string) -> boolean {
+  if s.len() != 10 {
+    return false;
+  }
+  if (char_at(s, 4) != "-") or (char_at(s, 7) != "-") {
+    return false;
+  }
+  let y = match parse_fixed_digits(s, 0, 4) { Some(n) => n, None => return false };
+  let m = match parse_fixed_digits(s, 5, 2) { Some(n) => n, None => return false };
+  let d = match parse_fixed_digits(s, 8, 2) { Some(n) => n, None => return false };
+  if (m < 1) or (m > 12) {
+    return false;
+  }
+  let max_d = days_in_month(y, m);
+  (d >= 1) and (d <= max_d)
+}
+
+pub fn is_valid_date_time(s: string) -> boolean {
+  if s.len() < 20 {
+    return false;
+  }
+  if !(is_valid_date(slice_str(s, 0, 10))) {
+    return false;
+  }
+  let sep = char_at(s, 10);
+  if (sep != "T") and (sep != "t") and (sep != " ") {
+    return false;
+  }
+  if (char_at(s, 13) != ":") or (char_at(s, 16) != ":") {
+    return false;
+  }
+  let hh = match parse_fixed_digits(s, 11, 2) { Some(n) => n, None => return false };
+  let mm = match parse_fixed_digits(s, 14, 2) { Some(n) => n, None => return false };
+  let ss = match parse_fixed_digits(s, 17, 2) { Some(n) => n, None => return false };
+  if (hh > 23) or (mm > 59) or (ss > 60) {
+    return false;
+  }
+  let i = 19;
+  let n = s.len();
+  if (i < n) and (char_at(s, i) == ".") {
+    i = i + 1;
+    let frac = 0;
+    let done = false;
+    while (i < n) and (!done) {
+      if is_digit(char_at(s, i)) {
+        frac = frac + 1;
+        i = i + 1;
+      } else {
+        done = true;
+      }
+    }
+    if frac == 0 {
+      return false;
+    }
+  }
+  if i >= n {
+    return false;
+  }
+  let tz = char_at(s, i);
+  if (tz == "Z") or (tz == "z") {
+    return (i + 1) == n;
+  }
+  if (tz == "+") or (tz == "-") {
+    if (i + 6) != n {
+      return false;
+    }
+    if char_at(s, i + 3) != ":" {
+      return false;
+    }
+    let th = match parse_fixed_digits(s, i + 1, 2) { Some(v) => v, None => return false };
+    let tm = match parse_fixed_digits(s, i + 4, 2) { Some(v) => v, None => return false };
+    return (th <= 23) and (tm <= 59);
+  }
+  false
+}
+
+pub fn is_valid_uuid(s: string) -> boolean {
+  if s.len() != 36 {
+    return false;
+  }
+  let i = 0;
+  while i < 36 {
+    let ch = char_at(s, i);
+    if (i == 8) or (i == 13) or (i == 18) or (i == 23) {
+      if ch != "-" { return false; }
+    } else if !(is_hex_digit(ch)) {
+      return false;
+    }
+    i = i + 1;
+  }
+  true
+}
+
+pub fn is_valid_email(s: string) -> boolean {
+  if (s.len() < 3) or s.contains(" ") or s.contains("\t") or s.contains("\n") {
+    return false;
+  }
+  let parts = s.split("@");
+  if parts.len() != 2 {
+    return false;
+  }
+  let local = match parts[0] { Some(v) => v, None => "" };
+  let domain = match parts[1] { Some(v) => v, None => "" };
+  if (local.len() == 0) or (domain.len() < 3) {
+    return false;
+  }
+  if local.starts_with(".") or local.ends_with(".") or local.contains("..") {
+    return false;
+  }
+  if !(domain.contains(".")) or domain.starts_with(".") or domain.ends_with(".") or domain.contains("..") {
+    return false;
+  }
+  true
+}
+
+pub fn is_valid_ipv4(s: string) -> boolean {
+  let parts = s.split(".");
+  if parts.len() != 4 {
+    return false;
+  }
+  for p in parts {
+    if (p.len() == 0) or (p.len() > 3) {
+      return false;
+    }
+    if (p.len() > 1) and p.starts_with("0") {
+      return false;
+    }
+    let i = 0;
+    while i < p.len() {
+      if !(is_digit(char_at(p, i))) {
+        return false;
+      }
+      i = i + 1;
+    }
+    match p.try_to[number]() {
+      Ok(n) => {
+        if (n < 0) or (n > 255) { return false; }
+      },
+      Err(_) => { return false; },
+    }
+  }
+  true
+}
+
+pub fn is_valid_hostname(s: string) -> boolean {
+  if (s.len() == 0) or (s.len() > 253) {
+    return false;
+  }
+  let labels = s.split(".");
+  for lb in labels {
+    if (lb.len() == 0) or (lb.len() > 63) {
+      return false;
+    }
+    if lb.starts_with("-") or lb.ends_with("-") {
+      return false;
+    }
+    let i = 0;
+    while i < lb.len() {
+      let ch = char_at(lb, i);
+      if (!(is_alnum(ch))) and (ch != "-") {
+        return false;
+      }
+      i = i + 1;
+    }
+  }
+  true
+}
+
+pub fn is_valid_uri(s: string) -> boolean {
+  if (s.len() < 3) or s.contains(" ") or s.contains("\t") or s.contains("\n") {
+    return false;
+  }
+  let colon = -1;
+  let i = 0;
+  let done = false;
+  while (i < s.len()) and (!done) {
+    if char_at(s, i) == ":" {
+      colon = i;
+      done = true;
+    } else {
+      i = i + 1;
+    }
+  }
+  if colon < 1 {
+    return false;
+  }
+  if !(is_alpha(char_at(s, 0))) {
+    return false;
+  }
+  let j = 1;
+  while j < colon {
+    let ch = char_at(s, j);
+    if (!(is_alnum(ch))) and (ch != "+") and (ch != "-") and (ch != ".") {
+      return false;
+    }
+    j = j + 1;
+  }
+  (colon + 1) < s.len()
+}
+
+pub fn is_valid_base64(s: string) -> boolean {
+  let n = s.len();
+  if n == 0 {
+    return true;
+  }
+  if (n % 4) != 0 {
+    return false;
+  }
+  let i = 0;
+  while i < n {
+    let ch = char_at(s, i);
+    if ch == "=" {
+      if i < (n - 2) { return false; }
+      if (i == (n - 2)) and (char_at(s, n - 1) != "=") { return false; }
+    } else if (!(is_alnum(ch))) and (ch != "+") and (ch != "/") {
+      return false;
+    }
+    i = i + 1;
+  }
+  true
+}
+
+pub fn validate_string_format(fmt: string, val: string) -> boolean {
+  if fmt == "email" {
+    is_valid_email(val)
+  } else if fmt == "uuid" {
+    is_valid_uuid(val)
+  } else if fmt == "date" {
+    is_valid_date(val)
+  } else if fmt == "date-time" {
+    is_valid_date_time(val)
+  } else if fmt == "uri" {
+    is_valid_uri(val)
+  } else if fmt == "ipv4" {
+    is_valid_ipv4(val)
+  } else if fmt == "hostname" {
+    is_valid_hostname(val)
+  } else if fmt == "byte" {
+    is_valid_base64(val)
+  } else {
+    // Unknown/custom formats are allowed per OpenAPI 3.0.3 §4.7.24
+    true
+  }
+}
+
+pub fn validate_number_format(fmt: string, val: number) -> boolean {
+  if fmt == "int32" {
+    (val == val.floor()) and (val >= -2147483648) and (val <= 2147483647)
+  } else if fmt == "int64" {
+    (val == val.floor()) and (val >= -9007199254740991) and (val <= 9007199254740991)
+  } else {
+    true
+  }
+}

@@ -1,0 +1,286 @@
+module reflect;
+
+import yaml::types::{YamlValue};
+import self::model::{
+  RefOr,
+  AdditionalProperties,
+  OpenApiDoc,
+  Schema,
+  empty_schema,
+  empty_components,
+  schema_string,
+  schema_number,
+  schema_integer,
+  schema_boolean,
+  schema_array,
+};
+
+fn base_type_name(full_name: string) -> string {
+  let parts = full_name.split("[");
+  match parts[0] {
+    Some(head) => head,
+    None => full_name,
+  }
+}
+
+fn clone_set(src: Set[string]) -> Set[string] {
+  let out = Set[string]();
+  for s in src {
+    out.add(s);
+  }
+  out
+}
+
+fn is_option_type_info(info: TypeInfo) -> boolean {
+  (info.kind == "Enum") and (base_type_name(info.name) == "Option")
+}
+
+fn schema_from_type_info_rec(info: TypeInfo, visiting: Set[string], depth: number) -> RefOr[Schema] {
+  if depth > 32 {
+    return RefOr::Inline(empty_schema());
+  }
+  let kind = info.kind;
+  let base = base_type_name(info.name);
+
+  if kind == "Primitive" {
+    if base == "string" { return RefOr::Inline(schema_string()); }
+    if base == "number" { return RefOr::Inline(schema_number()); }
+    if base == "bigint" {
+      let s = schema_integer();
+      s.format = Some("int64");
+      return RefOr::Inline(s);
+    }
+    if base == "boolean" { return RefOr::Inline(schema_boolean()); }
+    if base == "Null" {
+      let s = empty_schema();
+      s.nullable = true;
+      return RefOr::Inline(s);
+    }
+    return RefOr::Inline(empty_schema());
+  }
+
+  if kind == "Array" {
+    let elem_ref = match info.typeArgs[0] {
+      Some(et) => schema_from_type_info_rec(et, visiting, depth + 1),
+      None => RefOr::Inline(empty_schema()),
+    };
+    return RefOr::Inline(schema_array(elem_ref));
+  }
+
+  if kind == "Tuple" {
+    let s = empty_schema();
+    s.schema_type = Some("array");
+    let arity = info.typeArgs.len();
+    s.min_items = Some(arity);
+    s.max_items = Some(arity);
+    if arity > 0 {
+      let item_s = empty_schema();
+      let any_items: Array[RefOr[Schema]] = [];
+      for et in info.typeArgs {
+        any_items.push(schema_from_type_info_rec(et, visiting, depth + 1));
+      }
+      item_s.any_of = any_items;
+      s.items = Some(RefOr::Inline(item_s));
+    }
+    return RefOr::Inline(s);
+  }
+
+  if kind == "Union" {
+    let s = empty_schema();
+    let branches: Array[RefOr[Schema]] = [];
+    for m in info.typeArgs {
+      branches.push(schema_from_type_info_rec(m, visiting, depth + 1));
+    }
+    s.any_of = branches;
+    return RefOr::Inline(s);
+  }
+
+  if kind == "Enum" {
+    // Option[U] -> nullable U
+    if base == "Option" {
+      let inner_ref = match info.typeArgs[0] {
+        Some(inner_t) => schema_from_type_info_rec(inner_t, visiting, depth + 1),
+        None => RefOr::Inline(empty_schema()),
+      };
+      return match inner_ref {
+        RefOr::Inline(inner_s) => {
+          inner_s.nullable = true;
+          RefOr::Inline(inner_s)
+        },
+        RefOr::Ref(r) => {
+          let wrap = empty_schema();
+          wrap.nullable = true;
+          wrap.all_of = [RefOr::Ref(r)];
+          RefOr::Inline(wrap)
+        },
+      };
+    }
+
+    if visiting.has(base) {
+      return RefOr::Ref(`#/components/schemas/${base}`);
+    }
+    let next_vis = clone_set(visiting);
+    next_vis.add(base);
+
+    // Check if pure unit enum -> string enum
+    let all_unit = info.variants.len() > 0;
+    for v in info.variants {
+      if v.payloadKind != "unit" {
+        all_unit = false;
+      }
+    }
+    if all_unit {
+      let s = schema_string();
+      let evs: Array[YamlValue] = [];
+      for v in info.variants {
+        evs.push(YamlValue::Str(v.name));
+      }
+      s.enum_vals = Some(evs);
+      return RefOr::Inline(s);
+    }
+
+    // Externally-tagged ADT -> oneOf
+    let branches: Array[RefOr[Schema]] = [];
+    for v in info.variants {
+      if v.payloadKind == "unit" {
+        let vs = schema_string();
+        vs.enum_vals = Some([YamlValue::Str(v.name)]);
+        branches.push(RefOr::Inline(vs));
+      } else if v.payloadKind == "tuple" {
+        let payload_ref = if v.tupleTypes.len() == 1 {
+          match v.tupleTypes[0] {
+            Some(tt) => schema_from_type_info_rec(tt, next_vis, depth + 1),
+            None => RefOr::Inline(empty_schema()),
+          }
+        } else {
+          let arr_s = empty_schema();
+          arr_s.schema_type = Some("array");
+          arr_s.min_items = Some(v.tupleTypes.len());
+          arr_s.max_items = Some(v.tupleTypes.len());
+          let any_t: Array[RefOr[Schema]] = [];
+          for tt in v.tupleTypes {
+            any_t.push(schema_from_type_info_rec(tt, next_vis, depth + 1));
+          }
+          let item_s = empty_schema();
+          item_s.any_of = any_t;
+          arr_s.items = Some(RefOr::Inline(item_s));
+          RefOr::Inline(arr_s)
+        };
+        let wrap = empty_schema();
+        wrap.schema_type = Some("object");
+        wrap.properties.set(v.name, payload_ref);
+        wrap.required = [v.name];
+        wrap.additional_properties = Some(AdditionalProperties::Bool(false));
+        branches.push(RefOr::Inline(wrap));
+      } else {
+        // Struct-payload variant
+        let inner = empty_schema();
+        inner.schema_type = Some("object");
+        let req: Array[string] = [];
+        for f in v.fields {
+          inner.properties.set(f.name, schema_from_type_info_rec(f.type, next_vis, depth + 1));
+          if !(is_option_type_info(f.type)) {
+            req.push(f.name);
+          }
+        }
+        inner.required = req;
+        inner.additional_properties = Some(AdditionalProperties::Bool(false));
+        let wrap = empty_schema();
+        wrap.schema_type = Some("object");
+        wrap.properties.set(v.name, RefOr::Inline(inner));
+        wrap.required = [v.name];
+        wrap.additional_properties = Some(AdditionalProperties::Bool(false));
+        branches.push(RefOr::Inline(wrap));
+      }
+    }
+    let out = empty_schema();
+    out.one_of = branches;
+    return RefOr::Inline(out);
+  }
+
+  if kind == "Struct" {
+    if base == "Map" {
+      let val_ref = match info.typeArgs[1] {
+        Some(vt) => schema_from_type_info_rec(vt, visiting, depth + 1),
+        None => RefOr::Inline(empty_schema()),
+      };
+      let s = empty_schema();
+      s.schema_type = Some("object");
+      s.additional_properties = Some(AdditionalProperties::Schema(val_ref));
+      return RefOr::Inline(s);
+    }
+    if base == "Set" {
+      let elem_ref = match info.typeArgs[0] {
+        Some(et) => schema_from_type_info_rec(et, visiting, depth + 1),
+        None => RefOr::Inline(empty_schema()),
+      };
+      let s = schema_array(elem_ref);
+      s.unique_items = true;
+      return RefOr::Inline(s);
+    }
+    if base == "Range" {
+      return RefOr::Inline(schema_array(RefOr::Inline(schema_number())));
+    }
+    if visiting.has(base) {
+      return RefOr::Ref(`#/components/schemas/${base}`);
+    }
+    let next_vis = clone_set(visiting);
+    next_vis.add(base);
+    let s = empty_schema();
+    s.schema_type = Some("object");
+    let req: Array[string] = [];
+    for f in info.fields {
+      s.properties.set(f.name, schema_from_type_info_rec(f.type, next_vis, depth + 1));
+      if !(is_option_type_info(f.type)) {
+        req.push(f.name);
+      }
+    }
+    s.required = req;
+    s.additional_properties = Some(AdditionalProperties::Bool(false));
+    return RefOr::Inline(s);
+  }
+
+  if kind == "Record" {
+    let s = empty_schema();
+    s.schema_type = Some("object");
+    let req: Array[string] = [];
+    for f in info.fields {
+      s.properties.set(f.name, schema_from_type_info_rec(f.type, visiting, depth + 1));
+      if !(is_option_type_info(f.type)) {
+        req.push(f.name);
+      }
+    }
+    s.required = req;
+    s.additional_properties = Some(AdditionalProperties::Bool(false));
+    return RefOr::Inline(s);
+  }
+
+  RefOr::Inline(empty_schema())
+}
+
+pub fn schema_from_type_info(info: TypeInfo) -> Schema {
+  let visiting = Set[string]();
+  match schema_from_type_info_rec(info, visiting, 0) {
+    RefOr::Inline(s) => s,
+    RefOr::Ref(_) => empty_schema(),
+  }
+}
+
+pub fn schema_of_type[T]() -> Schema {
+  schema_from_type_info(meta[T]())
+}
+
+pub fn register_type_schema[T](doc: OpenApiDoc, name: string) -> RefOr[Schema] {
+  let s = schema_of_type[T]();
+  match doc.components {
+    Some(c) => {
+      c.schemas.set(name, RefOr::Inline(s));
+    },
+    None => {
+      let c = empty_components();
+      c.schemas.set(name, RefOr::Inline(s));
+      doc.components = Some(c);
+    },
+  }
+  RefOr::Ref(`#/components/schemas/${name}`)
+}

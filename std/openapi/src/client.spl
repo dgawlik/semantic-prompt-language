@@ -1,0 +1,517 @@
+module client;
+
+import yaml;
+import yaml::types::{YamlValue};
+import yaml::chars::{char_at, slice_str, slice_from};
+import self::model::{
+  RefOr,
+  ValidationMode,
+  ValidationIssue,
+  OpenApiError,
+  OpenApiDoc,
+  PathItem,
+  Operation,
+  Parameter,
+  Response,
+  make_error,
+  is_error_issue,
+  path_item_operation,
+};
+import self::codec::{yaml_value_to_json, json_string_to_yaml_value};
+import self::ref::{resolve_parameter, resolve_request_body, resolve_response, resolve_schema};
+import self::schema_val::{validate_value_with_mode};
+import self::encoding::{url_encode, base64_encode, expand_server_url};
+
+pub enum AuthConfig {
+  NoneAuth,
+  Bearer(string),
+  Basic { username: string, password: string },
+  ApiKeyHeader { name: string, value: string },
+  ApiKeyQuery { name: string, value: string },
+}
+
+pub struct ClientConfig {
+  base_url: Option[string],
+  server_vars: Map[string, string],
+  default_headers: Map[string, string],
+  auth: AuthConfig,
+  validate_request: boolean,
+  validate_response: boolean,
+}
+
+pub struct RequestInput {
+  path_params: Map[string, string],
+  query_params: Map[string, string],
+  headers: Map[string, string],
+  cookies: Map[string, string],
+  body: Option[YamlValue],
+}
+
+pub struct ApiResponse[T] {
+  status: number,
+  headers: Array[{ name: string, value: string }],
+  raw_body: string,
+  data: T,
+}
+
+pub fn default_client_config() -> ClientConfig {
+  ClientConfig {
+    base_url: None,
+    server_vars: Map[string, string](),
+    default_headers: Map[string, string](),
+    auth: AuthConfig::NoneAuth,
+    validate_request: true,
+    validate_response: true,
+  }
+}
+
+pub fn empty_request() -> RequestInput {
+  RequestInput {
+    path_params: Map[string, string](),
+    query_params: Map[string, string](),
+    headers: Map[string, string](),
+    cookies: Map[string, string](),
+    body: None,
+  }
+}
+
+fn find_operation_by_id(doc: OpenApiDoc, op_id: string) -> Option[(string, string, PathItem, Operation)] {
+  let methods = ["get", "put", "post", "delete", "options", "head", "patch", "trace"];
+  for entry in doc.paths {
+    let p_tpl = entry.0;
+    let pi = entry.1;
+    for m in methods {
+      match path_item_operation(pi, m) {
+        Some(op) => match op.operation_id {
+          Some(oid) => {
+            if oid == op_id {
+              return Some((m, p_tpl, pi, op));
+            }
+          },
+          None => {},
+        },
+        None => {},
+      }
+    }
+  }
+  None
+}
+
+fn merge_parameters(doc: OpenApiDoc, path_params: Array[RefOr[Parameter]], op_params: Array[RefOr[Parameter]]) -> Result[Array[Parameter], OpenApiError] {
+  let by_key = Map[string, Parameter]();
+  let order: Array[string] = [];
+  for pref in path_params {
+    let p = resolve_parameter(doc, pref)?;
+    let key = `${p.location}:${p.name}`;
+    if !(by_key.has(key)) { order.push(key); }
+    by_key.set(key, p);
+  }
+  for pref in op_params {
+    let p = resolve_parameter(doc, pref)?;
+    let key = `${p.location}:${p.name}`;
+    if !(by_key.has(key)) { order.push(key); }
+    by_key.set(key, p);
+  }
+  let out: Array[Parameter] = [];
+  for k in order {
+    match by_key.get(k) {
+      Some(p) => out.push(p),
+      None => {},
+    }
+  }
+  Ok(out)
+}
+
+fn coerce_param_string_for_schema(doc: OpenApiDoc, p: Parameter, raw: string) -> YamlValue {
+  match p.schema {
+    Some(sref) => match resolve_schema(doc, sref) {
+      Ok(sc) => match sc.schema_type {
+        Some(t) => {
+          if (t == "integer") or (t == "number") {
+            match raw.try_to[number]() {
+              Ok(n) => YamlValue::Num(n),
+              Err(_) => YamlValue::Str(raw),
+            }
+          } else if t == "boolean" {
+            if raw == "true" { YamlValue::Bool(true) }
+            else if raw == "false" { YamlValue::Bool(false) }
+            else { YamlValue::Str(raw) }
+          } else {
+            YamlValue::Str(raw)
+          }
+        },
+        None => YamlValue::Str(raw),
+      },
+      Err(_) => YamlValue::Str(raw),
+    },
+    None => YamlValue::Str(raw),
+  }
+}
+
+fn first_error_from_issues(issues: Array[ValidationIssue], code_fallback: string) -> Option[OpenApiError] {
+  for iss in issues {
+    if is_error_issue(iss) {
+      return Some(make_error(iss.code, iss.message, iss.path));
+    }
+  }
+  let _unused = code_fallback;
+  None
+}
+
+fn expand_path_template(tpl: string, path_params: Map[string, string]) -> Result[string, OpenApiError] {
+  let out = "";
+  let i = 0;
+  let n = tpl.len();
+  while i < n {
+    let ch = char_at(tpl, i);
+    if ch == "{" {
+      let start = i + 1;
+      let j = start;
+      let closed = false;
+      while (j < n) and (!closed) {
+        if char_at(tpl, j) == "}" { closed = true; } else { j = j + 1; }
+      }
+      if !closed {
+        return Err(make_error("InvalidPathTemplate", `Unclosed '{' in path '${tpl}'`, tpl));
+      }
+      let name = slice_str(tpl, start, j);
+      match path_params.get(name) {
+        Some(val) => {
+          out = out + url_encode(val);
+        },
+        None => {
+          return Err(make_error("MissingPathParam", `Missing required path parameter '${name}'`, `$.params.path.${name}`));
+        },
+      }
+      i = j + 1;
+    } else {
+      out = out + ch;
+      i = i + 1;
+    }
+  }
+  Ok(out)
+}
+
+fn resolve_base_url(doc: OpenApiDoc, cfg: ClientConfig, op: Operation, pi: PathItem) -> Result[string, OpenApiError] {
+  match cfg.base_url {
+    Some(u) => return Ok(u),
+    None => {},
+  }
+  let chosen = if op.servers.len() > 0 {
+    op.servers[0]
+  } else if pi.servers.len() > 0 {
+    pi.servers[0]
+  } else if doc.servers.len() > 0 {
+    doc.servers[0]
+  } else {
+    None
+  };
+  match chosen {
+    Some(srv) => expand_server_url(srv, cfg.server_vars),
+    None => Err(make_error("MissingServer", "No base_url configured and OpenAPI document defines no servers", "$.servers")),
+  }
+}
+
+fn find_matching_response(doc: OpenApiDoc, op: Operation, status: number) -> Result[Option[Response], OpenApiError] {
+  let exact = status.to[string]();
+  match op.responses.get(exact) {
+    Some(rref) => return Ok(Some(resolve_response(doc, rref)?)),
+    None => {},
+  }
+  let range_key = `${char_at(exact, 0)}XX`;
+  match op.responses.get(range_key) {
+    Some(rref) => return Ok(Some(resolve_response(doc, rref)?)),
+    None => {},
+  }
+  match op.responses.get("default") {
+    Some(rref) => return Ok(Some(resolve_response(doc, rref)?)),
+    None => {},
+  }
+  Ok(None)
+}
+
+fn execute_operation(
+  doc: OpenApiDoc,
+  cfg: ClientConfig,
+  method: string,
+  path_tpl: string,
+  pi: PathItem,
+  op: Operation,
+  req: RequestInput
+) -> Result[ApiResponse[YamlValue], OpenApiError] {
+  let params = merge_parameters(doc, pi.parameters, op.parameters)?;
+
+  // Validate required parameters and their schemas
+  if cfg.validate_request {
+    for p in params {
+      let maybe_val = if p.location == "path" {
+        req.path_params.get(p.name)
+      } else if p.location == "query" {
+        req.query_params.get(p.name)
+      } else if p.location == "header" {
+        req.headers.get(p.name)
+      } else if p.location == "cookie" {
+        req.cookies.get(p.name)
+      } else {
+        None
+      };
+      match maybe_val {
+        Some(raw_v) => match p.schema {
+          Some(sref) => {
+            let coerced = coerce_param_string_for_schema(doc, p, raw_v);
+            let iss = validate_value_with_mode(doc, sref, coerced, ValidationMode::Request);
+            match first_error_from_issues(iss, "InvalidParameter") {
+              Some(e) => {
+                return Err(make_error(e.code, `Parameter '${p.name}' (${p.location}): ${e.message}`, `$.params.${p.location}.${p.name}`));
+              },
+              None => {},
+            }
+          },
+          None => {},
+        },
+        None => {
+          if p.required {
+            return Err(make_error("MissingParameter", `Missing required ${p.location} parameter '${p.name}'`, `$.params.${p.location}.${p.name}`));
+          }
+        },
+      }
+    }
+  }
+
+  // Validate & serialize request body
+  let body_opt: Option[string] = None;
+  let has_json_body = false;
+  match op.request_body {
+    Some(rb_ref) => {
+      let rb = resolve_request_body(doc, rb_ref)?;
+      match req.body {
+        Some(bval) => {
+          if cfg.validate_request {
+            match rb.content.get("application/json") {
+              Some(mt) => match mt.schema {
+                Some(sref) => {
+                  let iss = validate_value_with_mode(doc, sref, bval, ValidationMode::Request);
+                  match first_error_from_issues(iss, "RequestBodyInvalid") {
+                    Some(e) => { return Err(e); },
+                    None => {},
+                  }
+                },
+                None => {},
+              },
+              None => {},
+            }
+          }
+          body_opt = Some(yaml_value_to_json(bval));
+          has_json_body = true;
+        },
+        None => {
+          if cfg.validate_request and rb.required {
+            return Err(make_error("MissingRequestBody", "Operation requires a requestBody", "$.requestBody"));
+          }
+        },
+      }
+    },
+    None => match req.body {
+      Some(bval) => {
+        body_opt = Some(yaml_value_to_json(bval));
+        has_json_body = true;
+      },
+      None => {},
+    },
+  }
+
+  // Build URL: base + expanded path + query params + optional API key query
+  let base = resolve_base_url(doc, cfg, op, pi)?;
+  let clean_base = if base.ends_with("/") { slice_str(base, 0, base.len() - 1) } else { base };
+  let expanded_path = expand_path_template(path_tpl, req.path_params)?;
+  let full_url = clean_base + expanded_path;
+
+  let qparts: Array[string] = [];
+  for entry in req.query_params {
+    qparts.push(`${url_encode(entry.0)}=${url_encode(entry.1)}`);
+  }
+  match cfg.auth {
+    AuthConfig::ApiKeyQuery { name, value } => {
+      qparts.push(`${url_encode(name)}=${url_encode(value)}`);
+    },
+    _ => {},
+  }
+  if qparts.len() > 0 {
+    let qs = "";
+    let i = 0;
+    while i < qparts.len() {
+      if i > 0 { qs = qs + "&"; }
+      match qparts[i] { Some(p) => { qs = qs + p; }, None => {} }
+      i = i + 1;
+    }
+    full_url = full_url + "?" + qs;
+  }
+
+  // Assemble HTTP headers (defaults -> auth -> Content-Type -> cookies -> per-request headers)
+  let hdr_map = Map[string, string]();
+  for entry in cfg.default_headers {
+    hdr_map.set(entry.0, entry.1);
+  }
+  if has_json_body {
+    hdr_map.set("Content-Type", "application/json");
+  }
+  match cfg.auth {
+    AuthConfig::NoneAuth => {},
+    AuthConfig::Bearer(tok) => {
+      hdr_map.set("Authorization", `Bearer ${tok}`);
+    },
+    AuthConfig::Basic { username, password } => {
+      hdr_map.set("Authorization", `Basic ${base64_encode(`${username}:${password}`)}`);
+    },
+    AuthConfig::ApiKeyHeader { name, value } => {
+      hdr_map.set(name, value);
+    },
+    AuthConfig::ApiKeyQuery { name: _, value: _ } => {},
+  }
+  if req.cookies.len() > 0 {
+    let cstr = "";
+    let first = true;
+    for entry in req.cookies {
+      if !first { cstr = cstr + "; "; }
+      first = false;
+      cstr = cstr + `${entry.0}=${entry.1}`;
+    }
+    hdr_map.set("Cookie", cstr);
+  }
+  for entry in req.headers {
+    hdr_map.set(entry.0, entry.1);
+  }
+  let hdrs: Array[{ name: string, value: string }] = [];
+  for entry in hdr_map {
+    hdrs.push({ name: entry.0, value: entry.1 });
+  }
+
+  // Perform HTTP request via SPL's mockable `net.request` effect
+  let net_res = net.request({
+    method: method.to_upper(),
+    url: full_url,
+    headers: hdrs,
+    body: body_opt,
+  });
+  let http_resp = match net_res {
+    Ok(r) => r,
+    Err(e) => {
+      return Err(make_error("NetworkError", e.message, full_url));
+    },
+  };
+
+  // Parse response body (empty -> Null, else strict JSON -> YamlValue)
+  let parsed_data = if http_resp.body.trim().len() == 0 {
+    YamlValue::Null
+  } else {
+    match json_string_to_yaml_value(http_resp.body) {
+      Ok(yv) => yv,
+      Err(_) => YamlValue::Str(http_resp.body),
+    }
+  };
+
+  // Validate response against OpenAPI 3.0 spec when enabled
+  if cfg.validate_response {
+    let resp_spec = find_matching_response(doc, op, http_resp.status)?;
+    match resp_spec {
+      Some(rs) => {
+        match rs.content.get("application/json") {
+          Some(mt) => match mt.schema {
+            Some(sref) => {
+              let iss = validate_value_with_mode(doc, sref, parsed_data, ValidationMode::Response);
+              match first_error_from_issues(iss, "ResponseBodyInvalid") {
+                Some(e) => { return Err(e); },
+                None => {},
+              }
+            },
+            None => {},
+          },
+          None => {},
+        }
+      },
+      None => {
+        return Err(make_error("UnexpectedStatus", `Response status ${http_resp.status.to[string]()} is not documented for ${method.to_upper()} ${path_tpl}`, "$.responses"));
+      },
+    }
+  }
+
+  Ok(ApiResponse {
+    status: http_resp.status,
+    headers: http_resp.headers,
+    raw_body: http_resp.body,
+    data: parsed_data,
+  })
+}
+
+pub fn call_endpoint(
+  doc: OpenApiDoc,
+  cfg: ClientConfig,
+  method: string,
+  path_tpl: string,
+  req: RequestInput
+) -> Result[ApiResponse[YamlValue], OpenApiError] {
+  let pi = match doc.paths.get(path_tpl) {
+    Some(p) => p,
+    None => {
+      return Err(make_error("PathNotFound", `Path '${path_tpl}' not found in OpenAPI document`, `$.paths.${path_tpl}`));
+    },
+  };
+  let op = match path_item_operation(pi, method) {
+    Some(o) => o,
+    None => {
+      return Err(make_error("OperationNotFound", `Method '${method.to_upper()}' not found on path '${path_tpl}'`, `$.paths.${path_tpl}.${method.to_lower()}`));
+    },
+  };
+  execute_operation(doc, cfg, method, path_tpl, pi, op, req)
+}
+
+pub fn call_operation(
+  doc: OpenApiDoc,
+  cfg: ClientConfig,
+  operation_id: string,
+  req: RequestInput
+) -> Result[ApiResponse[YamlValue], OpenApiError] {
+  match find_operation_by_id(doc, operation_id) {
+    Some(found) => execute_operation(doc, cfg, found.0, found.1, found.2, found.3, req),
+    None => Err(make_error("OperationNotFound", `Operation '${operation_id}' not found in OpenAPI document`, "$.paths")),
+  }
+}
+
+pub fn call_endpoint_as[T](
+  doc: OpenApiDoc,
+  cfg: ClientConfig,
+  method: string,
+  path_tpl: string,
+  req: RequestInput
+) -> Result[ApiResponse[T], OpenApiError] {
+  let resp = call_endpoint(doc, cfg, method, path_tpl, req)?;
+  let typed = match yaml::from_yaml_value[T](resp.data) {
+    Ok(v) => v,
+    Err(e) => { return Err(make_error(e.code, e.message, e.path)); },
+  };
+  Ok(ApiResponse {
+    status: resp.status,
+    headers: resp.headers,
+    raw_body: resp.raw_body,
+    data: typed,
+  })
+}
+
+pub fn call_operation_as[T](
+  doc: OpenApiDoc,
+  cfg: ClientConfig,
+  operation_id: string,
+  req: RequestInput
+) -> Result[ApiResponse[T], OpenApiError] {
+  let resp = call_operation(doc, cfg, operation_id, req)?;
+  let typed = match yaml::from_yaml_value[T](resp.data) {
+    Ok(v) => v,
+    Err(e) => { return Err(make_error(e.code, e.message, e.path)); },
+  };
+  Ok(ApiResponse {
+    status: resp.status,
+    headers: resp.headers,
+    raw_body: resp.raw_body,
+    data: typed,
+  })
+}

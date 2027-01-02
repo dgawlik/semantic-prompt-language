@@ -1,0 +1,166 @@
+module openapi;
+
+import yaml::types::{YamlValue};
+import self::model::{
+  RefOr,
+  ValidationMode,
+  ValidationIssue,
+  OpenApiError,
+  OpenApiDoc,
+  Schema,
+  Response,
+  Parameter,
+  RequestBody,
+  Header,
+  SecurityScheme,
+};
+import self::model as model_mod;
+import self::codec as codec_mod;
+import self::ref as ref_mod;
+import self::regex as regex_mod;
+import self::format as format_mod;
+import self::schema_val as sval_mod;
+import self::spec_val as spec_mod;
+import self::reflect as reflect_mod;
+import self::client::{ClientConfig, RequestInput, ApiResponse, AuthConfig};
+import self::client as client_mod;
+
+// Builders & Constructors
+pub fn empty_doc(title: string, version: string) -> OpenApiDoc { model_mod::empty_doc(title, version) }
+pub fn empty_schema() -> Schema { model_mod::empty_schema() }
+pub fn default_client_config() -> ClientConfig { client_mod::default_client_config() }
+pub fn empty_request() -> RequestInput { client_mod::empty_request() }
+
+// Dual-Format Codec (YAML & Strict JSON, auto-detect)
+pub fn parse(src: string) -> Result[OpenApiDoc, OpenApiError] { codec_mod::parse_auto_doc(src) }
+pub fn parse_yaml(src: string) -> Result[OpenApiDoc, OpenApiError] { codec_mod::parse_yaml_doc(src) }
+pub fn parse_json(src: string) -> Result[OpenApiDoc, OpenApiError] { codec_mod::parse_json_doc(src) }
+pub fn to_yaml(doc: OpenApiDoc) -> Result[string, OpenApiError] { codec_mod::doc_to_yaml(doc) }
+pub fn to_json(doc: OpenApiDoc) -> Result[string, OpenApiError] { codec_mod::doc_to_json(doc) }
+
+// Local $ref Resolution (RFC 6901, cycle-safe)
+pub fn resolve_schema(doc: OpenApiDoc, item: RefOr[Schema]) -> Result[Schema, OpenApiError] { ref_mod::resolve_schema(doc, item) }
+pub fn resolve_response(doc: OpenApiDoc, item: RefOr[Response]) -> Result[Response, OpenApiError] { ref_mod::resolve_response(doc, item) }
+pub fn resolve_parameter(doc: OpenApiDoc, item: RefOr[Parameter]) -> Result[Parameter, OpenApiError] { ref_mod::resolve_parameter(doc, item) }
+pub fn resolve_request_body(doc: OpenApiDoc, item: RefOr[RequestBody]) -> Result[RequestBody, OpenApiError] { ref_mod::resolve_request_body(doc, item) }
+pub fn resolve_header(doc: OpenApiDoc, item: RefOr[Header]) -> Result[Header, OpenApiError] { ref_mod::resolve_header(doc, item) }
+pub fn resolve_security_scheme(doc: OpenApiDoc, item: RefOr[SecurityScheme]) -> Result[SecurityScheme, OpenApiError] { ref_mod::resolve_security_scheme(doc, item) }
+
+// Spec Validation, Runtime Schema Validation & Regex/Format Utilities
+pub fn validate(doc: OpenApiDoc) -> Array[ValidationIssue] { spec_mod::validate_doc(doc) }
+pub fn validate_value(doc: OpenApiDoc, schema: RefOr[Schema], val: YamlValue) -> Array[ValidationIssue] { sval_mod::validate_value(doc, schema, val) }
+pub fn validate_value_with_mode(doc: OpenApiDoc, schema: RefOr[Schema], val: YamlValue, mode: ValidationMode) -> Array[ValidationIssue] { sval_mod::validate_value_with_mode(doc, schema, val, mode) }
+pub fn validate_spl_value(doc: OpenApiDoc, schema: RefOr[Schema], val: Object) -> Array[ValidationIssue] { sval_mod::validate_spl_value(doc, schema, val) }
+pub fn regex_match(pattern: string, input: string) -> Result[boolean, OpenApiError] { regex_mod::regex_match(pattern, input) }
+pub fn validate_string_format(fmt: string, val: string) -> boolean { format_mod::validate_string_format(fmt, val) }
+
+// Code-First SPL Reflection -> OpenAPI 3.0 Schema
+pub fn schema_of[T]() -> Schema { reflect_mod::schema_of_type[T]() }
+pub fn register_type[T](doc: OpenApiDoc, name: string) -> RefOr[Schema] { reflect_mod::register_type_schema[T](doc, name) }
+
+// Mockable `net` OpenAPI HTTP Client
+pub fn call_operation(doc: OpenApiDoc, cfg: ClientConfig, operation_id: string, req: RequestInput) -> Result[ApiResponse[YamlValue], OpenApiError] {
+  client_mod::call_operation(doc, cfg, operation_id, req)
+}
+
+pub fn call_operation_as[T](doc: OpenApiDoc, cfg: ClientConfig, operation_id: string, req: RequestInput) -> Result[ApiResponse[T], OpenApiError] {
+  client_mod::call_operation_as[T](doc, cfg, operation_id, req)
+}
+
+pub fn call_endpoint(doc: OpenApiDoc, cfg: ClientConfig, method: string, path_tpl: string, req: RequestInput) -> Result[ApiResponse[YamlValue], OpenApiError] {
+  client_mod::call_endpoint(doc, cfg, method, path_tpl, req)
+}
+
+pub fn call_endpoint_as[T](doc: OpenApiDoc, cfg: ClientConfig, method: string, path_tpl: string, req: RequestInput) -> Result[ApiResponse[T], OpenApiError] {
+  client_mod::call_endpoint_as[T](doc, cfg, method, path_tpl, req)
+}
+
+// ============================================================================
+// Embedded Unit Tests (JS + WasmGC via `spl check std/openapi`)
+// ============================================================================
+
+struct Pet {
+  id: number,
+  name: string,
+  tag: Option[string],
+}
+
+enum PetStatus {
+  Available,
+  Pending,
+  Sold,
+}
+
+test "parse, validate, and YAML/JSON round-trip OpenAPI 3.0.3 document with x-* extensions" {
+  let spec_yaml = "openapi: 3.0.3\nx-service: pets\ninfo:\n  title: Petstore\n  version: 1.0.0\nservers:\n  - url: https://{env}.pets.example/v1\n    variables:\n      env:\n        default: api\n        enum: [api, staging]\npaths:\n  /pets/{petId}:\n    get:\n      operationId: getPet\n      parameters:\n        - name: petId\n          in: path\n          required: true\n          schema:\n            type: integer\n            minimum: 1\n      responses:\n        '200':\n          description: ok\n          content:\n            application/json:\n              schema:\n                $ref: '#/components/schemas/Pet'\ncomponents:\n  schemas:\n    Pet:\n      type: object\n      required: [id, name]\n      additionalProperties: false\n      properties:\n        id:\n          type: integer\n          format: int32\n        name:\n          type: string\n          minLength: 1\n          pattern: '^[A-Za-z0-9_-]+$'\n        tag:\n          type: string\n          nullable: true\n";
+  let doc = match parse(spec_yaml) {
+    Ok(d) => d,
+    Err(e) => panic(e.message),
+  };
+  assert_eq(doc.openapi, "3.0.3");
+  assert_eq(doc.info.title, "Petstore");
+  assert_eq(doc.extensions.get("x-service"), Some(YamlValue::Str("pets")));
+  assert_eq(validate(doc).len(), 0);
+
+  // Round-trip through JSON and back
+  let as_json = match to_json(doc) { Ok(j) => j, Err(e) => panic(e.message) };
+  let from_json = match parse_json(as_json) { Ok(d) => d, Err(e) => panic(e.message) };
+  assert_eq(from_json.info.title, "Petstore");
+  assert_eq(from_json.extensions.get("x-service"), Some(YamlValue::Str("pets")));
+  assert_eq(validate(from_json).len(), 0);
+
+  // Round-trip through YAML and back
+  let as_yaml = match to_yaml(from_json) { Ok(y) => y, Err(e) => panic(e.message) };
+  let from_yaml = match parse_yaml(as_yaml) { Ok(d) => d, Err(e) => panic(e.message) };
+  assert_eq(validate(from_yaml).len(), 0);
+}
+
+test "runtime schema validation, regex engine, format validators, and code-first schema_of[T]" {
+  let doc = empty_doc("Test", "1.0.0");
+  let pet_ref = register_type[Pet](doc, "Pet");
+  assert_eq(validate(doc).len(), 0);
+
+  // Valid SPL Pet passes schema generated by schema_of[Pet]()
+  let valid_pet = Pet { id: 7, name: "Milo", tag: None };
+  assert_eq(validate_spl_value(doc, pet_ref, valid_pet).len(), 0);
+
+  // Pure unit enum generates string enum schema
+  let status_schema = schema_of[PetStatus]();
+  assert_eq(validate_value(doc, RefOr::Inline(status_schema), YamlValue::Str("Available")).len(), 0);
+  assert_eq(validate_value(doc, RefOr::Inline(status_schema), YamlValue::Str("Unknown")).len(), 1);
+
+  // Thompson NFA regex is ReDoS-proof on evil `(a+)+b`
+  assert_eq(regex_match("^(a+)+b$", "aaaaaaaaaaaaaaaaaaaaaaaaaa!"), Ok(false));
+  assert_eq(regex_match("^[a-z]{2,4}-[0-9]+$", "ab-123"), Ok(true));
+  assert_eq(validate_string_format("uuid", "550e8400-e29b-41d4-a716-446655440000"), true);
+  assert_eq(validate_string_format("email", "ada@example.com"), true);
+}
+
+test "mocked net HTTP client executes call_operation_as[Pet] with request/response validation" {
+  let spec_json = "{\"openapi\":\"3.0.3\",\"info\":{\"title\":\"Pets\",\"version\":\"1.0\"},\"servers\":[{\"url\":\"https://api.example.com\"}],\"paths\":{\"/pets/{id}\":{\"get\":{\"operationId\":\"getPet\",\"parameters\":[{\"name\":\"id\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"integer\",\"minimum\":1}}],\"responses\":{\"200\":{\"description\":\"ok\",\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"#/components/schemas/Pet\"}}}}}}}},\"components\":{\"schemas\":{\"Pet\":{\"type\":\"object\",\"required\":[\"id\",\"name\"],\"additionalProperties\":false,\"properties\":{\"id\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\",\"nullable\":true}}}}}}";
+  let doc = match parse_json(spec_json) { Ok(d) => d, Err(e) => panic(e.message) };
+  let cfg = default_client_config();
+  cfg.auth = AuthConfig::Bearer("secret-tok");
+  let req = empty_request();
+  req.path_params.set("id", "42");
+
+  with_effects {
+    net: {
+      request: (r) => {
+        assert_eq(r.method, "GET");
+        assert_eq(r.url, "https://api.example.com/pets/42");
+        Ok({ status: 200, body: "{\"id\":42,\"name\":\"Biscuit\",\"tag\":null}", headers: [] })
+      }
+    }
+  } {
+    match call_operation_as[Pet](doc, cfg, "getPet", req) {
+      Ok(resp) => {
+        assert_eq(resp.status, 200);
+        assert_eq(resp.data.id, 42);
+        assert_eq(resp.data.name, "Biscuit");
+        assert_eq(resp.data.tag.is_none(), true);
+      },
+      Err(e) => panic(e.message),
+    }
+  }
+}

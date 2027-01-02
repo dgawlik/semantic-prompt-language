@@ -1,0 +1,439 @@
+module model;
+
+import yaml::types::{YamlValue};
+
+pub enum RefOr[T] {
+  Ref(string),
+  Inline(T),
+}
+
+pub enum AdditionalProperties {
+  Bool(boolean),
+  Schema(RefOr[Schema]),
+}
+
+pub enum ValidationSeverity {
+  Error,
+  Warning,
+}
+
+pub enum ValidationMode {
+  Default,
+  Request,
+  Response,
+}
+
+pub struct OpenApiError {
+  code: string,
+  message: string,
+  path: string,
+}
+
+pub struct ValidationIssue {
+  severity: ValidationSeverity,
+  code: string,
+  message: string,
+  path: string,
+}
+
+pub struct Contact {
+  name: Option[string],
+  url: Option[string],
+  email: Option[string],
+  extensions: Map[string, YamlValue],
+}
+
+pub struct License {
+  name: string,
+  url: Option[string],
+  extensions: Map[string, YamlValue],
+}
+
+pub struct Info {
+  title: string,
+  version: string,
+  description: Option[string],
+  terms_of_service: Option[string],
+  contact: Option[Contact],
+  license: Option[License],
+  extensions: Map[string, YamlValue],
+}
+
+pub struct ServerVariable {
+  enum_vals: Array[string],
+  default_val: string,
+  description: Option[string],
+  extensions: Map[string, YamlValue],
+}
+
+pub struct Server {
+  url: string,
+  description: Option[string],
+  variables: Map[string, ServerVariable],
+  extensions: Map[string, YamlValue],
+}
+
+pub struct ExternalDocs {
+  url: string,
+  description: Option[string],
+  extensions: Map[string, YamlValue],
+}
+
+pub struct Tag {
+  name: string,
+  description: Option[string],
+  external_docs: Option[ExternalDocs],
+  extensions: Map[string, YamlValue],
+}
+
+pub struct Discriminator {
+  property_name: string,
+  mapping: Map[string, string],
+}
+
+pub struct Schema {
+  schema_type: Option[string],
+  format: Option[string],
+  title: Option[string],
+  description: Option[string],
+  default_val: Option[YamlValue],
+  example: Option[YamlValue],
+  nullable: boolean,
+  read_only: boolean,
+  write_only: boolean,
+  deprecated: boolean,
+  enum_vals: Option[Array[YamlValue]],
+  multiple_of: Option[number],
+  minimum: Option[number],
+  maximum: Option[number],
+  exclusive_minimum: boolean,
+  exclusive_maximum: boolean,
+  min_length: Option[number],
+  max_length: Option[number],
+  pattern: Option[string],
+  items: Option[RefOr[Schema]],
+  min_items: Option[number],
+  max_items: Option[number],
+  unique_items: boolean,
+  properties: Map[string, RefOr[Schema]],
+  required: Array[string],
+  additional_properties: Option[AdditionalProperties],
+  min_properties: Option[number],
+  max_properties: Option[number],
+  all_of: Array[RefOr[Schema]],
+  one_of: Array[RefOr[Schema]],
+  any_of: Array[RefOr[Schema]],
+  not_schema: Option[RefOr[Schema]],
+  discriminator: Option[Discriminator],
+  extensions: Map[string, YamlValue],
+}
+
+pub struct MediaType {
+  schema: Option[RefOr[Schema]],
+  example: Option[YamlValue],
+  extensions: Map[string, YamlValue],
+}
+
+pub struct Header {
+  description: Option[string],
+  required: boolean,
+  deprecated: boolean,
+  schema: Option[RefOr[Schema]],
+  example: Option[YamlValue],
+  extensions: Map[string, YamlValue],
+}
+
+pub struct Parameter {
+  name: string,
+  location: string,
+  description: Option[string],
+  required: boolean,
+  deprecated: boolean,
+  allow_empty_value: boolean,
+  style: Option[string],
+  explode: Option[boolean],
+  schema: Option[RefOr[Schema]],
+  example: Option[YamlValue],
+  extensions: Map[string, YamlValue],
+}
+
+pub struct RequestBody {
+  description: Option[string],
+  content: Map[string, MediaType],
+  required: boolean,
+  extensions: Map[string, YamlValue],
+}
+
+pub struct Response {
+  description: string,
+  headers: Map[string, RefOr[Header]],
+  content: Map[string, MediaType],
+  extensions: Map[string, YamlValue],
+}
+
+pub struct Operation {
+  tags: Array[string],
+  summary: Option[string],
+  description: Option[string],
+  external_docs: Option[ExternalDocs],
+  operation_id: Option[string],
+  parameters: Array[RefOr[Parameter]],
+  request_body: Option[RefOr[RequestBody]],
+  responses: Map[string, RefOr[Response]],
+  deprecated: boolean,
+  security: Option[Array[Map[string, Array[string]]]],
+  servers: Array[Server],
+  extensions: Map[string, YamlValue],
+}
+
+pub struct PathItem {
+  ref_path: Option[string],
+  summary: Option[string],
+  description: Option[string],
+  get: Option[Operation],
+  put: Option[Operation],
+  post: Option[Operation],
+  delete: Option[Operation],
+  options: Option[Operation],
+  head: Option[Operation],
+  patch: Option[Operation],
+  trace: Option[Operation],
+  servers: Array[Server],
+  parameters: Array[RefOr[Parameter]],
+  extensions: Map[string, YamlValue],
+}
+
+pub struct SecurityScheme {
+  scheme_type: string,
+  description: Option[string],
+  name: Option[string],
+  location: Option[string],
+  scheme: Option[string],
+  bearer_format: Option[string],
+  open_id_connect_url: Option[string],
+  extensions: Map[string, YamlValue],
+}
+
+pub struct Components {
+  schemas: Map[string, RefOr[Schema]],
+  responses: Map[string, RefOr[Response]],
+  parameters: Map[string, RefOr[Parameter]],
+  request_bodies: Map[string, RefOr[RequestBody]],
+  headers: Map[string, RefOr[Header]],
+  security_schemes: Map[string, RefOr[SecurityScheme]],
+  extensions: Map[string, YamlValue],
+}
+
+pub struct OpenApiDoc {
+  openapi: string,
+  info: Info,
+  servers: Array[Server],
+  paths: Map[string, PathItem],
+  components: Option[Components],
+  security: Array[Map[string, Array[string]]],
+  tags: Array[Tag],
+  external_docs: Option[ExternalDocs],
+  extensions: Map[string, YamlValue],
+}
+
+// ============================================================================
+// Constructors & Builder Helpers
+// ============================================================================
+
+pub fn make_error(code: string, message: string, path: string) -> OpenApiError {
+  OpenApiError { code: code, message: message, path: path }
+}
+
+pub fn make_issue(severity: ValidationSeverity, code: string, message: string, path: string) -> ValidationIssue {
+  ValidationIssue { severity: severity, code: code, message: message, path: path }
+}
+
+pub fn is_error_issue(issue: ValidationIssue) -> boolean {
+  match issue.severity {
+    ValidationSeverity::Error => true,
+    ValidationSeverity::Warning => false,
+  }
+}
+
+pub fn empty_ext() -> Map[string, YamlValue] {
+  Map[string, YamlValue]()
+}
+
+pub fn empty_info(title: string, version: string) -> Info {
+  Info {
+    title: title,
+    version: version,
+    description: None,
+    terms_of_service: None,
+    contact: None,
+    license: None,
+    extensions: empty_ext(),
+  }
+}
+
+pub fn empty_components() -> Components {
+  Components {
+    schemas: Map[string, RefOr[Schema]](),
+    responses: Map[string, RefOr[Response]](),
+    parameters: Map[string, RefOr[Parameter]](),
+    request_bodies: Map[string, RefOr[RequestBody]](),
+    headers: Map[string, RefOr[Header]](),
+    security_schemes: Map[string, RefOr[SecurityScheme]](),
+    extensions: empty_ext(),
+  }
+}
+
+pub fn empty_doc(title: string, version: string) -> OpenApiDoc {
+  OpenApiDoc {
+    openapi: "3.0.3",
+    info: empty_info(title, version),
+    servers: [],
+    paths: Map[string, PathItem](),
+    components: None,
+    security: [],
+    tags: [],
+    external_docs: None,
+    extensions: empty_ext(),
+  }
+}
+
+pub fn empty_path_item() -> PathItem {
+  PathItem {
+    ref_path: None,
+    summary: None,
+    description: None,
+    get: None,
+    put: None,
+    post: None,
+    delete: None,
+    options: None,
+    head: None,
+    patch: None,
+    trace: None,
+    servers: [],
+    parameters: [],
+    extensions: empty_ext(),
+  }
+}
+
+pub fn empty_operation() -> Operation {
+  Operation {
+    tags: [],
+    summary: None,
+    description: None,
+    external_docs: None,
+    operation_id: None,
+    parameters: [],
+    request_body: None,
+    responses: Map[string, RefOr[Response]](),
+    deprecated: false,
+    security: None,
+    servers: [],
+    extensions: empty_ext(),
+  }
+}
+
+pub fn empty_schema() -> Schema {
+  Schema {
+    schema_type: None,
+    format: None,
+    title: None,
+    description: None,
+    default_val: None,
+    example: None,
+    nullable: false,
+    read_only: false,
+    write_only: false,
+    deprecated: false,
+    enum_vals: None,
+    multiple_of: None,
+    minimum: None,
+    maximum: None,
+    exclusive_minimum: false,
+    exclusive_maximum: false,
+    min_length: None,
+    max_length: None,
+    pattern: None,
+    items: None,
+    min_items: None,
+    max_items: None,
+    unique_items: false,
+    properties: Map[string, RefOr[Schema]](),
+    required: [],
+    additional_properties: None,
+    min_properties: None,
+    max_properties: None,
+    all_of: [],
+    one_of: [],
+    any_of: [],
+    not_schema: None,
+    discriminator: None,
+    extensions: empty_ext(),
+  }
+}
+
+pub fn schema_string() -> Schema {
+  let s = empty_schema();
+  s.schema_type = Some("string");
+  s
+}
+
+pub fn schema_number() -> Schema {
+  let s = empty_schema();
+  s.schema_type = Some("number");
+  s
+}
+
+pub fn schema_integer() -> Schema {
+  let s = empty_schema();
+  s.schema_type = Some("integer");
+  s
+}
+
+pub fn schema_boolean() -> Schema {
+  let s = empty_schema();
+  s.schema_type = Some("boolean");
+  s
+}
+
+pub fn schema_array(items: RefOr[Schema]) -> Schema {
+  let s = empty_schema();
+  s.schema_type = Some("array");
+  s.items = Some(items);
+  s
+}
+
+pub fn schema_object(props: Map[string, RefOr[Schema]], req: Array[string]) -> Schema {
+  let s = empty_schema();
+  s.schema_type = Some("object");
+  s.properties = props;
+  s.required = req;
+  s
+}
+
+pub fn schema_ref(name: string) -> RefOr[Schema] {
+  RefOr::Ref(`#/components/schemas/${name}`)
+}
+
+pub fn path_item_operation(item: PathItem, method: string) -> Option[Operation] {
+  let m = method.to_lower();
+  if m == "get" {
+    item.get
+  } else if m == "put" {
+    item.put
+  } else if m == "post" {
+    item.post
+  } else if m == "delete" {
+    item.delete
+  } else if m == "options" {
+    item.options
+  } else if m == "head" {
+    item.head
+  } else if m == "patch" {
+    item.patch
+  } else if m == "trace" {
+    item.trace
+  } else {
+    None
+  }
+}

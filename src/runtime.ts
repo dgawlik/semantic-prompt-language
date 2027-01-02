@@ -205,12 +205,26 @@ export function makeUnionDesc(members: TypeDescriptor[]): TypeDescriptor {
     name: members.map((m) => m.name).join(" | "),
     module: "std::core",
     kind: "Union",
-    typeArgs: Object.freeze([]),
+    typeArgs: Object.freeze([...members]),
     fields: Object.freeze([]),
     variants: Object.freeze([]),
     constructors: Object.freeze([]),
     unionMembers: Object.freeze([...members]),
   });
+}
+
+export function isTypeDescriptor(val: unknown): val is TypeDescriptor {
+  if (typeof val !== "object" || val === null || Array.isArray(val)) return false;
+  const r = val as Record<PropertyKey, unknown>;
+  if (r[SPL_META] !== undefined || r[SPL_ENUM_TAG] !== undefined) return false;
+  return (
+    typeof r.name === "string" &&
+    typeof r.module === "string" &&
+    typeof r.kind === "string" &&
+    Array.isArray(r.typeArgs) &&
+    Array.isArray(r.fields) &&
+    Array.isArray(r.variants)
+  );
 }
 
 export function makeMapDesc(keyDesc: TypeDescriptor = DESC_OBJECT, valDesc: TypeDescriptor = DESC_OBJECT): TypeDescriptor {
@@ -357,7 +371,16 @@ export function makeEnumDesc(
   variants: VariantDescriptor[],
   typeArgs: TypeDescriptor[] = []
 ): TypeDescriptor {
-  const frozenVariants = Object.freeze(variants.map((v) => Object.freeze({ ...v })));
+  const frozenVariants = Object.freeze(
+    variants.map((v) =>
+      Object.freeze({
+        name: v.name,
+        payloadKind: v.payloadKind,
+        tupleTypes: Object.freeze([...(v.tupleTypes ?? [])]),
+        fields: Object.freeze((v.fields ?? []).map((f) => Object.freeze({ ...f }))),
+      })
+    )
+  );
   const descRef: { desc?: TypeDescriptor } = {};
 
   const constructors: ConstructorDescriptor[] = frozenVariants.map((v) => {

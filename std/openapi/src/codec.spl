@@ -1,0 +1,1334 @@
+module codec;
+
+import yaml;
+import yaml::types::{YamlValue};
+import yaml::chars::{is_digit, char_at, slice_from};
+import self::model::{
+  RefOr,
+  AdditionalProperties,
+  OpenApiError,
+  Contact,
+  License,
+  Info,
+  ServerVariable,
+  Server,
+  ExternalDocs,
+  Tag,
+  Discriminator,
+  Schema,
+  MediaType,
+  Header,
+  Parameter,
+  RequestBody,
+  Response,
+  Operation,
+  PathItem,
+  SecurityScheme,
+  Components,
+  OpenApiDoc,
+  make_error,
+  empty_schema,
+  empty_components,
+};
+
+// ============================================================================
+// Shared Strict Decoding & Extension Helpers (DRY)
+// ============================================================================
+
+fn expect_map(val: YamlValue, path: string) -> Result[Map[string, YamlValue], OpenApiError] {
+  match val {
+    YamlValue::Map(m) => Ok(m),
+    _ => Err(make_error("TypeMismatch", "Expected mapping object", path)),
+  }
+}
+
+fn expect_str(val: YamlValue, path: string) -> Result[string, OpenApiError] {
+  match val {
+    YamlValue::Str(s) => Ok(s),
+    _ => Err(make_error("TypeMismatch", "Expected string", path)),
+  }
+}
+
+fn expect_bool(val: YamlValue, path: string) -> Result[boolean, OpenApiError] {
+  match val {
+    YamlValue::Bool(b) => Ok(b),
+    _ => Err(make_error("TypeMismatch", "Expected boolean", path)),
+  }
+}
+
+fn expect_num(val: YamlValue, path: string) -> Result[number, OpenApiError] {
+  match val {
+    YamlValue::Num(n) => Ok(n),
+    _ => Err(make_error("TypeMismatch", "Expected number", path)),
+  }
+}
+
+fn expect_seq(val: YamlValue, path: string) -> Result[Array[YamlValue], OpenApiError] {
+  match val {
+    YamlValue::Seq(xs) => Ok(xs),
+    _ => Err(make_error("TypeMismatch", "Expected array", path)),
+  }
+}
+
+fn array_contains_str(arr: Array[string], needle: string) -> boolean {
+  for s in arr {
+    if s == needle {
+      return true;
+    }
+  }
+  false
+}
+
+fn collect_extensions_strict(m: Map[string, YamlValue], allowed: Array[string], path: string) -> Result[Map[string, YamlValue], OpenApiError] {
+  let ext = Map[string, YamlValue]();
+  for entry in m {
+    let k = entry.0;
+    if k.starts_with("x-") {
+      ext.set(k, entry.1);
+    } else if !(array_contains_str(allowed, k)) {
+      return Err(make_error("UnknownField", `Unknown OpenAPI 3.0 field '${k}'`, `${path}.${k}`));
+    }
+  }
+  Ok(ext)
+}
+
+fn req_str(m: Map[string, YamlValue], key: string, path: string) -> Result[string, OpenApiError] {
+  match m.get(key) {
+    Some(v) => expect_str(v, `${path}.${key}`),
+    None => Err(make_error("MissingField", `Missing required field '${key}'`, `${path}.${key}`)),
+  }
+}
+
+fn opt_str(m: Map[string, YamlValue], key: string, path: string) -> Result[Option[string], OpenApiError] {
+  match m.get(key) {
+    Some(v) => {
+      let s = expect_str(v, `${path}.${key}`)?;
+      Ok(Some(s))
+    },
+    None => Ok(None),
+  }
+}
+
+fn opt_bool(m: Map[string, YamlValue], key: string, fallback: boolean, path: string) -> Result[boolean, OpenApiError] {
+  match m.get(key) {
+    Some(v) => expect_bool(v, `${path}.${key}`),
+    None => Ok(fallback),
+  }
+}
+
+fn opt_bool_opt(m: Map[string, YamlValue], key: string, path: string) -> Result[Option[boolean], OpenApiError] {
+  match m.get(key) {
+    Some(v) => {
+      let b = expect_bool(v, `${path}.${key}`)?;
+      Ok(Some(b))
+    },
+    None => Ok(None),
+  }
+}
+
+fn opt_num(m: Map[string, YamlValue], key: string, path: string) -> Result[Option[number], OpenApiError] {
+  match m.get(key) {
+    Some(v) => {
+      let n = expect_num(v, `${path}.${key}`)?;
+      Ok(Some(n))
+    },
+    None => Ok(None),
+  }
+}
+
+fn opt_str_array(m: Map[string, YamlValue], key: string, path: string) -> Result[Array[string], OpenApiError] {
+  let out: Array[string] = [];
+  match m.get(key) {
+    Some(v) => {
+      let xs = expect_seq(v, `${path}.${key}`)?;
+      let i = 0;
+      while i < xs.len() {
+        match xs[i] {
+          Some(item) => {
+            let s = expect_str(item, `${path}.${key}[${i.to[string]()}]`)?;
+            out.push(s);
+          },
+          None => {},
+        }
+        i = i + 1;
+      }
+      Ok(out)
+    },
+    None => Ok(out),
+  }
+}
+
+fn decode_ref_or[T](val: YamlValue, path: string, decoder: (YamlValue, string) -> Result[T, OpenApiError]) -> Result[RefOr[T], OpenApiError] {
+  let m = expect_map(val, path)?;
+  match m.get("$ref") {
+    Some(rv) => {
+      if m.len() != 1 {
+        return Err(make_error("RefHasSiblings", "OpenAPI 3.0 Reference Object ($ref) cannot have sibling fields", path));
+      }
+      let ref_str = expect_str(rv, `${path}.$ref`)?;
+      Ok(RefOr::Ref(ref_str))
+    },
+    None => {
+      let inner = decoder(val, path)?;
+      Ok(RefOr::Inline(inner))
+    },
+  }
+}
+
+fn decode_ref_or_map[T](val: YamlValue, path: string, decoder: (YamlValue, string) -> Result[T, OpenApiError]) -> Result[Map[string, RefOr[T]], OpenApiError] {
+  let raw = expect_map(val, path)?;
+  let out = Map[string, RefOr[T]]();
+  for entry in raw {
+    let item = decode_ref_or(entry.1, `${path}.${entry.0}`, decoder)?;
+    out.set(entry.0, item);
+  }
+  Ok(out)
+}
+
+fn decode_ref_or_array[T](val: YamlValue, path: string, decoder: (YamlValue, string) -> Result[T, OpenApiError]) -> Result[Array[RefOr[T]], OpenApiError] {
+  let xs = expect_seq(val, path)?;
+  let out: Array[RefOr[T]] = [];
+  let i = 0;
+  while i < xs.len() {
+    match xs[i] {
+      Some(el) => {
+        let item = decode_ref_or(el, `${path}[${i.to[string]()}]`, decoder)?;
+        out.push(item);
+      },
+      None => {},
+    }
+    i = i + 1;
+  }
+  Ok(out)
+}
+
+// ============================================================================
+// OpenAPI 3.0.x Version Check
+// ============================================================================
+
+pub fn is_valid_oas30_version(ver: string) -> boolean {
+  if !(ver.starts_with("3.0.")) {
+    return false;
+  }
+  let patch = slice_from(ver, 4);
+  if patch.len() == 0 {
+    return false;
+  }
+  let i = 0;
+  while i < patch.len() {
+    if !(is_digit(char_at(patch, i))) {
+      return false;
+    }
+    i = i + 1;
+  }
+  true
+}
+
+// ============================================================================
+// Object Decoders
+// ============================================================================
+
+fn decode_contact(val: YamlValue, path: string) -> Result[Contact, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let ext = collect_extensions_strict(m, ["name", "url", "email"], path)?;
+  Ok(Contact {
+    name: opt_str(m, "name", path)?,
+    url: opt_str(m, "url", path)?,
+    email: opt_str(m, "email", path)?,
+    extensions: ext,
+  })
+}
+
+fn decode_license(val: YamlValue, path: string) -> Result[License, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let ext = collect_extensions_strict(m, ["name", "url"], path)?;
+  Ok(License {
+    name: req_str(m, "name", path)?,
+    url: opt_str(m, "url", path)?,
+    extensions: ext,
+  })
+}
+
+fn decode_info(val: YamlValue, path: string) -> Result[Info, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let ext = collect_extensions_strict(m, ["title", "version", "description", "termsOfService", "contact", "license"], path)?;
+  let contact = match m.get("contact") {
+    Some(cv) => Some(decode_contact(cv, `${path}.contact`)?),
+    None => None,
+  };
+  let license = match m.get("license") {
+    Some(lv) => Some(decode_license(lv, `${path}.license`)?),
+    None => None,
+  };
+  Ok(Info {
+    title: req_str(m, "title", path)?,
+    version: req_str(m, "version", path)?,
+    description: opt_str(m, "description", path)?,
+    terms_of_service: opt_str(m, "termsOfService", path)?,
+    contact: contact,
+    license: license,
+    extensions: ext,
+  })
+}
+
+fn decode_server_var(val: YamlValue, path: string) -> Result[ServerVariable, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let ext = collect_extensions_strict(m, ["enum", "default", "description"], path)?;
+  Ok(ServerVariable {
+    enum_vals: opt_str_array(m, "enum", path)?,
+    default_val: req_str(m, "default", path)?,
+    description: opt_str(m, "description", path)?,
+    extensions: ext,
+  })
+}
+
+fn decode_server(val: YamlValue, path: string) -> Result[Server, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let ext = collect_extensions_strict(m, ["url", "description", "variables"], path)?;
+  let vars = Map[string, ServerVariable]();
+  match m.get("variables") {
+    Some(vv) => {
+      let vm = expect_map(vv, `${path}.variables`)?;
+      for entry in vm {
+        let sv = decode_server_var(entry.1, `${path}.variables.${entry.0}`)?;
+        vars.set(entry.0, sv);
+      }
+    },
+    None => {},
+  }
+  Ok(Server {
+    url: req_str(m, "url", path)?,
+    description: opt_str(m, "description", path)?,
+    variables: vars,
+    extensions: ext,
+  })
+}
+
+fn decode_servers_opt(m: Map[string, YamlValue], path: string) -> Result[Array[Server], OpenApiError] {
+  let out: Array[Server] = [];
+  match m.get("servers") {
+    Some(v) => {
+      let xs = expect_seq(v, `${path}.servers`)?;
+      let i = 0;
+      while i < xs.len() {
+        match xs[i] {
+          Some(item) => {
+            let s = decode_server(item, `${path}.servers[${i.to[string]()}]`)?;
+            out.push(s);
+          },
+          None => {},
+        }
+        i = i + 1;
+      }
+      Ok(out)
+    },
+    None => Ok(out),
+  }
+}
+
+fn decode_external_docs(val: YamlValue, path: string) -> Result[ExternalDocs, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let ext = collect_extensions_strict(m, ["url", "description"], path)?;
+  Ok(ExternalDocs {
+    url: req_str(m, "url", path)?,
+    description: opt_str(m, "description", path)?,
+    extensions: ext,
+  })
+}
+
+fn decode_tag(val: YamlValue, path: string) -> Result[Tag, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let ext = collect_extensions_strict(m, ["name", "description", "externalDocs"], path)?;
+  let ed = match m.get("externalDocs") {
+    Some(v) => Some(decode_external_docs(v, `${path}.externalDocs`)?),
+    None => None,
+  };
+  Ok(Tag {
+    name: req_str(m, "name", path)?,
+    description: opt_str(m, "description", path)?,
+    external_docs: ed,
+    extensions: ext,
+  })
+}
+
+fn decode_discriminator(val: YamlValue, path: string) -> Result[Discriminator, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let _ext = collect_extensions_strict(m, ["propertyName", "mapping"], path)?;
+  let mapping = Map[string, string]();
+  match m.get("mapping") {
+    Some(mv) => {
+      let mm = expect_map(mv, `${path}.mapping`)?;
+      for entry in mm {
+        let s = expect_str(entry.1, `${path}.mapping.${entry.0}`)?;
+        mapping.set(entry.0, s);
+      }
+    },
+    None => {},
+  }
+  Ok(Discriminator {
+    property_name: req_str(m, "propertyName", path)?,
+    mapping: mapping,
+  })
+}
+
+fn decode_schema(val: YamlValue, path: string) -> Result[Schema, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let allowed = [
+    "type", "format", "title", "description", "default", "example",
+    "nullable", "readOnly", "writeOnly", "deprecated", "enum",
+    "multipleOf", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+    "minLength", "maxLength", "pattern",
+    "items", "minItems", "maxItems", "uniqueItems",
+    "properties", "required", "additionalProperties", "minProperties", "maxProperties",
+    "allOf", "oneOf", "anyOf", "not", "discriminator",
+  ];
+  let ext = collect_extensions_strict(m, allowed, path)?;
+  let s = empty_schema();
+  s.schema_type = opt_str(m, "type", path)?;
+  s.format = opt_str(m, "format", path)?;
+  s.title = opt_str(m, "title", path)?;
+  s.description = opt_str(m, "description", path)?;
+  s.default_val = m.get("default");
+  s.example = m.get("example");
+  s.nullable = opt_bool(m, "nullable", false, path)?;
+  s.read_only = opt_bool(m, "readOnly", false, path)?;
+  s.write_only = opt_bool(m, "writeOnly", false, path)?;
+  s.deprecated = opt_bool(m, "deprecated", false, path)?;
+  match m.get("enum") {
+    Some(ev) => {
+      let xs = expect_seq(ev, `${path}.enum`)?;
+      s.enum_vals = Some(xs);
+    },
+    None => {},
+  }
+  s.multiple_of = opt_num(m, "multipleOf", path)?;
+  s.minimum = opt_num(m, "minimum", path)?;
+  s.maximum = opt_num(m, "maximum", path)?;
+  s.exclusive_minimum = opt_bool(m, "exclusiveMinimum", false, path)?;
+  s.exclusive_maximum = opt_bool(m, "exclusiveMaximum", false, path)?;
+  s.min_length = opt_num(m, "minLength", path)?;
+  s.max_length = opt_num(m, "maxLength", path)?;
+  s.pattern = opt_str(m, "pattern", path)?;
+  match m.get("items") {
+    Some(iv) => {
+      let item_schema = decode_ref_or(iv, `${path}.items`, decode_schema)?;
+      s.items = Some(item_schema);
+    },
+    None => {},
+  }
+  s.min_items = opt_num(m, "minItems", path)?;
+  s.max_items = opt_num(m, "maxItems", path)?;
+  s.unique_items = opt_bool(m, "uniqueItems", false, path)?;
+  match m.get("properties") {
+    Some(pv) => {
+      s.properties = decode_ref_or_map(pv, `${path}.properties`, decode_schema)?;
+    },
+    None => {},
+  }
+  s.required = opt_str_array(m, "required", path)?;
+  match m.get("additionalProperties") {
+    Some(apv) => {
+      match apv {
+        YamlValue::Bool(b) => {
+          s.additional_properties = Some(AdditionalProperties::Bool(b));
+        },
+        _ => {
+          let ap_schema = decode_ref_or(apv, `${path}.additionalProperties`, decode_schema)?;
+          s.additional_properties = Some(AdditionalProperties::Schema(ap_schema));
+        },
+      }
+    },
+    None => {},
+  }
+  s.min_properties = opt_num(m, "minProperties", path)?;
+  s.max_properties = opt_num(m, "maxProperties", path)?;
+  match m.get("allOf") {
+    Some(v) => {
+      s.all_of = decode_ref_or_array(v, `${path}.allOf`, decode_schema)?;
+    },
+    None => {},
+  }
+  match m.get("oneOf") {
+    Some(v) => {
+      s.one_of = decode_ref_or_array(v, `${path}.oneOf`, decode_schema)?;
+    },
+    None => {},
+  }
+  match m.get("anyOf") {
+    Some(v) => {
+      s.any_of = decode_ref_or_array(v, `${path}.anyOf`, decode_schema)?;
+    },
+    None => {},
+  }
+  match m.get("not") {
+    Some(v) => {
+      let ns = decode_ref_or(v, `${path}.not`, decode_schema)?;
+      s.not_schema = Some(ns);
+    },
+    None => {},
+  }
+  match m.get("discriminator") {
+    Some(v) => {
+      let d = decode_discriminator(v, `${path}.discriminator`)?;
+      s.discriminator = Some(d);
+    },
+    None => {},
+  }
+  s.extensions = ext;
+  Ok(s)
+}
+
+fn decode_media_type(val: YamlValue, path: string) -> Result[MediaType, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let ext = collect_extensions_strict(m, ["schema", "example"], path)?;
+  let schema = match m.get("schema") {
+    Some(sv) => Some(decode_ref_or(sv, `${path}.schema`, decode_schema)?),
+    None => None,
+  };
+  Ok(MediaType {
+    schema: schema,
+    example: m.get("example"),
+    extensions: ext,
+  })
+}
+
+fn decode_content_map(m: Map[string, YamlValue], path: string) -> Result[Map[string, MediaType], OpenApiError] {
+  let out = Map[string, MediaType]();
+  match m.get("content") {
+    Some(cv) => {
+      let cm = expect_map(cv, `${path}.content`)?;
+      for entry in cm {
+        let mt = decode_media_type(entry.1, `${path}.content.${entry.0}`)?;
+        out.set(entry.0, mt);
+      }
+      Ok(out)
+    },
+    None => Ok(out),
+  }
+}
+
+fn decode_header(val: YamlValue, path: string) -> Result[Header, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let ext = collect_extensions_strict(m, ["description", "required", "deprecated", "schema", "example"], path)?;
+  let schema = match m.get("schema") {
+    Some(sv) => Some(decode_ref_or(sv, `${path}.schema`, decode_schema)?),
+    None => None,
+  };
+  Ok(Header {
+    description: opt_str(m, "description", path)?,
+    required: opt_bool(m, "required", false, path)?,
+    deprecated: opt_bool(m, "deprecated", false, path)?,
+    schema: schema,
+    example: m.get("example"),
+    extensions: ext,
+  })
+}
+
+fn decode_parameter(val: YamlValue, path: string) -> Result[Parameter, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let allowed = ["name", "in", "description", "required", "deprecated", "allowEmptyValue", "style", "explode", "schema", "example"];
+  let ext = collect_extensions_strict(m, allowed, path)?;
+  let schema = match m.get("schema") {
+    Some(sv) => Some(decode_ref_or(sv, `${path}.schema`, decode_schema)?),
+    None => None,
+  };
+  Ok(Parameter {
+    name: req_str(m, "name", path)?,
+    location: req_str(m, "in", path)?,
+    description: opt_str(m, "description", path)?,
+    required: opt_bool(m, "required", false, path)?,
+    deprecated: opt_bool(m, "deprecated", false, path)?,
+    allow_empty_value: opt_bool(m, "allowEmptyValue", false, path)?,
+    style: opt_str(m, "style", path)?,
+    explode: opt_bool_opt(m, "explode", path)?,
+    schema: schema,
+    example: m.get("example"),
+    extensions: ext,
+  })
+}
+
+fn decode_request_body(val: YamlValue, path: string) -> Result[RequestBody, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let ext = collect_extensions_strict(m, ["description", "content", "required"], path)?;
+  if !(m.has("content")) {
+    return Err(make_error("MissingField", "RequestBody requires 'content'", `${path}.content`));
+  }
+  Ok(RequestBody {
+    description: opt_str(m, "description", path)?,
+    content: decode_content_map(m, path)?,
+    required: opt_bool(m, "required", false, path)?,
+    extensions: ext,
+  })
+}
+
+fn decode_response(val: YamlValue, path: string) -> Result[Response, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let ext = collect_extensions_strict(m, ["description", "headers", "content"], path)?;
+  let headers = match m.get("headers") {
+    Some(hv) => decode_ref_or_map(hv, `${path}.headers`, decode_header)?,
+    None => Map[string, RefOr[Header]](),
+  };
+  Ok(Response {
+    description: req_str(m, "description", path)?,
+    headers: headers,
+    content: decode_content_map(m, path)?,
+    extensions: ext,
+  })
+}
+
+fn decode_security_reqs(val: YamlValue, path: string) -> Result[Array[Map[string, Array[string]]], OpenApiError] {
+  let xs = expect_seq(val, path)?;
+  let out: Array[Map[string, Array[string]]] = [];
+  let i = 0;
+  while i < xs.len() {
+    match xs[i] {
+      Some(el) => {
+        let rm = expect_map(el, `${path}[${i.to[string]()}]`)?;
+        let req = Map[string, Array[string]]();
+        for entry in rm {
+          let scopes: Array[string] = [];
+          let sv = expect_seq(entry.1, `${path}[${i.to[string]()}].${entry.0}`)?;
+          let j = 0;
+          while j < sv.len() {
+            match sv[j] {
+              Some(sc) => {
+                let s = expect_str(sc, `${path}[${i.to[string]()}].${entry.0}[${j.to[string]()}]`)?;
+                scopes.push(s);
+              },
+              None => {},
+            }
+            j = j + 1;
+          }
+          req.set(entry.0, scopes);
+        }
+        out.push(req);
+      },
+      None => {},
+    }
+    i = i + 1;
+  }
+  Ok(out)
+}
+
+fn decode_operation(val: YamlValue, path: string) -> Result[Operation, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let allowed = [
+    "tags", "summary", "description", "externalDocs", "operationId",
+    "parameters", "requestBody", "responses", "deprecated", "security", "servers",
+  ];
+  let ext = collect_extensions_strict(m, allowed, path)?;
+  let external_docs = match m.get("externalDocs") {
+    Some(v) => Some(decode_external_docs(v, `${path}.externalDocs`)?),
+    None => None,
+  };
+  let parameters = match m.get("parameters") {
+    Some(pv) => decode_ref_or_array(pv, `${path}.parameters`, decode_parameter)?,
+    None => [],
+  };
+  let request_body = match m.get("requestBody") {
+    Some(rv) => Some(decode_ref_or(rv, `${path}.requestBody`, decode_request_body)?),
+    None => None,
+  };
+  let responses = match m.get("responses") {
+    Some(rv) => decode_ref_or_map(rv, `${path}.responses`, decode_response)?,
+    None => {
+      return Err(make_error("MissingField", "Operation requires 'responses'", `${path}.responses`));
+    },
+  };
+  let security = match m.get("security") {
+    Some(sv) => Some(decode_security_reqs(sv, `${path}.security`)?),
+    None => None,
+  };
+  Ok(Operation {
+    tags: opt_str_array(m, "tags", path)?,
+    summary: opt_str(m, "summary", path)?,
+    description: opt_str(m, "description", path)?,
+    external_docs: external_docs,
+    operation_id: opt_str(m, "operationId", path)?,
+    parameters: parameters,
+    request_body: request_body,
+    responses: responses,
+    deprecated: opt_bool(m, "deprecated", false, path)?,
+    security: security,
+    servers: decode_servers_opt(m, path)?,
+    extensions: ext,
+  })
+}
+
+fn opt_op(m: Map[string, YamlValue], key: string, path: string) -> Result[Option[Operation], OpenApiError] {
+  match m.get(key) {
+    Some(v) => Ok(Some(decode_operation(v, `${path}.${key}`)?)),
+    None => Ok(None),
+  }
+}
+
+fn decode_path_item(val: YamlValue, path: string) -> Result[PathItem, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let allowed = [
+    "$ref", "summary", "description", "get", "put", "post", "delete",
+    "options", "head", "patch", "trace", "servers", "parameters",
+  ];
+  let ext = collect_extensions_strict(m, allowed, path)?;
+  let params = match m.get("parameters") {
+    Some(pv) => decode_ref_or_array(pv, `${path}.parameters`, decode_parameter)?,
+    None => [],
+  };
+  Ok(PathItem {
+    ref_path: opt_str(m, "$ref", path)?,
+    summary: opt_str(m, "summary", path)?,
+    description: opt_str(m, "description", path)?,
+    get: opt_op(m, "get", path)?,
+    put: opt_op(m, "put", path)?,
+    post: opt_op(m, "post", path)?,
+    delete: opt_op(m, "delete", path)?,
+    options: opt_op(m, "options", path)?,
+    head: opt_op(m, "head", path)?,
+    patch: opt_op(m, "patch", path)?,
+    trace: opt_op(m, "trace", path)?,
+    servers: decode_servers_opt(m, path)?,
+    parameters: params,
+    extensions: ext,
+  })
+}
+
+fn decode_security_scheme(val: YamlValue, path: string) -> Result[SecurityScheme, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let allowed = ["type", "description", "name", "in", "scheme", "bearerFormat", "openIdConnectUrl"];
+  let ext = collect_extensions_strict(m, allowed, path)?;
+  Ok(SecurityScheme {
+    scheme_type: req_str(m, "type", path)?,
+    description: opt_str(m, "description", path)?,
+    name: opt_str(m, "name", path)?,
+    location: opt_str(m, "in", path)?,
+    scheme: opt_str(m, "scheme", path)?,
+    bearer_format: opt_str(m, "bearerFormat", path)?,
+    open_id_connect_url: opt_str(m, "openIdConnectUrl", path)?,
+    extensions: ext,
+  })
+}
+
+fn decode_components(val: YamlValue, path: string) -> Result[Components, OpenApiError] {
+  let m = expect_map(val, path)?;
+  let allowed = ["schemas", "responses", "parameters", "requestBodies", "headers", "securitySchemes"];
+  let ext = collect_extensions_strict(m, allowed, path)?;
+  let c = empty_components();
+  match m.get("schemas") {
+    Some(v) => { c.schemas = decode_ref_or_map(v, `${path}.schemas`, decode_schema)?; },
+    None => {},
+  }
+  match m.get("responses") {
+    Some(v) => { c.responses = decode_ref_or_map(v, `${path}.responses`, decode_response)?; },
+    None => {},
+  }
+  match m.get("parameters") {
+    Some(v) => { c.parameters = decode_ref_or_map(v, `${path}.parameters`, decode_parameter)?; },
+    None => {},
+  }
+  match m.get("requestBodies") {
+    Some(v) => { c.request_bodies = decode_ref_or_map(v, `${path}.requestBodies`, decode_request_body)?; },
+    None => {},
+  }
+  match m.get("headers") {
+    Some(v) => { c.headers = decode_ref_or_map(v, `${path}.headers`, decode_header)?; },
+    None => {},
+  }
+  match m.get("securitySchemes") {
+    Some(v) => { c.security_schemes = decode_ref_or_map(v, `${path}.securitySchemes`, decode_security_scheme)?; },
+    None => {},
+  }
+  c.extensions = ext;
+  Ok(c)
+}
+
+pub fn decode_doc(val: YamlValue) -> Result[OpenApiDoc, OpenApiError] {
+  let m = expect_map(val, "$")?;
+  let allowed = ["openapi", "info", "servers", "paths", "components", "security", "tags", "externalDocs"];
+  let ext = collect_extensions_strict(m, allowed, "$")?;
+  let openapi = req_str(m, "openapi", "$")?;
+  if !(is_valid_oas30_version(openapi)) {
+    return Err(make_error("UnsupportedVersion", `Unsupported OpenAPI version '${openapi}'; expected 3.0.x`, "$.openapi"));
+  }
+  let info_val = match m.get("info") {
+    Some(v) => v,
+    None => {
+      return Err(make_error("MissingField", "Missing required field 'info'", "$.info"));
+    },
+  };
+  let info = decode_info(info_val, "$.info")?;
+  let paths_val = match m.get("paths") {
+    Some(v) => v,
+    None => {
+      return Err(make_error("MissingField", "Missing required field 'paths'", "$.paths"));
+    },
+  };
+  let paths_raw = expect_map(paths_val, "$.paths")?;
+  let paths = Map[string, PathItem]();
+  for entry in paths_raw {
+    if !(entry.0.starts_with("x-")) {
+      let pi = decode_path_item(entry.1, `$.paths.${entry.0}`)?;
+      paths.set(entry.0, pi);
+    }
+  }
+  let components = match m.get("components") {
+    Some(cv) => Some(decode_components(cv, "$.components")?),
+    None => None,
+  };
+  let security = match m.get("security") {
+    Some(sv) => decode_security_reqs(sv, "$.security")?,
+    None => [],
+  };
+  let tags: Array[Tag] = [];
+  match m.get("tags") {
+    Some(tv) => {
+      let txs = expect_seq(tv, "$.tags")?;
+      let i = 0;
+      while i < txs.len() {
+        match txs[i] {
+          Some(item) => {
+            let tg = decode_tag(item, `$.tags[${i.to[string]()}]`)?;
+            tags.push(tg);
+          },
+          None => {},
+        }
+        i = i + 1;
+      }
+    },
+    None => {},
+  }
+  let external_docs = match m.get("externalDocs") {
+    Some(v) => Some(decode_external_docs(v, "$.externalDocs")?),
+    None => None,
+  };
+  Ok(OpenApiDoc {
+    openapi: openapi,
+    info: info,
+    servers: decode_servers_opt(m, "$")?,
+    paths: paths,
+    components: components,
+    security: security,
+    tags: tags,
+    external_docs: external_docs,
+    extensions: ext,
+  })
+}
+
+// ============================================================================
+// Object Encoders (OpenApiDoc -> YamlValue -> YAML / Strict RFC 8259 JSON)
+// ============================================================================
+
+fn apply_ext(m: Map[string, YamlValue], ext: Map[string, YamlValue]) {
+  for entry in ext {
+    m.set(entry.0, entry.1);
+  }
+}
+
+fn put_opt_str(m: Map[string, YamlValue], k: string, v: Option[string]) {
+  match v {
+    Some(s) => { m.set(k, YamlValue::Str(s)); },
+    None => {},
+  }
+}
+
+fn put_opt_num(m: Map[string, YamlValue], k: string, v: Option[number]) {
+  match v {
+    Some(n) => { m.set(k, YamlValue::Num(n)); },
+    None => {},
+  }
+}
+
+fn put_str_array(m: Map[string, YamlValue], k: string, arr: Array[string]) {
+  if arr.len() > 0 {
+    let out: Array[YamlValue] = [];
+    for s in arr {
+      out.push(YamlValue::Str(s));
+    }
+    m.set(k, YamlValue::Seq(out));
+  }
+}
+
+fn encode_ref_or[T](r: RefOr[T], enc: (T) -> YamlValue) -> YamlValue {
+  match r {
+    RefOr::Ref(p) => {
+      let m = Map[string, YamlValue]();
+      m.set("$ref", YamlValue::Str(p));
+      YamlValue::Map(m)
+    },
+    RefOr::Inline(v) => enc(v),
+  }
+}
+
+fn encode_ref_or_map[T](mp: Map[string, RefOr[T]], enc: (T) -> YamlValue) -> YamlValue {
+  let out = Map[string, YamlValue]();
+  for entry in mp {
+    out.set(entry.0, encode_ref_or(entry.1, enc));
+  }
+  YamlValue::Map(out)
+}
+
+fn encode_ref_or_array[T](arr: Array[RefOr[T]], enc: (T) -> YamlValue) -> YamlValue {
+  let out: Array[YamlValue] = [];
+  for item in arr {
+    out.push(encode_ref_or(item, enc));
+  }
+  YamlValue::Seq(out)
+}
+
+fn encode_external_docs(ed: ExternalDocs) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  put_opt_str(m, "description", ed.description);
+  m.set("url", YamlValue::Str(ed.url));
+  apply_ext(m, ed.extensions);
+  YamlValue::Map(m)
+}
+
+fn encode_server(s: Server) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  m.set("url", YamlValue::Str(s.url));
+  put_opt_str(m, "description", s.description);
+  if s.variables.len() > 0 {
+    let vm = Map[string, YamlValue]();
+    for entry in s.variables {
+      let svm = Map[string, YamlValue]();
+      put_str_array(svm, "enum", entry.1.enum_vals);
+      svm.set("default", YamlValue::Str(entry.1.default_val));
+      put_opt_str(svm, "description", entry.1.description);
+      apply_ext(svm, entry.1.extensions);
+      vm.set(entry.0, YamlValue::Map(svm));
+    }
+    m.set("variables", YamlValue::Map(vm));
+  }
+  apply_ext(m, s.extensions);
+  YamlValue::Map(m)
+}
+
+fn encode_servers(arr: Array[Server]) -> YamlValue {
+  let out: Array[YamlValue] = [];
+  for s in arr {
+    out.push(encode_server(s));
+  }
+  YamlValue::Seq(out)
+}
+
+pub fn encode_schema(s: Schema) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  put_opt_str(m, "type", s.schema_type);
+  put_opt_str(m, "format", s.format);
+  put_opt_str(m, "title", s.title);
+  put_opt_str(m, "description", s.description);
+  match s.default_val {
+    Some(v) => { m.set("default", v); },
+    None => {},
+  }
+  match s.example {
+    Some(v) => { m.set("example", v); },
+    None => {},
+  }
+  if s.nullable { m.set("nullable", YamlValue::Bool(true)); }
+  if s.read_only { m.set("readOnly", YamlValue::Bool(true)); }
+  if s.write_only { m.set("writeOnly", YamlValue::Bool(true)); }
+  if s.deprecated { m.set("deprecated", YamlValue::Bool(true)); }
+  match s.enum_vals {
+    Some(ev) => { m.set("enum", YamlValue::Seq(ev)); },
+    None => {},
+  }
+  put_opt_num(m, "multipleOf", s.multiple_of);
+  put_opt_num(m, "minimum", s.minimum);
+  put_opt_num(m, "maximum", s.maximum);
+  if s.exclusive_minimum { m.set("exclusiveMinimum", YamlValue::Bool(true)); }
+  if s.exclusive_maximum { m.set("exclusiveMaximum", YamlValue::Bool(true)); }
+  put_opt_num(m, "minLength", s.min_length);
+  put_opt_num(m, "maxLength", s.max_length);
+  put_opt_str(m, "pattern", s.pattern);
+  match s.items {
+    Some(it) => { m.set("items", encode_ref_or(it, encode_schema)); },
+    None => {},
+  }
+  put_opt_num(m, "minItems", s.min_items);
+  put_opt_num(m, "maxItems", s.max_items);
+  if s.unique_items { m.set("uniqueItems", YamlValue::Bool(true)); }
+  if s.properties.len() > 0 {
+    m.set("properties", encode_ref_or_map(s.properties, encode_schema));
+  }
+  put_str_array(m, "required", s.required);
+  match s.additional_properties {
+    Some(ap) => match ap {
+      AdditionalProperties::Bool(b) => { m.set("additionalProperties", YamlValue::Bool(b)); },
+      AdditionalProperties::Schema(sc) => { m.set("additionalProperties", encode_ref_or(sc, encode_schema)); },
+    },
+    None => {},
+  }
+  put_opt_num(m, "minProperties", s.min_properties);
+  put_opt_num(m, "maxProperties", s.max_properties);
+  if s.all_of.len() > 0 { m.set("allOf", encode_ref_or_array(s.all_of, encode_schema)); }
+  if s.one_of.len() > 0 { m.set("oneOf", encode_ref_or_array(s.one_of, encode_schema)); }
+  if s.any_of.len() > 0 { m.set("anyOf", encode_ref_or_array(s.any_of, encode_schema)); }
+  match s.not_schema {
+    Some(ns) => { m.set("not", encode_ref_or(ns, encode_schema)); },
+    None => {},
+  }
+  match s.discriminator {
+    Some(d) => {
+      let dm = Map[string, YamlValue]();
+      dm.set("propertyName", YamlValue::Str(d.property_name));
+      if d.mapping.len() > 0 {
+        let mm = Map[string, YamlValue]();
+        for entry in d.mapping {
+          mm.set(entry.0, YamlValue::Str(entry.1));
+        }
+        dm.set("mapping", YamlValue::Map(mm));
+      }
+      m.set("discriminator", YamlValue::Map(dm));
+    },
+    None => {},
+  }
+  apply_ext(m, s.extensions);
+  YamlValue::Map(m)
+}
+
+fn encode_media_type(mt: MediaType) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  match mt.schema {
+    Some(sc) => { m.set("schema", encode_ref_or(sc, encode_schema)); },
+    None => {},
+  }
+  match mt.example {
+    Some(ex) => { m.set("example", ex); },
+    None => {},
+  }
+  apply_ext(m, mt.extensions);
+  YamlValue::Map(m)
+}
+
+fn encode_content_map(cm: Map[string, MediaType]) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  for entry in cm {
+    m.set(entry.0, encode_media_type(entry.1));
+  }
+  YamlValue::Map(m)
+}
+
+fn encode_header(h: Header) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  put_opt_str(m, "description", h.description);
+  if h.required { m.set("required", YamlValue::Bool(true)); }
+  if h.deprecated { m.set("deprecated", YamlValue::Bool(true)); }
+  match h.schema {
+    Some(sc) => { m.set("schema", encode_ref_or(sc, encode_schema)); },
+    None => {},
+  }
+  match h.example {
+    Some(ex) => { m.set("example", ex); },
+    None => {},
+  }
+  apply_ext(m, h.extensions);
+  YamlValue::Map(m)
+}
+
+fn encode_parameter(p: Parameter) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  m.set("name", YamlValue::Str(p.name));
+  m.set("in", YamlValue::Str(p.location));
+  put_opt_str(m, "description", p.description);
+  if p.required { m.set("required", YamlValue::Bool(true)); }
+  if p.deprecated { m.set("deprecated", YamlValue::Bool(true)); }
+  if p.allow_empty_value { m.set("allowEmptyValue", YamlValue::Bool(true)); }
+  put_opt_str(m, "style", p.style);
+  match p.explode {
+    Some(b) => { m.set("explode", YamlValue::Bool(b)); },
+    None => {},
+  }
+  match p.schema {
+    Some(sc) => { m.set("schema", encode_ref_or(sc, encode_schema)); },
+    None => {},
+  }
+  match p.example {
+    Some(ex) => { m.set("example", ex); },
+    None => {},
+  }
+  apply_ext(m, p.extensions);
+  YamlValue::Map(m)
+}
+
+fn encode_request_body(rb: RequestBody) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  put_opt_str(m, "description", rb.description);
+  m.set("content", encode_content_map(rb.content));
+  if rb.required { m.set("required", YamlValue::Bool(true)); }
+  apply_ext(m, rb.extensions);
+  YamlValue::Map(m)
+}
+
+fn encode_response(r: Response) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  m.set("description", YamlValue::Str(r.description));
+  if r.headers.len() > 0 {
+    m.set("headers", encode_ref_or_map(r.headers, encode_header));
+  }
+  if r.content.len() > 0 {
+    m.set("content", encode_content_map(r.content));
+  }
+  apply_ext(m, r.extensions);
+  YamlValue::Map(m)
+}
+
+fn encode_security_reqs(reqs: Array[Map[string, Array[string]]]) -> YamlValue {
+  let out: Array[YamlValue] = [];
+  for req in reqs {
+    let rm = Map[string, YamlValue]();
+    for entry in req {
+      let scopes: Array[YamlValue] = [];
+      for sc in entry.1 {
+        scopes.push(YamlValue::Str(sc));
+      }
+      rm.set(entry.0, YamlValue::Seq(scopes));
+    }
+    out.push(YamlValue::Map(rm));
+  }
+  YamlValue::Seq(out)
+}
+
+fn encode_operation(op: Operation) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  put_str_array(m, "tags", op.tags);
+  put_opt_str(m, "summary", op.summary);
+  put_opt_str(m, "description", op.description);
+  match op.external_docs {
+    Some(ed) => { m.set("externalDocs", encode_external_docs(ed)); },
+    None => {},
+  }
+  put_opt_str(m, "operationId", op.operation_id);
+  if op.parameters.len() > 0 {
+    m.set("parameters", encode_ref_or_array(op.parameters, encode_parameter));
+  }
+  match op.request_body {
+    Some(rb) => { m.set("requestBody", encode_ref_or(rb, encode_request_body)); },
+    None => {},
+  }
+  m.set("responses", encode_ref_or_map(op.responses, encode_response));
+  if op.deprecated { m.set("deprecated", YamlValue::Bool(true)); }
+  match op.security {
+    Some(sec) => { m.set("security", encode_security_reqs(sec)); },
+    None => {},
+  }
+  if op.servers.len() > 0 {
+    m.set("servers", encode_servers(op.servers));
+  }
+  apply_ext(m, op.extensions);
+  YamlValue::Map(m)
+}
+
+fn encode_path_item(pi: PathItem) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  put_opt_str(m, "$ref", pi.ref_path);
+  put_opt_str(m, "summary", pi.summary);
+  put_opt_str(m, "description", pi.description);
+  match pi.get { Some(op) => { m.set("get", encode_operation(op)); }, None => {} }
+  match pi.put { Some(op) => { m.set("put", encode_operation(op)); }, None => {} }
+  match pi.post { Some(op) => { m.set("post", encode_operation(op)); }, None => {} }
+  match pi.delete { Some(op) => { m.set("delete", encode_operation(op)); }, None => {} }
+  match pi.options { Some(op) => { m.set("options", encode_operation(op)); }, None => {} }
+  match pi.head { Some(op) => { m.set("head", encode_operation(op)); }, None => {} }
+  match pi.patch { Some(op) => { m.set("patch", encode_operation(op)); }, None => {} }
+  match pi.trace { Some(op) => { m.set("trace", encode_operation(op)); }, None => {} }
+  if pi.servers.len() > 0 { m.set("servers", encode_servers(pi.servers)); }
+  if pi.parameters.len() > 0 { m.set("parameters", encode_ref_or_array(pi.parameters, encode_parameter)); }
+  apply_ext(m, pi.extensions);
+  YamlValue::Map(m)
+}
+
+fn encode_security_scheme(ss: SecurityScheme) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  m.set("type", YamlValue::Str(ss.scheme_type));
+  put_opt_str(m, "description", ss.description);
+  put_opt_str(m, "name", ss.name);
+  put_opt_str(m, "in", ss.location);
+  put_opt_str(m, "scheme", ss.scheme);
+  put_opt_str(m, "bearerFormat", ss.bearer_format);
+  put_opt_str(m, "openIdConnectUrl", ss.open_id_connect_url);
+  apply_ext(m, ss.extensions);
+  YamlValue::Map(m)
+}
+
+fn encode_components(c: Components) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  if c.schemas.len() > 0 { m.set("schemas", encode_ref_or_map(c.schemas, encode_schema)); }
+  if c.responses.len() > 0 { m.set("responses", encode_ref_or_map(c.responses, encode_response)); }
+  if c.parameters.len() > 0 { m.set("parameters", encode_ref_or_map(c.parameters, encode_parameter)); }
+  if c.request_bodies.len() > 0 { m.set("requestBodies", encode_ref_or_map(c.request_bodies, encode_request_body)); }
+  if c.headers.len() > 0 { m.set("headers", encode_ref_or_map(c.headers, encode_header)); }
+  if c.security_schemes.len() > 0 { m.set("securitySchemes", encode_ref_or_map(c.security_schemes, encode_security_scheme)); }
+  apply_ext(m, c.extensions);
+  YamlValue::Map(m)
+}
+
+pub fn encode_doc(doc: OpenApiDoc) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  m.set("openapi", YamlValue::Str(doc.openapi));
+
+  let im = Map[string, YamlValue]();
+  im.set("title", YamlValue::Str(doc.info.title));
+  im.set("version", YamlValue::Str(doc.info.version));
+  put_opt_str(im, "description", doc.info.description);
+  put_opt_str(im, "termsOfService", doc.info.terms_of_service);
+  match doc.info.contact {
+    Some(c) => {
+      let cm = Map[string, YamlValue]();
+      put_opt_str(cm, "name", c.name);
+      put_opt_str(cm, "url", c.url);
+      put_opt_str(cm, "email", c.email);
+      apply_ext(cm, c.extensions);
+      im.set("contact", YamlValue::Map(cm));
+    },
+    None => {},
+  }
+  match doc.info.license {
+    Some(l) => {
+      let lm = Map[string, YamlValue]();
+      lm.set("name", YamlValue::Str(l.name));
+      put_opt_str(lm, "url", l.url);
+      apply_ext(lm, l.extensions);
+      im.set("license", YamlValue::Map(lm));
+    },
+    None => {},
+  }
+  apply_ext(im, doc.info.extensions);
+  m.set("info", YamlValue::Map(im));
+
+  if doc.servers.len() > 0 {
+    m.set("servers", encode_servers(doc.servers));
+  }
+
+  let pm = Map[string, YamlValue]();
+  for entry in doc.paths {
+    pm.set(entry.0, encode_path_item(entry.1));
+  }
+  m.set("paths", YamlValue::Map(pm));
+
+  match doc.components {
+    Some(c) => { m.set("components", encode_components(c)); },
+    None => {},
+  }
+  if doc.security.len() > 0 {
+    m.set("security", encode_security_reqs(doc.security));
+  }
+  if doc.tags.len() > 0 {
+    let txs: Array[YamlValue] = [];
+    for tg in doc.tags {
+      let tm = Map[string, YamlValue]();
+      tm.set("name", YamlValue::Str(tg.name));
+      put_opt_str(tm, "description", tg.description);
+      match tg.external_docs {
+        Some(ed) => { tm.set("externalDocs", encode_external_docs(ed)); },
+        None => {},
+      }
+      apply_ext(tm, tg.extensions);
+      txs.push(YamlValue::Map(tm));
+    }
+    m.set("tags", YamlValue::Seq(txs));
+  }
+  match doc.external_docs {
+    Some(ed) => { m.set("externalDocs", encode_external_docs(ed)); },
+    None => {},
+  }
+  apply_ext(m, doc.extensions);
+  YamlValue::Map(m)
+}
+
+// ============================================================================
+// Public Format Parsers & Serializers (YAML & Strict RFC 8259 JSON)
+// ============================================================================
+
+pub fn yaml_value_to_json(val: YamlValue) -> string {
+  match val {
+    YamlValue::Null => "null",
+    YamlValue::Bool(b) => if b { "true" } else { "false" },
+    YamlValue::Num(n) => (if n == 0 { 0 } else { n }).to[string](),
+    YamlValue::Str(s) => match json_stringify(s) {
+      Ok(q) => q,
+      Err(_) => "\"" + s + "\"",
+    },
+    YamlValue::Seq(items) => {
+      let out = "[";
+      let i = 0;
+      while i < items.len() {
+        if i > 0 { out = out + ","; }
+        match items[i] {
+          Some(el) => { out = out + yaml_value_to_json(el); },
+          None => { out = out + "null"; },
+        }
+        i = i + 1;
+      }
+      out + "]"
+    },
+    YamlValue::Map(m) => {
+      let out = "{";
+      let first = true;
+      for entry in m {
+        if !first { out = out + ","; }
+        first = false;
+        let k_json = match json_stringify(entry.0) {
+          Ok(q) => q,
+          Err(_) => "\"" + entry.0 + "\"",
+        };
+        out = out + k_json + ":" + yaml_value_to_json(entry.1);
+      }
+      out + "}"
+    },
+  }
+}
+
+pub fn json_string_to_yaml_value(src: string) -> Result[YamlValue, OpenApiError] {
+  match json_parse(src) {
+    Ok(raw) => match yaml::to_yaml_value(raw) {
+      Ok(yv) => Ok(yv),
+      Err(e) => Err(make_error(e.code, e.message, e.path)),
+    },
+    Err(e) => Err(make_error("JsonParseError", e.message, "$")),
+  }
+}
+
+pub fn parse_yaml_doc(src: string) -> Result[OpenApiDoc, OpenApiError] {
+  let yv = match yaml::parse(src) {
+    Ok(v) => v,
+    Err(e) => {
+      return Err(make_error(e.code, e.message, e.path));
+    },
+  };
+  decode_doc(yv)
+}
+
+pub fn parse_json_doc(src: string) -> Result[OpenApiDoc, OpenApiError] {
+  let yv = json_string_to_yaml_value(src)?;
+  decode_doc(yv)
+}
+
+pub fn parse_auto_doc(src: string) -> Result[OpenApiDoc, OpenApiError] {
+  let trimmed = src.trim();
+  if trimmed.starts_with("{") {
+    match parse_json_doc(src) {
+      Ok(doc) => Ok(doc),
+      Err(e) => {
+        if e.code == "JsonParseError" {
+          parse_yaml_doc(src)
+        } else {
+          Err(e)
+        }
+      },
+    }
+  } else {
+    parse_yaml_doc(src)
+  }
+}
+
+pub fn doc_to_yaml(doc: OpenApiDoc) -> Result[string, OpenApiError] {
+  let yv = encode_doc(doc);
+  match yaml::stringify(yv) {
+    Ok(s) => Ok(s),
+    Err(e) => Err(make_error(e.code, e.message, e.path)),
+  }
+}
+
+pub fn doc_to_json(doc: OpenApiDoc) -> Result[string, OpenApiError] {
+  let yv = encode_doc(doc);
+  Ok(yaml_value_to_json(yv))
+}

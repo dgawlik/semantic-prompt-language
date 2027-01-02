@@ -1,0 +1,142 @@
+module encoding;
+
+import yaml::chars::{char_at, slice_str, to_hex2};
+import self::model::{OpenApiError, Server, make_error};
+
+fn ascii_code(ch: string) -> number {
+  if ch == "\n" { return 10; }
+  if ch == "\r" { return 13; }
+  if ch == "\t" { return 9; }
+  let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+  let i = 0;
+  while i < table.len() {
+    if char_at(table, i) == ch {
+      return 32 + i;
+    }
+    i = i + 1;
+  }
+  63
+}
+
+fn is_unreserved_url_char(ch: string) -> boolean {
+  ((ch >= "A") and (ch <= "Z"))
+    or ((ch >= "a") and (ch <= "z"))
+    or ((ch >= "0") and (ch <= "9"))
+    or (ch == "-")
+    or (ch == "_")
+    or (ch == ".")
+    or (ch == "~")
+}
+
+pub fn url_encode(s: string) -> string {
+  let out = "";
+  let i = 0;
+  let n = s.len();
+  while i < n {
+    let ch = char_at(s, i);
+    if is_unreserved_url_char(ch) {
+      out = out + ch;
+    } else {
+      let code = ascii_code(ch);
+      out = out + "%" + to_hex2(code).to_upper();
+    }
+    i = i + 1;
+  }
+  out
+}
+
+pub fn base64_encode(s: string) -> string {
+  let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let bytes: Array[number] = [];
+  let i = 0;
+  while i < s.len() {
+    bytes.push(ascii_code(char_at(s, i)));
+    i = i + 1;
+  }
+  let out = "";
+  let idx = 0;
+  let n = bytes.len();
+  while idx < n {
+    let b0 = match bytes[idx] { Some(v) => v, None => 0 };
+    let has_b1 = (idx + 1) < n;
+    let has_b2 = (idx + 2) < n;
+    let b1 = if has_b1 { match bytes[idx + 1] { Some(v) => v, None => 0 } } else { 0 };
+    let b2 = if has_b2 { match bytes[idx + 2] { Some(v) => v, None => 0 } } else { 0 };
+
+    let c0 = (b0 >> 2) & 63;
+    let c1 = ((b0 & 3) << 4) | ((b1 >> 4) & 15);
+    let c2 = ((b1 & 15) << 2) | ((b2 >> 6) & 3);
+    let c3 = b2 & 63;
+
+    out = out + char_at(alphabet, c0) + char_at(alphabet, c1);
+    if has_b1 {
+      out = out + char_at(alphabet, c2);
+    } else {
+      out = out + "=";
+    }
+    if has_b2 {
+      out = out + char_at(alphabet, c3);
+    } else {
+      out = out + "=";
+    }
+    idx = idx + 3;
+  }
+  out
+}
+
+pub fn expand_server_url(server: Server, overrides: Map[string, string]) -> Result[string, OpenApiError] {
+  let url = server.url;
+  let out = "";
+  let i = 0;
+  let n = url.len();
+  while i < n {
+    let ch = char_at(url, i);
+    if ch == "{" {
+      let start = i + 1;
+      let j = start;
+      let closed = false;
+      while (j < n) and (!closed) {
+        if char_at(url, j) == "}" {
+          closed = true;
+        } else {
+          j = j + 1;
+        }
+      }
+      if !closed {
+        return Err(make_error("InvalidServerUrl", `Unclosed '{' in server URL '${url}'`, "$.servers"));
+      }
+      let vname = slice_str(url, start, j);
+      let resolved = match overrides.get(vname) {
+        Some(ov) => {
+          match server.variables.get(vname) {
+            Some(sv) => {
+              if sv.enum_vals.len() > 0 {
+                let allowed = false;
+                for ev in sv.enum_vals {
+                  if ev == ov { allowed = true; }
+                }
+                if !allowed {
+                  return Err(make_error("InvalidServerVariable", `Server variable '${vname}' value '${ov}' not in allowed enum`, `$.servers.variables.${vname}`));
+                }
+              }
+            },
+            None => {},
+          }
+          ov
+        },
+        None => match server.variables.get(vname) {
+          Some(sv) => sv.default_val,
+          None => {
+            return Err(make_error("MissingServerVariable", `Missing value for server URL variable '${vname}'`, `$.servers.variables.${vname}`));
+          },
+        },
+      };
+      out = out + resolved;
+      i = j + 1;
+    } else {
+      out = out + ch;
+      i = i + 1;
+    }
+  }
+  Ok(out)
+}

@@ -4594,6 +4594,7 @@ function emitAsyncSingleExpr(S: EmitterShared, ctx: FnEmitCtx, expr: Expr): void
 interface SnapshotEntry {
   name: string;
   binding: LocalBinding;
+  isTypeParam?: boolean;
 }
 
 function snapshotAllLocals(ctx: FnEmitCtx): SnapshotEntry[] {
@@ -4606,12 +4607,21 @@ function snapshotAllLocals(ctx: FnEmitCtx): SnapshotEntry[] {
       out.push({ name, binding });
     }
   }
+  for (const [tpName, locIdx] of ctx.typeParamLocals) {
+    out.push({ name: tpName, binding: { idx: locIdx, kind: "i32", boxedCell: false }, isTypeParam: true });
+  }
   return out;
 }
 
 function restoreSnapshot(cb: WasmFuncBuilder, S: EmitterShared, cctx: FnEmitCtx, snap: SnapshotEntry[]): void {
   snap.forEach((entry, idx) => {
-    if (entry.binding.boxedCell) {
+    if (entry.isTypeParam) {
+      const loc = cb.addLocal(VT_I32);
+      cb.localGet(0).i32Const(idx).arrayGet(S.T.anyArr);
+      emitCoerce(cb, S.T, "any", "i32");
+      cb.localSet(loc);
+      cctx.typeParamLocals.set(entry.name, loc);
+    } else if (entry.binding.boxedCell) {
       const loc = cb.addLocal(vtRef(S.T.cell, true));
       cb.localGet(0).i32Const(idx).arrayGet(S.T.anyArr).refCast(S.T.cell).localSet(loc);
       cctx.scopes[0].set(entry.name, { idx: loc, kind: "any", boxedCell: true, structName: entry.binding.structName });

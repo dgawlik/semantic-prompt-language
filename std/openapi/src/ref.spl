@@ -1,0 +1,152 @@
+module ref;
+
+import yaml::chars::{char_at};
+import self::model::{
+  RefOr,
+  OpenApiError,
+  OpenApiDoc,
+  Schema,
+  Response,
+  Parameter,
+  RequestBody,
+  Header,
+  SecurityScheme,
+  make_error,
+};
+
+// RFC 6901 JSON Pointer token unescaping: `~1` -> `/`, `~0` -> `~` (in a single pass so `~01` -> `~1`)
+pub fn unescape_pointer_token(tok: string) -> Result[string, OpenApiError] {
+  let n = tok.len();
+  let out = "";
+  let i = 0;
+  while i < n {
+    let ch = char_at(tok, i);
+    if ch == "~" {
+      if (i + 1) >= n {
+        return Err(make_error("InvalidRef", `Dangling '~' escape in JSON Pointer token '${tok}'`, "$ref"));
+      }
+      let nxt = char_at(tok, i + 1);
+      if nxt == "1" {
+        out = out + "/";
+        i = i + 2;
+      } else if nxt == "0" {
+        out = out + "~";
+        i = i + 2;
+      } else {
+        return Err(make_error("InvalidRef", `Invalid JSON Pointer escape '~${nxt}' in '${tok}'`, "$ref"));
+      }
+    } else {
+      out = out + ch;
+      i = i + 1;
+    }
+  }
+  Ok(out)
+}
+
+pub fn parse_component_pointer(ref_str: string, expected_section: string) -> Result[string, OpenApiError] {
+  if !(ref_str.starts_with("#/")) {
+    return Err(make_error("ExternalRefUnsupported", `External $ref '${ref_str}' is not supported; only local '#/components/...' pointers can be resolved`, ref_str));
+  }
+  let parts = ref_str.split("/");
+  if parts.len() != 4 {
+    return Err(make_error("InvalidRef", `Expected '#/components/${expected_section}/<name>', got '${ref_str}'`, ref_str));
+  }
+  let p1 = match parts[1] { Some(s) => s, None => "" };
+  let p2 = match parts[2] { Some(s) => s, None => "" };
+  let p3 = match parts[3] { Some(s) => s, None => "" };
+  if (p1 != "components") or (p2 != expected_section) {
+    return Err(make_error("InvalidRef", `Expected $ref in '#/components/${expected_section}/...', got '${ref_str}'`, ref_str));
+  }
+  let name = unescape_pointer_token(p3)?;
+  if name.len() == 0 {
+    return Err(make_error("InvalidRef", `Empty component name in $ref '${ref_str}'`, ref_str));
+  }
+  Ok(name)
+}
+
+fn resolve_from_table[T](
+  item: RefOr[T],
+  section: string,
+  table: Option[Map[string, RefOr[T]]]
+) -> Result[T, OpenApiError] {
+  let visited = Set[string]();
+  let cur = item;
+  let steps = 0;
+  while steps < 64 {
+    match cur {
+      RefOr::Inline(v) => {
+        return Ok(v);
+      },
+      RefOr::Ref(r) => {
+        if visited.has(r) {
+          return Err(make_error("CyclicRef", `Cyclic $ref alias chain detected at '${r}'`, r));
+        }
+        visited.add(r);
+        let name = parse_component_pointer(r, section)?;
+        match table {
+          Some(tbl) => match tbl.get(name) {
+            Some(next_item) => {
+              cur = next_item;
+            },
+            None => {
+              return Err(make_error("UnresolvedRef", `Component '${r}' not found`, r));
+            },
+          },
+          None => {
+            return Err(make_error("UnresolvedRef", `Component '${r}' not found (document has no components)`, r));
+          },
+        }
+      },
+    }
+    steps = steps + 1;
+  }
+  Err(make_error("CyclicRef", "Exceeded maximum $ref indirection depth (64)", "$ref"))
+}
+
+pub fn resolve_schema(doc: OpenApiDoc, item: RefOr[Schema]) -> Result[Schema, OpenApiError] {
+  let tbl = match doc.components {
+    Some(c) => Some(c.schemas),
+    None => None,
+  };
+  resolve_from_table(item, "schemas", tbl)
+}
+
+pub fn resolve_response(doc: OpenApiDoc, item: RefOr[Response]) -> Result[Response, OpenApiError] {
+  let tbl = match doc.components {
+    Some(c) => Some(c.responses),
+    None => None,
+  };
+  resolve_from_table(item, "responses", tbl)
+}
+
+pub fn resolve_parameter(doc: OpenApiDoc, item: RefOr[Parameter]) -> Result[Parameter, OpenApiError] {
+  let tbl = match doc.components {
+    Some(c) => Some(c.parameters),
+    None => None,
+  };
+  resolve_from_table(item, "parameters", tbl)
+}
+
+pub fn resolve_request_body(doc: OpenApiDoc, item: RefOr[RequestBody]) -> Result[RequestBody, OpenApiError] {
+  let tbl = match doc.components {
+    Some(c) => Some(c.request_bodies),
+    None => None,
+  };
+  resolve_from_table(item, "requestBodies", tbl)
+}
+
+pub fn resolve_header(doc: OpenApiDoc, item: RefOr[Header]) -> Result[Header, OpenApiError] {
+  let tbl = match doc.components {
+    Some(c) => Some(c.headers),
+    None => None,
+  };
+  resolve_from_table(item, "headers", tbl)
+}
+
+pub fn resolve_security_scheme(doc: OpenApiDoc, item: RefOr[SecurityScheme]) -> Result[SecurityScheme, OpenApiError] {
+  let tbl = match doc.components {
+    Some(c) => Some(c.security_schemes),
+    None => None,
+  };
+  resolve_from_table(item, "securitySchemes", tbl)
+}

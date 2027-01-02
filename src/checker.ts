@@ -416,6 +416,7 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
         if (ast.name === "Range") return makeRangeTy();
         if (ast.name === "TypeInfo") return makeTypeInfoTy();
         if (ast.name === "FieldInfo") return makeFieldInfoTy();
+        if (ast.name === "VariantInfo") return makeVariantInfoTy();
         if (ast.name === "ConstructorInfo") return makeCtorInfoTy();
         if (ast.name === "Error" || ast.name === "FfiError" || ast.name === "BoundsError" || ast.name === "ConstructError") {
           return makeMutRecordTy({ code: TY_STRING, message: TY_STRING }, true);
@@ -466,6 +467,32 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
   };
 
   const getStructFields = (structName: string, typeArgs: Ty[]): Map<string, Ty> => {
+    if (structName === "TypeInfo") {
+      return new Map<string, Ty>([
+        ["name", TY_STRING],
+        ["module", TY_STRING],
+        ["kind", TY_STRING],
+        ["typeArgs", makeArrayTy(makeTypeInfoTy())],
+        ["fields", makeArrayTy(makeFieldInfoTy())],
+        ["variants", makeArrayTy(makeVariantInfoTy())],
+        ["constructors", makeArrayTy(makeCtorInfoTy())],
+      ]);
+    }
+    if (structName === "FieldInfo") {
+      return new Map<string, Ty>([
+        ["name", TY_STRING],
+        ["type", makeTypeInfoTy()],
+        ["mutable", TY_BOOLEAN],
+      ]);
+    }
+    if (structName === "VariantInfo") {
+      return new Map<string, Ty>([
+        ["name", TY_STRING],
+        ["payloadKind", TY_STRING],
+        ["tupleTypes", makeArrayTy(makeTypeInfoTy())],
+        ["fields", makeArrayTy(makeFieldInfoTy())],
+      ]);
+    }
     const s = structs.get(structName);
     if (!s) return new Map();
     const map = new Map<string, Ty>();
@@ -2714,11 +2741,16 @@ function makeFieldInfoTy(): Ty {
     kind: "struct",
     name: "FieldInfo",
     typeArgs: [],
-    fields: new Map<string, Ty>([
-      ["name", TY_STRING],
-      ["type", TY_TOP],
-      ["mutable", TY_BOOLEAN],
-    ]),
+    fields: new Map(),
+  };
+}
+
+function makeVariantInfoTy(): Ty {
+  return {
+    kind: "struct",
+    name: "VariantInfo",
+    typeArgs: [],
+    fields: new Map(),
   };
 }
 
@@ -2759,15 +2791,7 @@ function makeTypeInfoTy(): Ty {
     kind: "struct",
     name: "TypeInfo",
     typeArgs: [],
-    fields: new Map<string, Ty>([
-      ["name", TY_STRING],
-      ["module", TY_STRING],
-      ["kind", TY_STRING],
-      ["typeArgs", makeArrayTy(TY_TOP)],
-      ["fields", makeArrayTy(makeFieldInfoTy())],
-      ["variants", makeArrayTy(TY_TOP)],
-      ["constructors", makeArrayTy(makeCtorInfoTy())],
-    ]),
+    fields: new Map(),
   };
 }
 
