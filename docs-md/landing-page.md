@@ -2,6 +2,8 @@
 
 **Sound Algebraic-Subtyping Language compiling to ESM JavaScript, TypeScript `.d.ts`, and WebAssembly.**
 
+> **Start Here — Download `SKILL.md`:** Begin by downloading [skills/spl-lang/SKILL.md](../skills/spl-lang/SKILL.md) and adding it to your coding agent. It provides the complete SPL v6 EBNF grammar, soundness invariants, standard library quick reference, and CLI verification workflow (`spl context`, `spl check`, `spl audit`).
+
 ## Core Pillars
 
 1. **100% Sound Static Type System (`SPEC.md`)**: Simple-sub/MLsub Algebraic Subtyping over `Object` (⊤) and `Never` (⊥), invariant `Array[T]`, covariant `readonly` / invariant `mut` row polymorphism, HM Value Restriction, isorecursive nominal ADTs, and exhaustive pattern matching.

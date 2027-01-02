@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { ArrowRight, Github, Play } from "lucide-react";
+import { ArrowRight, Download, Github, Play } from "lucide-react";
 import { CodeBlock } from "@/components/CodeBlock";
 import { PipelineDiagram, RuntimeSecurityDiagram } from "@/components/Diagrams";
 
@@ -233,6 +233,39 @@ export default function LandingPage() {
             >
               RUNTIME.md
             </a>
+          </div>
+
+          <div className="mt-8 flex flex-col justify-between gap-4 border border-neutral-950 border-l-4 border-l-red-600 bg-white p-5 sm:flex-row sm:items-center">
+            <div className="max-w-2xl">
+              <div className="font-mono text-xs font-bold uppercase tracking-widest text-red-600">
+                Start Here / Agent Skill
+              </div>
+              <p className="mt-1.5 text-sm leading-relaxed text-neutral-700">
+                New to SPL v6? Start by downloading{" "}
+                <code className="font-mono font-semibold text-neutral-950">SKILL.md</code> and adding it to your coding
+                agent. It bundles the complete EBNF grammar, soundness invariants, standard library reference, and{" "}
+                <code className="font-mono font-semibold text-neutral-950">spl check</code> /{" "}
+                <code className="font-mono font-semibold text-neutral-950">spl context</code> workflow.
+              </p>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+              <a
+                href="/api/skill"
+                download="SKILL.md"
+                className="inline-flex items-center gap-2 bg-neutral-950 px-4 py-2.5 font-mono text-xs font-bold uppercase tracking-wider text-white transition hover:bg-red-600"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Download SKILL.md
+              </a>
+              <a
+                href="https://github.com/dgawlik/semantic-prompt-language/blob/main/skills/spl-lang/SKILL.md"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 border border-neutral-300 bg-white px-3.5 py-2.5 font-mono text-xs font-semibold uppercase tracking-wider text-neutral-700 transition hover:border-neutral-950 hover:text-neutral-950"
+              >
+                View on GitHub
+              </a>
+            </div>
           </div>
         </div>
       </section>
