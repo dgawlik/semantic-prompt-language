@@ -1,0 +1,11 @@
+[package]
+name = "simple_agent"
+version = "0.1.0"
+kind = "app"
+entry = "src/main.spl"
+
+[test]
+timeout_ms = 10000
+
+[dependencies]
+openai = { path = "../../std/openai" }

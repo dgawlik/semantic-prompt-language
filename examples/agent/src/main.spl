@@ -1,0 +1,174 @@
+module simple_agent;
+
+import openai;
+import openai::types::{OpenAiError};
+import openai::chat::{ToolCall};
+import self::tools::{empty_memory, dispatch_tool};
+import self::agent::{AgentOutcome, run_agent};
+
+fn run_offline_demo(prompt: string) -> Result[AgentOutcome, OpenAiError] {
+  let client = openai::client_new("sk-offline-demo");
+  let memory = empty_memory();
+  let step = 0;
+
+  with_effects {
+    clock: {
+      now_ms: () => 1767335000000
+    },
+    net: {
+      request: (_req) => {
+        step = step + 1;
+        if step == 1 {
+          // Round 1: model invokes `calculate`, `get_time_ms`, and `save_note`
+          Ok({
+            status: 200,
+            body: "{\"id\":\"demo-1\",\"model\":\"gpt-4o-mini\",\"created\":1767335000,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"tc_calc\",\"type\":\"function\",\"function\":{\"name\":\"calculate\",\"arguments\":\"{\\\"op\\\":\\\"mul\\\",\\\"a\\\":42,\\\"b\\\":7}\"}},{\"id\":\"tc_time\",\"type\":\"function\",\"function\":{\"name\":\"get_time_ms\",\"arguments\":\"{\\\"label\\\":\\\"run\\\"}\"}},{\"id\":\"tc_save\",\"type\":\"function\",\"function\":{\"name\":\"save_note\",\"arguments\":\"{\\\"topic\\\":\\\"budget\\\",\\\"content\\\":\\\"294 USD\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+            headers: [],
+          })
+        } else if step == 2 {
+          // Round 2: model reads back the saved note
+          Ok({
+            status: 200,
+            body: "{\"id\":\"demo-2\",\"model\":\"gpt-4o-mini\",\"created\":1767335001,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"tc_get\",\"type\":\"function\",\"function\":{\"name\":\"get_note\",\"arguments\":\"{\\\"topic\\\":\\\"budget\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+            headers: [],
+          })
+        } else if step == 3 {
+          // Round 3: final assistant answer after tool calls complete
+          Ok({
+            status: 200,
+            body: "{\"id\":\"demo-3\",\"model\":\"gpt-4o-mini\",\"created\":1767335002,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"42 * 7 = 294. Saved '294 USD' under topic 'budget' at timestamp 1767335000000.\"},\"finish_reason\":\"stop\"}]}",
+            headers: [],
+          })
+        } else {
+          // Round 4: Structured Output (`chat_as[AgentReport]`)
+          Ok({
+            status: 200,
+            body: "{\"id\":\"demo-4\",\"model\":\"gpt-4o-mini\",\"created\":1767335003,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"summary\\\":\\\"Computed 42 * 7 = 294 and saved budget note\\\",\\\"confidence\\\":0.99,\\\"follow_up\\\":null}\"},\"finish_reason\":\"stop\"}]}",
+            headers: [],
+          })
+        }
+      }
+    }
+  } {
+    run_agent(client, "gpt-4o-mini", prompt, memory)
+  }
+}
+
+pub fn main() -> string {
+  let prompt = "Compute 42 * 7, record the result under note 'budget', check the timestamp, and confirm.";
+  let outcome_res = match openai::client_from_env() {
+    Ok(client) => {
+      let model = match env.get("OPENAI_MODEL") {
+        Some(m) => if m.trim().len() > 0 { m.trim() } else { "gpt-4o-mini" },
+        None => "gpt-4o-mini",
+      };
+      io.println(`[live] Running simple_agent with model '${model}'...`);
+      let memory = empty_memory();
+      run_agent(client, model, prompt, memory)
+    },
+    Err(_) => {
+      io.println("[offline demo] OPENAI_API_KEY not set — running simulated multi-tool agent...");
+      run_offline_demo(prompt)
+    },
+  };
+
+  match outcome_res {
+    Ok(out) => {
+      io.println(`Answer: ${out.answer}`);
+      io.println(`Summary: ${out.report.summary} (confidence=${out.report.confidence.to[string]()}, tools=${out.tool_calls_executed.to[string]()})`);
+      out.answer
+    },
+    Err(e) => {
+      let msg = `Agent failed [${e.code}]: ${e.message}`;
+      io.println(msg);
+      msg
+    },
+  }
+}
+
+// ============================================================================
+// Embedded Unit Tests (verified offline on JS & WasmGC via `spl check`)
+// ============================================================================
+
+test "offline multi-tool agent executes calculate, clock, save_note, get_note, and structured report" {
+  let res = with_effects {
+    clock: { now_ms: () => 0 },
+    net: { request: (_req) => Err({ code: "Unused", message: "overridden by run_offline_demo" }) },
+  } {
+    run_offline_demo("Compute 42 * 7 and save budget note")
+  };
+  match res {
+    Ok(out) => {
+      assert_eq(out.tool_calls_executed, 4);
+      assert_eq(out.answer.contains("294"), true);
+      assert_eq(out.report.summary, "Computed 42 * 7 = 294 and saved budget note");
+      assert_eq(out.report.confidence, 0.99);
+      assert_eq(out.report.follow_up.is_none(), true);
+    },
+    Err(e) => panic(e.message),
+  }
+}
+
+test "tool dispatch handles math edge cases, notes, clock, and unknown tools safely" {
+  with_effects {
+    clock: { now_ms: () => 123456789 },
+  } {
+    let mem = empty_memory();
+
+    // Division by zero returns Err without trapping
+    let div0 = dispatch_tool(mem, ToolCall {
+      id: "tc_div0",
+      name: "calculate",
+      arguments: "{\"op\":\"div\",\"a\":10,\"b\":0}",
+    });
+    assert_eq(div0.is_err(), true);
+
+    // Unknown tool returns Err
+    let unknown = dispatch_tool(mem, ToolCall {
+      id: "tc_unknown",
+      name: "delete_all",
+      arguments: "{}",
+    });
+    assert_eq(unknown.is_err(), true);
+
+    // Save and retrieve a note
+    let saved = dispatch_tool(mem, ToolCall {
+      id: "tc_save",
+      name: "save_note",
+      arguments: "{\"topic\":\"plan\",\"content\":\"ship v1\"}",
+    });
+    assert_eq(saved.is_ok(), true);
+
+    let loaded = dispatch_tool(mem, ToolCall {
+      id: "tc_get",
+      name: "get_note",
+      arguments: "{\"topic\":\"plan\"}",
+    });
+    match loaded {
+      Ok(s) => assert_eq(s.contains("ship v1"), true),
+      Err(e) => panic(e),
+    }
+
+    // Missing note returns structured found=false payload
+    let missing = dispatch_tool(mem, ToolCall {
+      id: "tc_missing",
+      name: "get_note",
+      arguments: "{\"topic\":\"nonexistent\"}",
+    });
+    match missing {
+      Ok(s) => assert_eq(s.contains("\"found\":false"), true),
+      Err(e) => panic(e),
+    }
+
+    // Clock tool reads mocked timestamp
+    let ts = dispatch_tool(mem, ToolCall {
+      id: "tc_time",
+      name: "get_time_ms",
+      arguments: "{\"label\":\"check\"}",
+    });
+    match ts {
+      Ok(s) => assert_eq(s.contains("123456789"), true),
+      Err(e) => panic(e),
+    }
+  }
+}

@@ -1,0 +1,108 @@
+module tools;
+
+import openai;
+import openai::chat::{ToolDef, ToolCall};
+
+pub struct CalcArgs {
+  op: string,
+  a: number,
+  b: number,
+}
+
+pub struct SaveNoteArgs {
+  topic: string,
+  content: string,
+}
+
+pub struct GetNoteArgs {
+  topic: string,
+}
+
+pub struct TimeArgs {
+  label: Option[string],
+}
+
+pub struct AgentMemory {
+  notes: Map[string, string],
+  tool_invocations: number,
+}
+
+pub fn empty_memory() -> AgentMemory {
+  AgentMemory {
+    notes: Map[string, string](),
+    tool_invocations: 0,
+  }
+}
+
+pub fn tool_definitions() -> Array[ToolDef] {
+  [
+    openai::tool_for[CalcArgs]("calculate", "Evaluate a safe arithmetic operation: add, sub, mul, or div"),
+    openai::tool_for[SaveNoteArgs]("save_note", "Save a note under a short topic key in agent memory"),
+    openai::tool_for[GetNoteArgs]("get_note", "Retrieve a previously saved note by topic key"),
+    openai::tool_for[TimeArgs]("get_time_ms", "Return the current epoch timestamp in milliseconds"),
+  ]
+}
+
+fn json_str(s: string) -> string {
+  match json_stringify(s) {
+    Ok(q) => q,
+    Err(_) => `"${s}"`,
+  }
+}
+
+fn run_calculate(args: CalcArgs) -> Result[string, string] {
+  let out_opt = if args.op == "add" {
+    args.a.checked_add(args.b)
+  } else if args.op == "sub" {
+    args.a.checked_sub(args.b)
+  } else if args.op == "mul" {
+    args.a.checked_mul(args.b)
+  } else if args.op == "div" {
+    args.a.checked_div(args.b)
+  } else {
+    return Err(`Unsupported operator '${args.op}'; expected add, sub, mul, or div`);
+  };
+  match out_opt {
+    Some(val) => Ok(`{"result":${val.to[string]()}}`),
+    None => Err("Arithmetic overflow or division by zero"),
+  }
+}
+
+pub fn dispatch_tool(memory: AgentMemory, tc: ToolCall) -> Result[string, string] {
+  memory.tool_invocations = memory.tool_invocations + 1;
+  if tc.name == "calculate" {
+    let args = match openai::parse_tool_args[CalcArgs](tc) {
+      Ok(a) => a,
+      Err(e) => return Err(e.message),
+    };
+    run_calculate(args)
+  } else if tc.name == "save_note" {
+    let args = match openai::parse_tool_args[SaveNoteArgs](tc) {
+      Ok(a) => a,
+      Err(e) => return Err(e.message),
+    };
+    memory.notes.set(args.topic, args.content);
+    Ok(`{"saved":true,"topic":${json_str(args.topic)}}`)
+  } else if tc.name == "get_note" {
+    let args = match openai::parse_tool_args[GetNoteArgs](tc) {
+      Ok(a) => a,
+      Err(e) => return Err(e.message),
+    };
+    match memory.notes.get(args.topic) {
+      Some(text) => Ok(`{"found":true,"topic":${json_str(args.topic)},"content":${json_str(text)}}`),
+      None => Ok(`{"found":false,"topic":${json_str(args.topic)}}`),
+    }
+  } else if tc.name == "get_time_ms" {
+    let args = match openai::parse_tool_args[TimeArgs](tc) {
+      Ok(a) => a,
+      Err(e) => return Err(e.message),
+    };
+    let now = clock.now_ms();
+    match args.label {
+      Some(lbl) => Ok(`{"label":${json_str(lbl)},"timestamp_ms":${now.to[string]()}}`),
+      None => Ok(`{"timestamp_ms":${now.to[string]()}}`),
+    }
+  } else {
+    Err(`Unknown tool '${tc.name}'`)
+  }
+}

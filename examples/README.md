@@ -22,6 +22,7 @@ Every example in this directory is statically verified and executed by the autom
 | --- | --- |
 | [wasm-game/](wasm-game/README.md) | Multi-module SPL v6 Paddle Bounce arcade physics kernel compiled via JS → WebAssembly (`dist/game.wasm`) + playable `index.html` |
 | [lunar/](lunar/README.md) | Procedural 3D lunar pixel shader (craters, maria, phases, Earthshine, Blood Moon eclipse, starfield) compiled from pure SPL v6 → JS → WebAssembly linear-memory framebuffer (`dist/lunar.wasm`) + interactive `index.html` |
+| [agent/](agent/README.md) | Simple multi-tool AI agent using `std/openai`: typed `tool_for[Args]` schemas, `run_chat_tools` loop (calculator, note memory, clock), `chat_as[AgentReport]` Structured Outputs, and live/offline fallback |
 
 ## Running Examples with the CLI
 

@@ -1,0 +1,69 @@
+module agent;
+
+import openai;
+import openai::types::{OpenAiClient, OpenAiError};
+import openai::chat::{ToolCall, ToolChoice};
+import self::tools::{AgentMemory, tool_definitions, dispatch_tool};
+
+pub struct AgentReport {
+  summary: string,
+  confidence: number,
+  follow_up: Option[string],
+}
+
+pub struct AgentOutcome {
+  answer: string,
+  report: AgentReport,
+  tool_calls_executed: number,
+}
+
+pub fn run_agent_answer(
+  client: OpenAiClient,
+  model: string,
+  prompt: string,
+  memory: AgentMemory
+) -> Result[string, OpenAiError] {
+  let req = openai::chat_request(model, [
+    openai::msg_system("You are a concise, accurate SPL assistant. Use tools whenever calculation, memory notes, or timestamps are needed."),
+    openai::msg_user(prompt),
+  ]);
+  req.tools = tool_definitions();
+  req.tool_choice = Some(ToolChoice::Auto);
+
+  let resp = openai::run_chat_tools(client, req, 6, (tc: ToolCall) => {
+    dispatch_tool(memory, tc)
+  })?;
+  match resp.choices[0] {
+    Some(ch) => Ok(openai::message_text(ch.message)),
+    None => Ok(""),
+  }
+}
+
+pub fn summarize_report(
+  client: OpenAiClient,
+  model: string,
+  prompt: string,
+  answer: string
+) -> Result[AgentReport, OpenAiError] {
+  let req = openai::chat_request(model, [
+    openai::msg_system("Extract a concise structured report with summary, confidence (0..1), and optional follow_up."),
+    openai::msg_user(`Question: ${prompt}\nAnswer: ${answer}`),
+  ]);
+  let structured = openai::chat_as[AgentReport](client, req, "AgentReport")?;
+  Ok(structured.data)
+}
+
+pub fn run_agent(
+  client: OpenAiClient,
+  model: string,
+  prompt: string,
+  memory: AgentMemory
+) -> Result[AgentOutcome, OpenAiError] {
+  let answer = run_agent_answer(client, model, prompt, memory)?;
+  let report = summarize_report(client, model, prompt, answer)?;
+  Ok(AgentOutcome {
+    answer: answer,
+    report: report,
+    tool_calls_executed: memory.tool_invocations,
+  })
+}
