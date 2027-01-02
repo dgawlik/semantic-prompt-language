@@ -803,6 +803,7 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
           const fnInfo = checked.functions.get(name);
           if (fnInfo) {
             const needsAsyncCompanion =
+              !fnInfo.isAsync &&
               fnInfo.isEffectPolymorphic &&
               (expr.args.some(callbackIsAsync) ||
                 (ectx.asyncMode && expr.args.some((a) => a.kind === "ident" && ectx.polyParamNames.has(a.name))));

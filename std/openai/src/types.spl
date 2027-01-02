@@ -1,0 +1,120 @@
+module types;
+
+import yaml::chars::{slice_str};
+
+pub struct OpenAiClient {
+  api_key: string,
+  base_url: string,
+  organization: Option[string],
+  project: Option[string],
+  extra_headers: Map[string, string],
+  max_retries: number,
+}
+
+pub struct OpenAiError {
+  status: number,
+  error_type: string,
+  code: string,
+  param: Option[string],
+  message: string,
+  request_id: Option[string],
+  retryable: boolean,
+  retry_after_secs: Option[number],
+}
+
+pub struct TokenUsage {
+  prompt_tokens: number,
+  completion_tokens: number,
+  total_tokens: number,
+}
+
+pub struct StructuredResult[T] {
+  id: string,
+  model: string,
+  data: T,
+  raw_text: string,
+  usage: Option[TokenUsage],
+}
+
+pub fn make_error(
+  status: number,
+  error_type: string,
+  code: string,
+  param: Option[string],
+  message: string,
+  request_id: Option[string],
+  retryable: boolean,
+  retry_after_secs: Option[number]
+) -> OpenAiError {
+  OpenAiError {
+    status: status,
+    error_type: error_type,
+    code: code,
+    param: param,
+    message: message,
+    request_id: request_id,
+    retryable: retryable,
+    retry_after_secs: retry_after_secs,
+  }
+}
+
+pub fn client_error(code: string, message: string) -> OpenAiError {
+  make_error(0, "client_error", code, None, message, None, false, None)
+}
+
+pub fn normalize_base_url(url: string) -> string {
+  let t = url.trim();
+  if t.ends_with("/") {
+    slice_str(t, 0, t.len() - 1)
+  } else {
+    t
+  }
+}
+
+pub fn client_with_base_url(base_url: string, api_key: string) -> OpenAiClient {
+  OpenAiClient {
+    api_key: api_key,
+    base_url: normalize_base_url(base_url),
+    organization: None,
+    project: None,
+    extra_headers: Map[string, string](),
+    max_retries: 0,
+  }
+}
+
+pub fn client_new(api_key: string) -> OpenAiClient {
+  client_with_base_url("https://api.openai.com/v1", api_key)
+}
+
+pub fn client_from_env() -> Result[OpenAiClient, OpenAiError] {
+  let key = match env.get("OPENAI_API_KEY") {
+    Some(k) => {
+      let tk = k.trim();
+      if tk.len() == 0 {
+        return Err(client_error("MissingApiKey", "Environment variable OPENAI_API_KEY is empty"));
+      }
+      tk
+    },
+    None => {
+      return Err(client_error("MissingApiKey", "Environment variable OPENAI_API_KEY is not set"));
+    },
+  };
+  let base = match env.get("OPENAI_BASE_URL") {
+    Some(u) => if u.trim().len() > 0 { normalize_base_url(u) } else { "https://api.openai.com/v1" },
+    None => "https://api.openai.com/v1",
+  };
+  let c = client_with_base_url(base, key);
+  match env.get("OPENAI_ORG_ID") {
+    Some(org) => {
+      if org.trim().len() > 0 { c.organization = Some(org.trim()); }
+    },
+    None => {},
+  }
+  match env.get("OPENAI_PROJECT_ID") {
+    Some(proj) => {
+      if proj.trim().len() > 0 { c.project = Some(proj.trim()); }
+    },
+    None => {},
+  }
+  Ok(c)
+}

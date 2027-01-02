@@ -1,0 +1,196 @@
+module http;
+
+import yaml::types::{YamlValue};
+import openapi::codec::{yaml_value_to_json, json_string_to_yaml_value};
+import self::types::{OpenAiClient, OpenAiError, make_error};
+
+pub fn is_retryable_status(status: number) -> boolean {
+  (status == 408)
+    or (status == 409)
+    or (status == 429)
+    or (status == 500)
+    or (status == 502)
+    or (status == 503)
+    or (status == 504)
+}
+
+fn find_header_ci(headers: Array[{ name: string, value: string }], target: string) -> Option[string] {
+  let needle = target.to_lower();
+  for h in headers {
+    if h.name.to_lower() == needle {
+      return Some(h.value);
+    }
+  }
+  None
+}
+
+fn parse_retry_after(headers: Array[{ name: string, value: string }]) -> Option[number] {
+  match find_header_ci(headers, "retry-after") {
+    Some(raw) => match raw.trim().try_to[number]() {
+      Ok(n) => Some(n),
+      Err(_) => None,
+    },
+    None => None,
+  }
+}
+
+fn extract_opt_str_field(m: Map[string, YamlValue], key: string) -> Option[string] {
+  match m.get(key) {
+    Some(v) => match v {
+      YamlValue::Str(s) => Some(s),
+      _ => None,
+    },
+    None => None,
+  }
+}
+
+fn parse_openai_http_error(
+  status: number,
+  body: string,
+  headers: Array[{ name: string, value: string }]
+) -> OpenAiError {
+  let req_id = find_header_ci(headers, "x-request-id");
+  let retry_after = parse_retry_after(headers);
+  let retryable = is_retryable_status(status);
+  let default_type = if status == 401 {
+    "authentication_error"
+  } else if status == 403 {
+    "permission_error"
+  } else if status == 404 {
+    "not_found_error"
+  } else if status == 429 {
+    "rate_limit_error"
+  } else if status >= 500 {
+    "server_error"
+  } else {
+    "api_error"
+  };
+
+  match json_string_to_yaml_value(body) {
+    Ok(yv) => match yv {
+      YamlValue::Map(root) => match root.get("error") {
+        Some(ev) => match ev {
+          YamlValue::Map(em) => {
+            let msg = match extract_opt_str_field(em, "message") {
+              Some(s) => s,
+              None => `HTTP ${status.to[string]()} error`,
+            };
+            let etype = match extract_opt_str_field(em, "type") {
+              Some(s) => s,
+              None => default_type,
+            };
+            let code = match extract_opt_str_field(em, "code") {
+              Some(s) => s,
+              None => `http_${status.to[string]()}`,
+            };
+            let param = extract_opt_str_field(em, "param");
+            return make_error(status, etype, code, param, msg, req_id, retryable, retry_after);
+          },
+          _ => {},
+        },
+        None => {},
+      },
+      _ => {},
+    },
+    Err(_) => {},
+  }
+
+  let fallback_msg = if body.trim().len() > 0 { body.trim() } else { `HTTP ${status.to[string]()} error` };
+  make_error(status, default_type, `http_${status.to[string]()}`, None, fallback_msg, req_id, retryable, retry_after)
+}
+
+fn build_headers(client: OpenAiClient, has_body: boolean) -> Array[{ name: string, value: string }] {
+  let hdr_map = Map[string, string]();
+  if client.api_key.len() > 0 {
+    hdr_map.set("Authorization", `Bearer ${client.api_key}`);
+  }
+  if has_body {
+    hdr_map.set("Content-Type", "application/json");
+  }
+  match client.organization {
+    Some(org) => { hdr_map.set("OpenAI-Organization", org); },
+    None => {},
+  }
+  match client.project {
+    Some(proj) => { hdr_map.set("OpenAI-Project", proj); },
+    None => {},
+  }
+  for entry in client.extra_headers {
+    hdr_map.set(entry.0, entry.1);
+  }
+  let out: Array[{ name: string, value: string }] = [];
+  for entry in hdr_map {
+    out.push({ name: entry.0, value: entry.1 });
+  }
+  out
+}
+
+fn request_json_attempt(
+  method: string,
+  url: string,
+  headers: Array[{ name: string, value: string }],
+  body_str: Option[string],
+  attempt: number,
+  max_attempts: number
+) -> Result[YamlValue, OpenAiError] {
+  let res = net.request({
+    method: method,
+    url: url,
+    headers: headers,
+    body: body_str,
+  });
+  match res {
+    Ok(http_resp) => {
+      if (http_resp.status >= 200) and (http_resp.status < 300) {
+        if http_resp.body.trim().len() == 0 {
+          Ok(YamlValue::Null)
+        } else {
+          match json_string_to_yaml_value(http_resp.body) {
+            Ok(yv) => Ok(yv),
+            Err(e) => Err(make_error(
+              http_resp.status,
+              "parse_error",
+              "JsonParseError",
+              None,
+              e.message,
+              find_header_ci(http_resp.headers, "x-request-id"),
+              false,
+              None
+            )),
+          }
+        }
+      } else {
+        let err = parse_openai_http_error(http_resp.status, http_resp.body, http_resp.headers);
+        if err.retryable and ((attempt + 1) < max_attempts) {
+          request_json_attempt(method, url, headers, body_str, attempt + 1, max_attempts)
+        } else {
+          Err(err)
+        }
+      }
+    },
+    Err(e) => {
+      let err = make_error(0, "network_error", "NetworkError", None, e.message, None, true, None);
+      if (attempt + 1) < max_attempts {
+        request_json_attempt(method, url, headers, body_str, attempt + 1, max_attempts)
+      } else {
+        Err(err)
+      }
+    },
+  }
+}
+
+pub fn request_json(
+  client: OpenAiClient,
+  method: string,
+  endpoint_path: string,
+  body: Option[YamlValue]
+) -> Result[YamlValue, OpenAiError] {
+  let url = client.base_url + endpoint_path;
+  let body_str: Option[string] = match body {
+    Some(yv) => Some(yaml_value_to_json(yv)),
+    None => None,
+  };
+  let headers = build_headers(client, body_str.is_some());
+  let max_attempts = if client.max_retries > 0 { client.max_retries + 1 } else { 1 };
+  request_json_attempt(method, url, headers, body_str, 0, max_attempts)
+}

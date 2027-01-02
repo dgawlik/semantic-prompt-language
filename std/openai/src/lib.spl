@@ -1,0 +1,205 @@
+module openai;
+
+import yaml::types::{YamlValue};
+import self::types::{OpenAiClient, OpenAiError, TokenUsage, StructuredResult};
+import self::types as types_mod;
+import self::schema as schema_mod;
+import self::sse::{SseEvent};
+import self::sse as sse_mod;
+import self::chat::{
+  ContentPart,
+  MessageContent,
+  ToolCall,
+  ChatMessage,
+  ToolDef,
+  ToolChoice,
+  ResponseFormat,
+  ChatRequest,
+  ChatChoice,
+  ChatResponse,
+};
+import self::chat as chat_mod;
+import self::responses::{ResponsesInput, ResponsesRequest, ResponseToolCall, ResponsesResult};
+import self::responses as resp_mod;
+import self::endpoints::{
+  EmbeddingRequest,
+  EmbeddingItem,
+  EmbeddingResponse,
+  ModelInfo,
+  ModerationRequest,
+  ModerationResultItem,
+  ModerationResponse,
+};
+import self::endpoints as ep_mod;
+
+// Client Constructors
+pub fn client_new(api_key: string) -> OpenAiClient { types_mod::client_new(api_key) }
+pub fn client_with_base_url(base_url: string, api_key: string) -> OpenAiClient { types_mod::client_with_base_url(base_url, api_key) }
+pub fn client_from_env() -> Result[OpenAiClient, OpenAiError] { types_mod::client_from_env() }
+
+// OpenAI Strict JSON Schema & SSE Utilities (pure)
+pub fn strict_schema_for[T]() -> (boolean, YamlValue) { schema_mod::strict_root_schema_for[T]() }
+pub fn parse_sse(raw: string) -> Array[SseEvent] { sse_mod::parse_sse(raw) }
+
+// Message, Request & Tool Builders (pure)
+pub fn part_text(text: string) -> ContentPart { chat_mod::part_text(text) }
+pub fn part_image_url(url: string, detail: Option[string]) -> ContentPart { chat_mod::part_image_url(url, detail) }
+pub fn msg_system(text: string) -> ChatMessage { chat_mod::msg_system(text) }
+pub fn msg_developer(text: string) -> ChatMessage { chat_mod::msg_developer(text) }
+pub fn msg_user(text: string) -> ChatMessage { chat_mod::msg_user(text) }
+pub fn msg_user_parts(parts: Array[ContentPart]) -> ChatMessage { chat_mod::msg_user_parts(parts) }
+pub fn msg_assistant(text: string) -> ChatMessage { chat_mod::msg_assistant(text) }
+pub fn msg_tool(tool_call_id: string, content: string) -> ChatMessage { chat_mod::msg_tool(tool_call_id, content) }
+pub fn message_text(msg: ChatMessage) -> string { chat_mod::message_text(msg) }
+pub fn chat_request(model: string, messages: Array[ChatMessage]) -> ChatRequest { chat_mod::chat_request(model, messages) }
+pub fn tool_for[Args](name: string, description: string) -> ToolDef { chat_mod::tool_for[Args](name, description) }
+pub fn parse_tool_args[Args](tc: ToolCall) -> Result[Args, OpenAiError] { chat_mod::parse_tool_args[Args](tc) }
+pub fn responses_request(model: string, input: string) -> ResponsesRequest { resp_mod::responses_request(model, input) }
+pub fn embedding_request(model: string, inputs: Array[string]) -> EmbeddingRequest { ep_mod::embedding_request(model, inputs) }
+pub fn moderation_request(inputs: Array[string]) -> ModerationRequest { ep_mod::moderation_request(inputs) }
+
+// Chat Completions API (net)
+pub fn chat_create(client: OpenAiClient, req: ChatRequest) -> Result[ChatResponse, OpenAiError] { chat_mod::chat_create(client, req) }
+pub fn chat_text(client: OpenAiClient, model: string, prompt: string) -> Result[string, OpenAiError] { chat_mod::chat_text(client, model, prompt) }
+pub fn chat_as[T](client: OpenAiClient, req: ChatRequest, schema_name: string) -> Result[StructuredResult[T], OpenAiError] { chat_mod::chat_as[T](client, req, schema_name) }
+pub fn run_chat_tools(
+  client: OpenAiClient,
+  req: ChatRequest,
+  max_rounds: number,
+  handler: (ToolCall) -> Result[string, string]
+) -> Result[ChatResponse, OpenAiError] {
+  chat_mod::run_chat_tools(client, req, max_rounds, handler)
+}
+
+// Responses API (net)
+pub fn responses_create(client: OpenAiClient, req: ResponsesRequest) -> Result[ResponsesResult, OpenAiError] { resp_mod::responses_create(client, req) }
+pub fn respond_text(client: OpenAiClient, model: string, input: string) -> Result[string, OpenAiError] { resp_mod::respond_text(client, model, input) }
+pub fn respond_as[T](client: OpenAiClient, req: ResponsesRequest, schema_name: string) -> Result[StructuredResult[T], OpenAiError] { resp_mod::respond_as[T](client, req, schema_name) }
+
+// Companion Endpoints (net)
+pub fn embeddings_create(client: OpenAiClient, req: EmbeddingRequest) -> Result[EmbeddingResponse, OpenAiError] { ep_mod::embeddings_create(client, req) }
+pub fn models_list(client: OpenAiClient) -> Result[Array[ModelInfo], OpenAiError] { ep_mod::models_list(client) }
+pub fn models_get(client: OpenAiClient, model_id: string) -> Result[ModelInfo, OpenAiError] { ep_mod::models_get(client, model_id) }
+pub fn moderations_create(client: OpenAiClient, req: ModerationRequest) -> Result[ModerationResponse, OpenAiError] { ep_mod::moderations_create(client, req) }
+
+// ============================================================================
+// Embedded Unit Tests (JS + WasmGC via `spl check std/openai`)
+// ============================================================================
+
+struct Summary {
+  title: string,
+  score: number,
+  note: Option[string],
+}
+
+struct WeatherArgs {
+  city: string,
+  unit: Option[string],
+}
+
+test "client_from_env reads OPENAI_API_KEY and optional org/project/base_url" {
+  with_effects {
+    env: {
+      get: (k: string) => {
+        if k == "OPENAI_API_KEY" { Some("sk-test-123") }
+        else if k == "OPENAI_BASE_URL" { Some("https://proxy.local/v1/") }
+        else if k == "OPENAI_ORG_ID" { Some("org-99") }
+        else { None }
+      }
+    }
+  } {
+    match client_from_env() {
+      Ok(c) => {
+        assert_eq(c.api_key, "sk-test-123");
+        assert_eq(c.base_url, "https://proxy.local/v1");
+        assert_eq(c.organization, Some("org-99"));
+        assert_eq(c.project.is_none(), true);
+      },
+      Err(e) => panic(e.message),
+    }
+  }
+}
+
+test "chat_as[Summary] derives strict schema and deserializes structured output soundly" {
+  let c = client_new("sk-key");
+  let req = chat_request("gpt-4o-mini", [msg_user("Summarize SPL")]);
+  with_effects {
+    net: {
+      request: (r) => {
+        assert_eq(r.method, "POST");
+        assert_eq(r.url, "https://api.openai.com/v1/chat/completions");
+        Ok({
+          status: 200,
+          body: "{\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o-mini\",\"created\":1700000000,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"title\\\":\\\"SPL v6\\\",\\\"score\\\":10,\\\"note\\\":null}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8,\"total_tokens\":18}}",
+          headers: [],
+        })
+      }
+    }
+  } {
+    match chat_as[Summary](c, req, "Summary") {
+      Ok(res) => {
+        assert_eq(res.data.title, "SPL v6");
+        assert_eq(res.data.score, 10);
+        assert_eq(res.data.note.is_none(), true);
+      },
+      Err(e) => panic(e.message),
+    }
+  }
+}
+
+test "typed tool_for[WeatherArgs], parse_tool_args, run_chat_tools, respond_as, and parse_sse" {
+  let c = client_new("sk-key");
+  let req = chat_request("gpt-4o", [msg_user("Weather in Warsaw?")]);
+  req.tools = [tool_for[WeatherArgs]("get_weather", "Get weather for a city")];
+  let call_no = 0;
+
+  with_effects {
+    net: {
+      request: (_r) => {
+        call_no = call_no + 1;
+        if call_no == 1 {
+          Ok({
+            status: 200,
+            body: "{\"id\":\"c1\",\"model\":\"gpt-4o\",\"created\":1,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Warsaw\\\",\\\"unit\\\":\\\"C\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+            headers: [],
+          })
+        } else {
+          Ok({
+            status: 200,
+            body: "{\"id\":\"c2\",\"model\":\"gpt-4o\",\"created\":2,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"It is 20C in Warsaw.\"},\"finish_reason\":\"stop\"}]}",
+            headers: [],
+          })
+        }
+      }
+    }
+  } {
+    let final_res = run_chat_tools(c, req, 4, (tc: ToolCall) => {
+      match parse_tool_args[WeatherArgs](tc) {
+        Ok(args) => Ok(`{"temp":20,"city":"${args.city}"}`),
+        Err(e) => Err(e.message),
+      }
+    });
+    match final_res {
+      Ok(r) => match r.choices[0] {
+        Some(ch) => assert_eq(message_text(ch.message), "It is 20C in Warsaw."),
+        None => panic("missing choice"),
+      },
+      Err(e) => panic(e.message),
+    }
+  }
+
+  let sse_raw = ": keepalive\nevent: delta\ndata: {\"text\":\"hi\"}\n\ndata: [DONE]\n\n";
+  let evs = parse_sse(sse_raw);
+  assert_eq(evs.len(), 2);
+  match evs[0] {
+    Some(e0) => {
+      assert_eq(e0.event, Some("delta"));
+      assert_eq(e0.done, false);
+    },
+    None => panic("missing ev0"),
+  }
+  match evs[1] {
+    Some(e1) => assert_eq(e1.done, true),
+    None => panic("missing ev1"),
+  }
+}

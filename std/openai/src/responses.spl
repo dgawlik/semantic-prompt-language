@@ -1,0 +1,297 @@
+module responses;
+
+import yaml;
+import yaml::types::{YamlValue};
+import openapi::codec::{json_string_to_yaml_value};
+import self::types::{OpenAiClient, OpenAiError, TokenUsage, StructuredResult, client_error};
+import self::schema::{strict_root_schema_for};
+import self::http::{request_json};
+import self::chat::{ToolDef, ToolChoice, ResponseFormat, decode_usage_opt};
+
+pub enum ResponsesInput {
+  Text(string),
+  Items(Array[YamlValue]),
+}
+
+pub struct ResponsesRequest {
+  model: string,
+  input: ResponsesInput,
+  instructions: Option[string],
+  previous_response_id: Option[string],
+  temperature: Option[number],
+  top_p: Option[number],
+  max_output_tokens: Option[number],
+  tools: Array[ToolDef],
+  tool_choice: Option[ToolChoice],
+  text_format: Option[ResponseFormat],
+  store: Option[boolean],
+  metadata: Map[string, string],
+}
+
+pub struct ResponseToolCall {
+  id: string,
+  call_id: string,
+  name: string,
+  arguments: string,
+}
+
+pub struct ResponsesResult {
+  id: string,
+  model: string,
+  status: string,
+  output_text: string,
+  refusal: Option[string],
+  tool_calls: Array[ResponseToolCall],
+  usage: Option[TokenUsage],
+  raw_output: Array[YamlValue],
+}
+
+pub fn responses_request(model: string, input: string) -> ResponsesRequest {
+  ResponsesRequest {
+    model: model,
+    input: ResponsesInput::Text(input),
+    instructions: None,
+    previous_response_id: None,
+    temperature: None,
+    top_p: None,
+    max_output_tokens: None,
+    tools: [],
+    tool_choice: None,
+    text_format: None,
+    store: None,
+    metadata: Map[string, string](),
+  }
+}
+
+fn encode_tool_responses(td: ToolDef) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  m.set("type", YamlValue::Str("function"));
+  m.set("name", YamlValue::Str(td.name));
+  m.set("description", YamlValue::Str(td.description));
+  m.set("parameters", td.parameters);
+  if td.strict {
+    m.set("strict", YamlValue::Bool(true));
+  }
+  YamlValue::Map(m)
+}
+
+fn encode_tool_choice_responses(tc: ToolChoice) -> YamlValue {
+  match tc {
+    ToolChoice::Auto => YamlValue::Str("auto"),
+    ToolChoice::NoneChoice => YamlValue::Str("none"),
+    ToolChoice::Required => YamlValue::Str("required"),
+    ToolChoice::Function(name) => {
+      let m = Map[string, YamlValue]();
+      m.set("type", YamlValue::Str("function"));
+      m.set("name", YamlValue::Str(name));
+      YamlValue::Map(m)
+    },
+  }
+}
+
+fn encode_text_format_responses(rf: ResponseFormat) -> YamlValue {
+  let fmt = Map[string, YamlValue]();
+  match rf {
+    ResponseFormat::Text => {
+      fmt.set("type", YamlValue::Str("text"));
+    },
+    ResponseFormat::JsonObject => {
+      fmt.set("type", YamlValue::Str("json_object"));
+    },
+    ResponseFormat::JsonSchema { name, description, schema, strict } => {
+      fmt.set("type", YamlValue::Str("json_schema"));
+      fmt.set("name", YamlValue::Str(name));
+      match description {
+        Some(d) => { fmt.set("description", YamlValue::Str(d)); },
+        None => {},
+      }
+      fmt.set("schema", schema);
+      fmt.set("strict", YamlValue::Bool(strict));
+    },
+  }
+  let wrap = Map[string, YamlValue]();
+  wrap.set("format", YamlValue::Map(fmt));
+  YamlValue::Map(wrap)
+}
+
+fn encode_responses_request(req: ResponsesRequest) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  m.set("model", YamlValue::Str(req.model));
+  match req.input {
+    ResponsesInput::Text(s) => { m.set("input", YamlValue::Str(s)); },
+    ResponsesInput::Items(items) => { m.set("input", YamlValue::Seq(items)); },
+  }
+  match req.instructions { Some(s) => { m.set("instructions", YamlValue::Str(s)); }, None => {} }
+  match req.previous_response_id { Some(s) => { m.set("previous_response_id", YamlValue::Str(s)); }, None => {} }
+  match req.temperature { Some(v) => { m.set("temperature", YamlValue::Num(v)); }, None => {} }
+  match req.top_p { Some(v) => { m.set("top_p", YamlValue::Num(v)); }, None => {} }
+  match req.max_output_tokens { Some(v) => { m.set("max_output_tokens", YamlValue::Num(v)); }, None => {} }
+  if req.tools.len() > 0 {
+    let ts: Array[YamlValue] = [];
+    for t in req.tools { ts.push(encode_tool_responses(t)); }
+    m.set("tools", YamlValue::Seq(ts));
+  }
+  match req.tool_choice { Some(tc) => { m.set("tool_choice", encode_tool_choice_responses(tc)); }, None => {} }
+  match req.text_format { Some(rf) => { m.set("text", encode_text_format_responses(rf)); }, None => {} }
+  match req.store { Some(b) => { m.set("store", YamlValue::Bool(b)); }, None => {} }
+  if req.metadata.len() > 0 {
+    let mm = Map[string, YamlValue]();
+    for entry in req.metadata { mm.set(entry.0, YamlValue::Str(entry.1)); }
+    m.set("metadata", YamlValue::Map(mm));
+  }
+  YamlValue::Map(m)
+}
+
+fn str_field(m: Map[string, YamlValue], key: string, fallback: string) -> string {
+  match m.get(key) {
+    Some(v) => match v { YamlValue::Str(s) => s, _ => fallback },
+    None => fallback,
+  }
+}
+
+fn decode_responses_result(val: YamlValue) -> Result[ResponsesResult, OpenAiError] {
+  let m = match val {
+    YamlValue::Map(mp) => mp,
+    _ => return Err(client_error("InvalidResponse", "Expected JSON object for Responses API result")),
+  };
+  let raw_output: Array[YamlValue] = match m.get("output") {
+    Some(ov) => match ov { YamlValue::Seq(xs) => xs, _ => [] },
+    None => [],
+  };
+  let text_acc = "";
+  let refusal_opt: Option[string] = None;
+  let tool_calls: Array[ResponseToolCall] = [];
+
+  for item in raw_output {
+    match item {
+      YamlValue::Map(im) => {
+        let itype = str_field(im, "type", "");
+        if itype == "message" {
+          match im.get("content") {
+            Some(cv) => match cv {
+              YamlValue::Seq(parts) => {
+                for p in parts {
+                  match p {
+                    YamlValue::Map(pm) => {
+                      let ptype = str_field(pm, "type", "");
+                      if ptype == "output_text" {
+                        text_acc = text_acc + str_field(pm, "text", "");
+                      } else if ptype == "refusal" {
+                        refusal_opt = Some(str_field(pm, "refusal", "Model refused request"));
+                      }
+                    },
+                    _ => {},
+                  }
+                }
+              },
+              _ => {},
+            },
+            None => {},
+          }
+        } else if itype == "function_call" {
+          tool_calls.push(ResponseToolCall {
+            id: str_field(im, "id", ""),
+            call_id: str_field(im, "call_id", ""),
+            name: str_field(im, "name", ""),
+            arguments: str_field(im, "arguments", "{}"),
+          });
+        }
+      },
+      _ => {},
+    }
+  }
+
+  let output_text = if text_acc.len() > 0 {
+    text_acc
+  } else {
+    str_field(m, "output_text", "")
+  };
+
+  Ok(ResponsesResult {
+    id: str_field(m, "id", ""),
+    model: str_field(m, "model", ""),
+    status: str_field(m, "status", "completed"),
+    output_text: output_text,
+    refusal: refusal_opt,
+    tool_calls: tool_calls,
+    usage: decode_usage_opt(m),
+    raw_output: raw_output,
+  })
+}
+
+pub fn responses_create(client: OpenAiClient, req: ResponsesRequest) -> Result[ResponsesResult, OpenAiError] {
+  let payload = encode_responses_request(req);
+  let raw = request_json(client, "POST", "/responses", Some(payload))?;
+  decode_responses_result(raw)
+}
+
+pub fn respond_text(client: OpenAiClient, model: string, input: string) -> Result[string, OpenAiError] {
+  let resp = responses_create(client, responses_request(model, input))?;
+  match resp.refusal {
+    Some(r) => Err(client_error("ModelRefusal", r)),
+    None => Ok(resp.output_text),
+  }
+}
+
+pub fn respond_as[T](client: OpenAiClient, req: ResponsesRequest, schema_name: string) -> Result[StructuredResult[T], OpenAiError] {
+  let root_info = strict_root_schema_for[T]();
+  let was_wrapped = root_info.0;
+  let strict_schema = root_info.1;
+
+  let next_req = ResponsesRequest {
+    model: req.model,
+    input: req.input,
+    instructions: req.instructions,
+    previous_response_id: req.previous_response_id,
+    temperature: req.temperature,
+    top_p: req.top_p,
+    max_output_tokens: req.max_output_tokens,
+    tools: req.tools,
+    tool_choice: req.tool_choice,
+    text_format: Some(ResponseFormat::JsonSchema {
+      name: schema_name,
+      description: None,
+      schema: strict_schema,
+      strict: true,
+    }),
+    store: req.store,
+    metadata: req.metadata,
+  };
+
+  let resp = responses_create(client, next_req)?;
+  match resp.refusal {
+    Some(r) => return Err(client_error("ModelRefusal", r)),
+    None => {},
+  }
+  let parsed_json = match json_string_to_yaml_value(resp.output_text) {
+    Ok(v) => v,
+    Err(e) => {
+      if resp.status == "incomplete" {
+        return Err(client_error("OutputTruncated", `Responses output incomplete: ${e.message}`));
+      }
+      return Err(client_error("InvalidStructuredOutput", `Failed to parse structured JSON output: ${e.message}`));
+    },
+  };
+  let target_val = if was_wrapped {
+    match parsed_json {
+      YamlValue::Map(m) => match m.get("value") {
+        Some(inner) => inner,
+        None => return Err(client_error("InvalidStructuredOutput", "Wrapped structured output missing 'value' field")),
+      },
+      _ => return Err(client_error("InvalidStructuredOutput", "Wrapped structured output must be a JSON object")),
+    }
+  } else {
+    parsed_json
+  };
+  let data = match yaml::from_yaml_value[T](target_val) {
+    Ok(v) => v,
+    Err(e) => return Err(client_error("SchemaValidationError", `Structured output failed type validation at ${e.path}: ${e.message}`)),
+  };
+  Ok(StructuredResult {
+    id: resp.id,
+    model: resp.model,
+    data: data,
+    raw_text: resp.output_text,
+    usage: resp.usage,
+  })
+}

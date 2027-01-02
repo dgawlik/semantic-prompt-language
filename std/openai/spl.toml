@@ -1,0 +1,12 @@
+[package]
+name = "openai"
+version = "0.1.0"
+kind = "lib"
+entry = "src/lib.spl"
+
+[test]
+timeout_ms = 10000
+
+[dependencies]
+yaml = { path = "../yaml" }
+openapi = { path = "../openapi" }

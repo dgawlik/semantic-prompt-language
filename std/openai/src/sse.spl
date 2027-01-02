@@ -1,0 +1,93 @@
+module sse;
+
+import yaml::chars::{normalize_newlines, slice_from, char_at, join_strs};
+
+pub struct SseEvent {
+  event: Option[string],
+  data: string,
+  id: Option[string],
+  done: boolean,
+}
+
+fn strip_single_leading_space(s: string) -> string {
+  if s.starts_with(" ") {
+    slice_from(s, 1)
+  } else {
+    s
+  }
+}
+
+fn find_colon(line: string) -> Option[number] {
+  let i = 0;
+  while i < line.len() {
+    if char_at(line, i) == ":" {
+      return Some(i);
+    }
+    i = i + 1;
+  }
+  None
+}
+
+// Pure-SPL RFC-compliant Server-Sent Events (SSE) parser for buffered OpenAI streams
+pub fn parse_sse(raw: string) -> Array[SseEvent] {
+  let normalized = normalize_newlines(raw);
+  let lines = normalized.split("\n");
+  let events: Array[SseEvent] = [];
+
+  let cur_event: Option[string] = None;
+  let cur_id: Option[string] = None;
+  let data_lines: Array[string] = [];
+  let has_data = false;
+
+  let i = 0;
+  while i <= lines.len() {
+    let line = if i < lines.len() {
+      match lines[i] { Some(s) => s, None => "" }
+    } else {
+      ""
+    };
+    if line.len() == 0 {
+      if has_data {
+        let joined = join_strs(data_lines, "\n");
+        let is_done = joined.trim() == "[DONE]";
+        events.push(SseEvent {
+          event: cur_event,
+          data: joined,
+          id: cur_id,
+          done: is_done,
+        });
+        cur_event = None;
+        cur_id = None;
+        data_lines = [];
+        has_data = false;
+      }
+    } else if line.starts_with(":") {
+      // SSE comment line -> ignore
+    } else {
+      let field_name = line;
+      let field_val = "";
+      match find_colon(line) {
+        Some(ci) => {
+          field_name = "";
+          let k = 0;
+          while k < ci {
+            field_name = field_name + char_at(line, k);
+            k = k + 1;
+          }
+          field_val = strip_single_leading_space(slice_from(line, ci + 1));
+        },
+        None => {},
+      }
+      if field_name == "event" {
+        cur_event = Some(field_val);
+      } else if field_name == "data" {
+        data_lines.push(field_val);
+        has_data = true;
+      } else if field_name == "id" {
+        cur_id = Some(field_val);
+      }
+    }
+    i = i + 1;
+  }
+  events
+}

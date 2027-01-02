@@ -1,0 +1,279 @@
+module endpoints;
+
+import yaml::types::{YamlValue};
+import openapi::encoding::{url_encode};
+import self::types::{OpenAiClient, OpenAiError, TokenUsage, client_error};
+import self::http::{request_json};
+import self::chat::{decode_usage_opt};
+
+// ============================================================================
+// Embeddings (/v1/embeddings)
+// ============================================================================
+
+pub struct EmbeddingRequest {
+  model: string,
+  inputs: Array[string],
+  dimensions: Option[number],
+  encoding_format: Option[string],
+  user: Option[string],
+}
+
+pub struct EmbeddingItem {
+  index: number,
+  embedding: Array[number],
+}
+
+pub struct EmbeddingResponse {
+  model: string,
+  data: Array[EmbeddingItem],
+  usage: Option[TokenUsage],
+}
+
+pub fn embedding_request(model: string, inputs: Array[string]) -> EmbeddingRequest {
+  EmbeddingRequest {
+    model: model,
+    inputs: inputs,
+    dimensions: None,
+    encoding_format: None,
+    user: None,
+  }
+}
+
+pub fn embeddings_create(client: OpenAiClient, req: EmbeddingRequest) -> Result[EmbeddingResponse, OpenAiError] {
+  let m = Map[string, YamlValue]();
+  m.set("model", YamlValue::Str(req.model));
+  if req.inputs.len() == 1 {
+    match req.inputs[0] {
+      Some(single) => { m.set("input", YamlValue::Str(single)); },
+      None => { m.set("input", YamlValue::Seq([])); },
+    }
+  } else {
+    let xs: Array[YamlValue] = [];
+    for s in req.inputs { xs.push(YamlValue::Str(s)); }
+    m.set("input", YamlValue::Seq(xs));
+  }
+  match req.dimensions { Some(d) => { m.set("dimensions", YamlValue::Num(d)); }, None => {} }
+  match req.encoding_format { Some(f) => { m.set("encoding_format", YamlValue::Str(f)); }, None => {} }
+  match req.user { Some(u) => { m.set("user", YamlValue::Str(u)); }, None => {} }
+
+  let raw = request_json(client, "POST", "/embeddings", Some(YamlValue::Map(m)))?;
+  let rm = match raw {
+    YamlValue::Map(mp) => mp,
+    _ => return Err(client_error("InvalidResponse", "Expected JSON object for Embeddings response")),
+  };
+  let model = match rm.get("model") {
+    Some(v) => match v { YamlValue::Str(s) => s, _ => req.model },
+    None => req.model,
+  };
+  let items: Array[EmbeddingItem] = [];
+  match rm.get("data") {
+    Some(dv) => match dv {
+      YamlValue::Seq(xs) => {
+        for el in xs {
+          match el {
+            YamlValue::Map(im) => {
+              let idx = match im.get("index") {
+                Some(iv) => match iv { YamlValue::Num(n) => n, _ => items.len() },
+                None => items.len(),
+              };
+              let vec: Array[number] = [];
+              match im.get("embedding") {
+                Some(ev) => match ev {
+                  YamlValue::Seq(nums) => {
+                    for nv in nums {
+                      match nv {
+                        YamlValue::Num(n) => vec.push(n),
+                        _ => {},
+                      }
+                    }
+                  },
+                  _ => {},
+                },
+                None => {},
+              }
+              items.push(EmbeddingItem { index: idx, embedding: vec });
+            },
+            _ => {},
+          }
+        }
+      },
+      _ => {},
+    },
+    None => {},
+  }
+  Ok(EmbeddingResponse {
+    model: model,
+    data: items,
+    usage: decode_usage_opt(rm),
+  })
+}
+
+// ============================================================================
+// Models (/v1/models, /v1/models/{id})
+// ============================================================================
+
+pub struct ModelInfo {
+  id: string,
+  created: number,
+  owned_by: string,
+}
+
+fn decode_model_info(val: YamlValue) -> Result[ModelInfo, OpenAiError] {
+  let m = match val {
+    YamlValue::Map(mp) => mp,
+    _ => return Err(client_error("InvalidResponse", "Expected JSON object for ModelInfo")),
+  };
+  let id = match m.get("id") {
+    Some(v) => match v { YamlValue::Str(s) => s, _ => "" },
+    None => "",
+  };
+  let created = match m.get("created") {
+    Some(v) => match v { YamlValue::Num(n) => n, _ => 0 },
+    None => 0,
+  };
+  let owned_by = match m.get("owned_by") {
+    Some(v) => match v { YamlValue::Str(s) => s, _ => "" },
+    None => "",
+  };
+  Ok(ModelInfo { id: id, created: created, owned_by: owned_by })
+}
+
+pub fn models_list(client: OpenAiClient) -> Result[Array[ModelInfo], OpenAiError] {
+  let raw = request_json(client, "GET", "/models", None)?;
+  let rm = match raw {
+    YamlValue::Map(mp) => mp,
+    _ => return Err(client_error("InvalidResponse", "Expected JSON object for Models list response")),
+  };
+  let out: Array[ModelInfo] = [];
+  match rm.get("data") {
+    Some(dv) => match dv {
+      YamlValue::Seq(xs) => {
+        for el in xs {
+          let mi = decode_model_info(el)?;
+          out.push(mi);
+        }
+      },
+      _ => {},
+    },
+    None => {},
+  }
+  Ok(out)
+}
+
+pub fn models_get(client: OpenAiClient, model_id: string) -> Result[ModelInfo, OpenAiError] {
+  let raw = request_json(client, "GET", `/models/${url_encode(model_id)}`, None)?;
+  decode_model_info(raw)
+}
+
+// ============================================================================
+// Moderations (/v1/moderations)
+// ============================================================================
+
+pub struct ModerationRequest {
+  model: Option[string],
+  inputs: Array[string],
+}
+
+pub struct ModerationResultItem {
+  flagged: boolean,
+  categories: Map[string, boolean],
+  category_scores: Map[string, number],
+}
+
+pub struct ModerationResponse {
+  id: string,
+  model: string,
+  results: Array[ModerationResultItem],
+}
+
+pub fn moderation_request(inputs: Array[string]) -> ModerationRequest {
+  ModerationRequest {
+    model: None,
+    inputs: inputs,
+  }
+}
+
+pub fn moderations_create(client: OpenAiClient, req: ModerationRequest) -> Result[ModerationResponse, OpenAiError] {
+  let m = Map[string, YamlValue]();
+  match req.model { Some(mod_name) => { m.set("model", YamlValue::Str(mod_name)); }, None => {} }
+  if req.inputs.len() == 1 {
+    match req.inputs[0] {
+      Some(s) => { m.set("input", YamlValue::Str(s)); },
+      None => { m.set("input", YamlValue::Seq([])); },
+    }
+  } else {
+    let xs: Array[YamlValue] = [];
+    for s in req.inputs { xs.push(YamlValue::Str(s)); }
+    m.set("input", YamlValue::Seq(xs));
+  }
+
+  let raw = request_json(client, "POST", "/moderations", Some(YamlValue::Map(m)))?;
+  let rm = match raw {
+    YamlValue::Map(mp) => mp,
+    _ => return Err(client_error("InvalidResponse", "Expected JSON object for Moderations response")),
+  };
+  let id = match rm.get("id") {
+    Some(v) => match v { YamlValue::Str(s) => s, _ => "" },
+    None => "",
+  };
+  let model = match rm.get("model") {
+    Some(v) => match v { YamlValue::Str(s) => s, _ => "" },
+    None => "",
+  };
+  let results: Array[ModerationResultItem] = [];
+  match rm.get("results") {
+    Some(rv) => match rv {
+      YamlValue::Seq(xs) => {
+        for el in xs {
+          match el {
+            YamlValue::Map(im) => {
+              let flagged = match im.get("flagged") {
+                Some(fv) => match fv { YamlValue::Bool(b) => b, _ => false },
+                None => false,
+              };
+              let cats = Map[string, boolean]();
+              match im.get("categories") {
+                Some(cv) => match cv {
+                  YamlValue::Map(cm) => {
+                    for entry in cm {
+                      match entry.1 {
+                        YamlValue::Bool(b) => { cats.set(entry.0, b); },
+                        _ => {},
+                      }
+                    }
+                  },
+                  _ => {},
+                },
+                None => {},
+              }
+              let scores = Map[string, number]();
+              match im.get("category_scores") {
+                Some(sv) => match sv {
+                  YamlValue::Map(sm) => {
+                    for entry in sm {
+                      match entry.1 {
+                        YamlValue::Num(n) => { scores.set(entry.0, n); },
+                        _ => {},
+                      }
+                    }
+                  },
+                  _ => {},
+                },
+                None => {},
+              }
+              results.push(ModerationResultItem {
+                flagged: flagged,
+                categories: cats,
+                category_scores: scores,
+              });
+            },
+            _ => {},
+          }
+        }
+      },
+      _ => {},
+    },
+    None => {},
+  }
+  Ok(ModerationResponse { id: id, model: model, results: results })
+}

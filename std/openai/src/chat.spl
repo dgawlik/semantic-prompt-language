@@ -1,0 +1,647 @@
+module chat;
+
+import yaml;
+import yaml::types::{YamlValue};
+import openapi::codec::{json_string_to_yaml_value};
+import self::types::{OpenAiClient, OpenAiError, TokenUsage, StructuredResult, client_error};
+import self::schema::{strict_root_schema_for};
+import self::http::{request_json};
+
+pub enum ContentPart {
+  Text(string),
+  ImageUrl { url: string, detail: Option[string] },
+}
+
+pub enum MessageContent {
+  Text(string),
+  Parts(Array[ContentPart]),
+}
+
+pub struct ToolCall {
+  id: string,
+  name: string,
+  arguments: string,
+}
+
+pub struct ChatMessage {
+  role: string,
+  content: Option[MessageContent],
+  name: Option[string],
+  tool_call_id: Option[string],
+  tool_calls: Array[ToolCall],
+  refusal: Option[string],
+}
+
+pub struct ToolDef {
+  name: string,
+  description: string,
+  parameters: YamlValue,
+  strict: boolean,
+}
+
+pub enum ToolChoice {
+  Auto,
+  NoneChoice,
+  Required,
+  Function(string),
+}
+
+pub enum ResponseFormat {
+  Text,
+  JsonObject,
+  JsonSchema { name: string, description: Option[string], schema: YamlValue, strict: boolean },
+}
+
+pub struct ChatRequest {
+  model: string,
+  messages: Array[ChatMessage],
+  temperature: Option[number],
+  top_p: Option[number],
+  max_completion_tokens: Option[number],
+  stop: Array[string],
+  seed: Option[number],
+  user: Option[string],
+  tools: Array[ToolDef],
+  tool_choice: Option[ToolChoice],
+  parallel_tool_calls: Option[boolean],
+  response_format: Option[ResponseFormat],
+}
+
+pub struct ChatChoice {
+  index: number,
+  message: ChatMessage,
+  finish_reason: Option[string],
+}
+
+pub struct ChatResponse {
+  id: string,
+  model: string,
+  created: number,
+  choices: Array[ChatChoice],
+  usage: Option[TokenUsage],
+}
+
+// ============================================================================
+// Message, Request & Tool Constructors
+// ============================================================================
+
+pub fn part_text(text: string) -> ContentPart {
+  ContentPart::Text(text)
+}
+
+pub fn part_image_url(url: string, detail: Option[string]) -> ContentPart {
+  ContentPart::ImageUrl { url: url, detail: detail }
+}
+
+pub fn msg_system(text: string) -> ChatMessage {
+  ChatMessage {
+    role: "system",
+    content: Some(MessageContent::Text(text)),
+    name: None,
+    tool_call_id: None,
+    tool_calls: [],
+    refusal: None,
+  }
+}
+
+pub fn msg_developer(text: string) -> ChatMessage {
+  ChatMessage {
+    role: "developer",
+    content: Some(MessageContent::Text(text)),
+    name: None,
+    tool_call_id: None,
+    tool_calls: [],
+    refusal: None,
+  }
+}
+
+pub fn msg_user(text: string) -> ChatMessage {
+  ChatMessage {
+    role: "user",
+    content: Some(MessageContent::Text(text)),
+    name: None,
+    tool_call_id: None,
+    tool_calls: [],
+    refusal: None,
+  }
+}
+
+pub fn msg_user_parts(parts: Array[ContentPart]) -> ChatMessage {
+  ChatMessage {
+    role: "user",
+    content: Some(MessageContent::Parts(parts)),
+    name: None,
+    tool_call_id: None,
+    tool_calls: [],
+    refusal: None,
+  }
+}
+
+pub fn msg_assistant(text: string) -> ChatMessage {
+  ChatMessage {
+    role: "assistant",
+    content: Some(MessageContent::Text(text)),
+    name: None,
+    tool_call_id: None,
+    tool_calls: [],
+    refusal: None,
+  }
+}
+
+pub fn msg_tool(tool_call_id: string, content: string) -> ChatMessage {
+  ChatMessage {
+    role: "tool",
+    content: Some(MessageContent::Text(content)),
+    name: None,
+    tool_call_id: Some(tool_call_id),
+    tool_calls: [],
+    refusal: None,
+  }
+}
+
+pub fn chat_request(model: string, messages: Array[ChatMessage]) -> ChatRequest {
+  ChatRequest {
+    model: model,
+    messages: messages,
+    temperature: None,
+    top_p: None,
+    max_completion_tokens: None,
+    stop: [],
+    seed: None,
+    user: None,
+    tools: [],
+    tool_choice: None,
+    parallel_tool_calls: None,
+    response_format: None,
+  }
+}
+
+pub fn message_text(msg: ChatMessage) -> string {
+  match msg.content {
+    Some(c) => match c {
+      MessageContent::Text(s) => s,
+      MessageContent::Parts(parts) => {
+        let out = "";
+        for p in parts {
+          match p {
+            ContentPart::Text(t) => { out = out + t; },
+            ContentPart::ImageUrl { url: _, detail: _ } => {},
+          }
+        }
+        out
+      },
+    },
+    None => "",
+  }
+}
+
+pub fn tool_for[Args](name: string, description: string) -> ToolDef {
+  let root = strict_root_schema_for[Args]();
+  ToolDef {
+    name: name,
+    description: description,
+    parameters: root.1,
+    strict: true,
+  }
+}
+
+pub fn parse_tool_args[Args](tc: ToolCall) -> Result[Args, OpenAiError] {
+  let yv = match json_string_to_yaml_value(tc.arguments) {
+    Ok(v) => v,
+    Err(e) => {
+      return Err(client_error("InvalidToolArguments", `Failed to parse JSON arguments for tool '${tc.name}': ${e.message}`));
+    },
+  };
+  match yaml::from_yaml_value[Args](yv) {
+    Ok(parsed) => Ok(parsed),
+    Err(e) => Err(client_error("InvalidToolArguments", `Tool '${tc.name}' arguments mismatch at ${e.path}: ${e.message}`)),
+  }
+}
+
+// ============================================================================
+// Encoding & Decoding Helpers
+// ============================================================================
+
+fn encode_content_part(part: ContentPart) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  match part {
+    ContentPart::Text(t) => {
+      m.set("type", YamlValue::Str("text"));
+      m.set("text", YamlValue::Str(t));
+    },
+    ContentPart::ImageUrl { url, detail } => {
+      m.set("type", YamlValue::Str("image_url"));
+      let im = Map[string, YamlValue]();
+      im.set("url", YamlValue::Str(url));
+      match detail {
+        Some(d) => { im.set("detail", YamlValue::Str(d)); },
+        None => {},
+      }
+      m.set("image_url", YamlValue::Map(im));
+    },
+  }
+  YamlValue::Map(m)
+}
+
+fn encode_tool_call(tc: ToolCall) -> YamlValue {
+  let fm = Map[string, YamlValue]();
+  fm.set("name", YamlValue::Str(tc.name));
+  fm.set("arguments", YamlValue::Str(tc.arguments));
+  let m = Map[string, YamlValue]();
+  m.set("id", YamlValue::Str(tc.id));
+  m.set("type", YamlValue::Str("function"));
+  m.set("function", YamlValue::Map(fm));
+  YamlValue::Map(m)
+}
+
+fn encode_chat_message(msg: ChatMessage) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  m.set("role", YamlValue::Str(msg.role));
+  match msg.content {
+    Some(c) => match c {
+      MessageContent::Text(s) => { m.set("content", YamlValue::Str(s)); },
+      MessageContent::Parts(parts) => {
+        let out: Array[YamlValue] = [];
+        for p in parts { out.push(encode_content_part(p)); }
+        m.set("content", YamlValue::Seq(out));
+      },
+    },
+    None => {
+      if msg.tool_calls.len() > 0 {
+        m.set("content", YamlValue::Null);
+      }
+    },
+  }
+  match msg.name {
+    Some(n) => { m.set("name", YamlValue::Str(n)); },
+    None => {},
+  }
+  match msg.tool_call_id {
+    Some(id) => { m.set("tool_call_id", YamlValue::Str(id)); },
+    None => {},
+  }
+  if msg.tool_calls.len() > 0 {
+    let tcs: Array[YamlValue] = [];
+    for tc in msg.tool_calls { tcs.push(encode_tool_call(tc)); }
+    m.set("tool_calls", YamlValue::Seq(tcs));
+  }
+  YamlValue::Map(m)
+}
+
+fn encode_tool_def_chat(td: ToolDef) -> YamlValue {
+  let fm = Map[string, YamlValue]();
+  fm.set("name", YamlValue::Str(td.name));
+  fm.set("description", YamlValue::Str(td.description));
+  fm.set("parameters", td.parameters);
+  if td.strict {
+    fm.set("strict", YamlValue::Bool(true));
+  }
+  let m = Map[string, YamlValue]();
+  m.set("type", YamlValue::Str("function"));
+  m.set("function", YamlValue::Map(fm));
+  YamlValue::Map(m)
+}
+
+fn encode_tool_choice_chat(tc: ToolChoice) -> YamlValue {
+  match tc {
+    ToolChoice::Auto => YamlValue::Str("auto"),
+    ToolChoice::NoneChoice => YamlValue::Str("none"),
+    ToolChoice::Required => YamlValue::Str("required"),
+    ToolChoice::Function(name) => {
+      let fm = Map[string, YamlValue]();
+      fm.set("name", YamlValue::Str(name));
+      let m = Map[string, YamlValue]();
+      m.set("type", YamlValue::Str("function"));
+      m.set("function", YamlValue::Map(fm));
+      YamlValue::Map(m)
+    },
+  }
+}
+
+fn encode_response_format_chat(rf: ResponseFormat) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  match rf {
+    ResponseFormat::Text => {
+      m.set("type", YamlValue::Str("text"));
+    },
+    ResponseFormat::JsonObject => {
+      m.set("type", YamlValue::Str("json_object"));
+    },
+    ResponseFormat::JsonSchema { name, description, schema, strict } => {
+      m.set("type", YamlValue::Str("json_schema"));
+      let js = Map[string, YamlValue]();
+      js.set("name", YamlValue::Str(name));
+      match description {
+        Some(d) => { js.set("description", YamlValue::Str(d)); },
+        None => {},
+      }
+      js.set("schema", schema);
+      js.set("strict", YamlValue::Bool(strict));
+      m.set("json_schema", YamlValue::Map(js));
+    },
+  }
+  YamlValue::Map(m)
+}
+
+fn encode_chat_request(req: ChatRequest) -> YamlValue {
+  let m = Map[string, YamlValue]();
+  m.set("model", YamlValue::Str(req.model));
+  let msgs: Array[YamlValue] = [];
+  for msg in req.messages { msgs.push(encode_chat_message(msg)); }
+  m.set("messages", YamlValue::Seq(msgs));
+  match req.temperature { Some(v) => { m.set("temperature", YamlValue::Num(v)); }, None => {} }
+  match req.top_p { Some(v) => { m.set("top_p", YamlValue::Num(v)); }, None => {} }
+  match req.max_completion_tokens { Some(v) => { m.set("max_completion_tokens", YamlValue::Num(v)); }, None => {} }
+  if req.stop.len() > 0 {
+    let stops: Array[YamlValue] = [];
+    for s in req.stop { stops.push(YamlValue::Str(s)); }
+    m.set("stop", YamlValue::Seq(stops));
+  }
+  match req.seed { Some(v) => { m.set("seed", YamlValue::Num(v)); }, None => {} }
+  match req.user { Some(v) => { m.set("user", YamlValue::Str(v)); }, None => {} }
+  if req.tools.len() > 0 {
+    let ts: Array[YamlValue] = [];
+    for t in req.tools { ts.push(encode_tool_def_chat(t)); }
+    m.set("tools", YamlValue::Seq(ts));
+  }
+  match req.tool_choice { Some(tc) => { m.set("tool_choice", encode_tool_choice_chat(tc)); }, None => {} }
+  match req.parallel_tool_calls { Some(b) => { m.set("parallel_tool_calls", YamlValue::Bool(b)); }, None => {} }
+  match req.response_format { Some(rf) => { m.set("response_format", encode_response_format_chat(rf)); }, None => {} }
+  YamlValue::Map(m)
+}
+
+fn get_str_or(m: Map[string, YamlValue], key: string, fallback: string) -> string {
+  match m.get(key) {
+    Some(v) => match v { YamlValue::Str(s) => s, _ => fallback },
+    None => fallback,
+  }
+}
+
+fn get_opt_str(m: Map[string, YamlValue], key: string) -> Option[string] {
+  match m.get(key) {
+    Some(v) => match v { YamlValue::Str(s) => Some(s), _ => None },
+    None => None,
+  }
+}
+
+fn get_num_or(m: Map[string, YamlValue], key: string, fallback: number) -> number {
+  match m.get(key) {
+    Some(v) => match v { YamlValue::Num(n) => n, _ => fallback },
+    None => fallback,
+  }
+}
+
+pub fn decode_usage_opt(m: Map[string, YamlValue]) -> Option[TokenUsage] {
+  match m.get("usage") {
+    Some(uv) => match uv {
+      YamlValue::Map(um) => {
+        let p = get_num_or(um, "prompt_tokens", get_num_or(um, "input_tokens", 0));
+        let c = get_num_or(um, "completion_tokens", get_num_or(um, "output_tokens", 0));
+        let t = get_num_or(um, "total_tokens", p + c);
+        Some(TokenUsage { prompt_tokens: p, completion_tokens: c, total_tokens: t })
+      },
+      _ => None,
+    },
+    None => None,
+  }
+}
+
+fn decode_tool_calls(m: Map[string, YamlValue]) -> Array[ToolCall] {
+  let out: Array[ToolCall] = [];
+  match m.get("tool_calls") {
+    Some(tv) => match tv {
+      YamlValue::Seq(xs) => {
+        for item in xs {
+          match item {
+            YamlValue::Map(tm) => {
+              let id = get_str_or(tm, "id", "");
+              match tm.get("function") {
+                Some(fv) => match fv {
+                  YamlValue::Map(fm) => {
+                    out.push(ToolCall {
+                      id: id,
+                      name: get_str_or(fm, "name", ""),
+                      arguments: get_str_or(fm, "arguments", "{}"),
+                    });
+                  },
+                  _ => {},
+                },
+                None => {},
+              }
+            },
+            _ => {},
+          }
+        }
+      },
+      _ => {},
+    },
+    None => {},
+  }
+  out
+}
+
+fn decode_chat_response(val: YamlValue) -> Result[ChatResponse, OpenAiError] {
+  let m = match val {
+    YamlValue::Map(mp) => mp,
+    _ => return Err(client_error("InvalidResponse", "Expected JSON object for ChatCompletion response")),
+  };
+  let choices: Array[ChatChoice] = [];
+  match m.get("choices") {
+    Some(cv) => match cv {
+      YamlValue::Seq(xs) => {
+        for item in xs {
+          match item {
+            YamlValue::Map(cm) => {
+              let idx = get_num_or(cm, "index", choices.len());
+              let finish = get_opt_str(cm, "finish_reason");
+              let msg = match cm.get("message") {
+                Some(mv) => match mv {
+                  YamlValue::Map(mm) => {
+                    let content_opt: Option[MessageContent] = match get_opt_str(mm, "content") {
+                      Some(s) => Some(MessageContent::Text(s)),
+                      None => None,
+                    };
+                    ChatMessage {
+                      role: get_str_or(mm, "role", "assistant"),
+                      content: content_opt,
+                      name: get_opt_str(mm, "name"),
+                      tool_call_id: None,
+                      tool_calls: decode_tool_calls(mm),
+                      refusal: get_opt_str(mm, "refusal"),
+                    }
+                  },
+                  _ => msg_assistant(""),
+                },
+                None => msg_assistant(""),
+              };
+              choices.push(ChatChoice { index: idx, message: msg, finish_reason: finish });
+            },
+            _ => {},
+          }
+        }
+      },
+      _ => {},
+    },
+    None => {},
+  }
+  Ok(ChatResponse {
+    id: get_str_or(m, "id", ""),
+    model: get_str_or(m, "model", ""),
+    created: get_num_or(m, "created", 0),
+    choices: choices,
+    usage: decode_usage_opt(m),
+  })
+}
+
+// ============================================================================
+// Public Chat Completions API
+// ============================================================================
+
+pub fn chat_create(client: OpenAiClient, req: ChatRequest) -> Result[ChatResponse, OpenAiError] {
+  let payload = encode_chat_request(req);
+  let raw = request_json(client, "POST", "/chat/completions", Some(payload))?;
+  decode_chat_response(raw)
+}
+
+pub fn chat_text(client: OpenAiClient, model: string, prompt: string) -> Result[string, OpenAiError] {
+  let resp = chat_create(client, chat_request(model, [msg_user(prompt)]))?;
+  match resp.choices[0] {
+    Some(ch) => {
+      match ch.message.refusal {
+        Some(ref_msg) => Err(client_error("ModelRefusal", ref_msg)),
+        None => Ok(message_text(ch.message)),
+      }
+    },
+    None => Err(client_error("EmptyChoices", "OpenAI returned empty choices array")),
+  }
+}
+
+pub fn chat_as[T](client: OpenAiClient, req: ChatRequest, schema_name: string) -> Result[StructuredResult[T], OpenAiError] {
+  let root_info = strict_root_schema_for[T]();
+  let was_wrapped = root_info.0;
+  let strict_schema = root_info.1;
+
+  let next_req = ChatRequest {
+    model: req.model,
+    messages: req.messages,
+    temperature: req.temperature,
+    top_p: req.top_p,
+    max_completion_tokens: req.max_completion_tokens,
+    stop: req.stop,
+    seed: req.seed,
+    user: req.user,
+    tools: req.tools,
+    tool_choice: req.tool_choice,
+    parallel_tool_calls: req.parallel_tool_calls,
+    response_format: Some(ResponseFormat::JsonSchema {
+      name: schema_name,
+      description: None,
+      schema: strict_schema,
+      strict: true,
+    }),
+  };
+
+  let resp = chat_create(client, next_req)?;
+  let choice = match resp.choices[0] {
+    Some(c) => c,
+    None => return Err(client_error("EmptyChoices", "OpenAI returned empty choices array")),
+  };
+  match choice.message.refusal {
+    Some(ref_msg) => return Err(client_error("ModelRefusal", ref_msg)),
+    None => {},
+  }
+  let raw_text = message_text(choice.message);
+  let parsed_json = match json_string_to_yaml_value(raw_text) {
+    Ok(v) => v,
+    Err(e) => {
+      let is_truncated = match choice.finish_reason {
+        Some(fr) => fr == "length",
+        None => false,
+      };
+      if is_truncated {
+        return Err(client_error("OutputTruncated", `Structured output truncated (finish_reason=length): ${e.message}`));
+      }
+      return Err(client_error("InvalidStructuredOutput", `Failed to parse structured JSON output: ${e.message}`));
+    },
+  };
+  let target_val = if was_wrapped {
+    match parsed_json {
+      YamlValue::Map(m) => match m.get("value") {
+        Some(inner) => inner,
+        None => return Err(client_error("InvalidStructuredOutput", "Wrapped structured output missing 'value' field")),
+      },
+      _ => return Err(client_error("InvalidStructuredOutput", "Wrapped structured output must be a JSON object")),
+    }
+  } else {
+    parsed_json
+  };
+  let data = match yaml::from_yaml_value[T](target_val) {
+    Ok(v) => v,
+    Err(e) => return Err(client_error("SchemaValidationError", `Structured output failed type validation at ${e.path}: ${e.message}`)),
+  };
+  Ok(StructuredResult {
+    id: resp.id,
+    model: resp.model,
+    data: data,
+    raw_text: raw_text,
+    usage: resp.usage,
+  })
+}
+
+fn run_chat_tools_round(
+  client: OpenAiClient,
+  req: ChatRequest,
+  msgs: Array[ChatMessage],
+  round: number,
+  limit: number,
+  handler: (ToolCall) -> Result[string, string]
+) -> Result[ChatResponse, OpenAiError] {
+  if round >= limit {
+    return Err(client_error("MaxToolRoundsExceeded", `Tool calling loop did not complete within ${limit.to[string]()} round(s)`));
+  }
+  let cur_req = ChatRequest {
+    model: req.model,
+    messages: msgs,
+    temperature: req.temperature,
+    top_p: req.top_p,
+    max_completion_tokens: req.max_completion_tokens,
+    stop: req.stop,
+    seed: req.seed,
+    user: req.user,
+    tools: req.tools,
+    tool_choice: req.tool_choice,
+    parallel_tool_calls: req.parallel_tool_calls,
+    response_format: req.response_format,
+  };
+  let resp = chat_create(client, cur_req)?;
+  match resp.choices[0] {
+    Some(choice) => {
+      if choice.message.tool_calls.len() == 0 {
+        Ok(resp)
+      } else {
+        msgs.push(choice.message);
+        for tc in choice.message.tool_calls {
+          let tool_out = match handler(tc) {
+            Ok(s) => s,
+            Err(err_msg) => `{"error":${match json_stringify(err_msg) { Ok(q) => q, Err(_) => "\"tool error\"" }}}`,
+          };
+          msgs.push(msg_tool(tc.id, tool_out));
+        }
+        run_chat_tools_round(client, req, msgs, round + 1, limit, handler)
+      }
+    },
+    None => Ok(resp),
+  }
+}
+
+pub fn run_chat_tools(
+  client: OpenAiClient,
+  req: ChatRequest,
+  max_rounds: number,
+  handler: (ToolCall) -> Result[string, string]
+) -> Result[ChatResponse, OpenAiError] {
+  let limit = if max_rounds < 1 { 1 } else { max_rounds };
+  let msgs: Array[ChatMessage] = [];
+  for m in req.messages { msgs.push(m); }
+  run_chat_tools_round(client, req, msgs, 0, limit, handler)
+}

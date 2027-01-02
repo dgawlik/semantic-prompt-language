@@ -1,0 +1,136 @@
+module schema;
+
+import yaml::types::{YamlValue};
+import openapi;
+import openapi::model::{RefOr, AdditionalProperties, Schema};
+
+fn null_type_schema() -> YamlValue {
+  let m = Map[string, YamlValue]();
+  m.set("type", YamlValue::Str("null"));
+  YamlValue::Map(m)
+}
+
+fn convert_ref_or_strict(item: RefOr[Schema], depth: number) -> YamlValue {
+  match item {
+    RefOr::Ref(r) => {
+      let m = Map[string, YamlValue]();
+      m.set("$ref", YamlValue::Str(r));
+      YamlValue::Map(m)
+    },
+    RefOr::Inline(s) => to_openai_strict_schema_rec(s, depth + 1),
+  }
+}
+
+fn to_openai_strict_schema_rec(s: Schema, depth: number) -> YamlValue {
+  if depth > 32 {
+    let m = Map[string, YamlValue]();
+    return YamlValue::Map(m);
+  }
+
+  let m = Map[string, YamlValue]();
+  match s.schema_type {
+    Some(t) => { m.set("type", YamlValue::Str(t)); },
+    None => {},
+  }
+  match s.description {
+    Some(d) => { m.set("description", YamlValue::Str(d)); },
+    None => {},
+  }
+  match s.enum_vals {
+    Some(evs) => { m.set("enum", YamlValue::Seq(evs)); },
+    None => {},
+  }
+  match s.items {
+    Some(it) => { m.set("items", convert_ref_or_strict(it, depth)); },
+    None => {},
+  }
+  if s.properties.len() > 0 {
+    let props = Map[string, YamlValue]();
+    let req: Array[YamlValue] = [];
+    for entry in s.properties {
+      props.set(entry.0, convert_ref_or_strict(entry.1, depth));
+      // OpenAI strict mode requires EVERY property in `required` (Option fields become anyOf[..., null])
+      req.push(YamlValue::Str(entry.0));
+    }
+    m.set("properties", YamlValue::Map(props));
+    m.set("required", YamlValue::Seq(req));
+    m.set("additionalProperties", YamlValue::Bool(false));
+  } else {
+    match s.schema_type {
+      Some(t) => {
+        if t == "object" {
+          // Strict empty/map object
+          match s.additional_properties {
+            Some(ap) => match ap {
+              AdditionalProperties::Bool(b) => { m.set("additionalProperties", YamlValue::Bool(b)); },
+              AdditionalProperties::Schema(sc) => { m.set("additionalProperties", convert_ref_or_strict(sc, depth)); },
+            },
+            None => {
+              m.set("additionalProperties", YamlValue::Bool(false));
+            },
+          }
+        }
+      },
+      None => {},
+    }
+  }
+
+  if s.all_of.len() > 0 {
+    let xs: Array[YamlValue] = [];
+    for sub in s.all_of { xs.push(convert_ref_or_strict(sub, depth)); }
+    m.set("allOf", YamlValue::Seq(xs));
+  }
+  if s.one_of.len() > 0 {
+    // OpenAI strict Structured Outputs favors `anyOf` over `oneOf`
+    let xs: Array[YamlValue] = [];
+    for sub in s.one_of { xs.push(convert_ref_or_strict(sub, depth)); }
+    m.set("anyOf", YamlValue::Seq(xs));
+  }
+  if s.any_of.len() > 0 {
+    let xs: Array[YamlValue] = [];
+    for sub in s.any_of { xs.push(convert_ref_or_strict(sub, depth)); }
+    m.set("anyOf", YamlValue::Seq(xs));
+  }
+
+  let base_val = YamlValue::Map(m);
+  if s.nullable {
+    let wrap = Map[string, YamlValue]();
+    wrap.set("anyOf", YamlValue::Seq([base_val, null_type_schema()]));
+    return YamlValue::Map(wrap);
+  }
+  base_val
+}
+
+pub fn to_openai_strict_schema(s: Schema) -> YamlValue {
+  to_openai_strict_schema_rec(s, 0)
+}
+
+fn is_plain_strict_object_root(s: Schema) -> boolean {
+  if s.nullable {
+    return false;
+  }
+  match s.schema_type {
+    Some(t) => (t == "object") and (s.properties.len() > 0),
+    None => false,
+  }
+}
+
+// Returns `(was_wrapped, strict_root_json_schema)`.
+// If T is not a non-nullable struct/record object, wraps transparently in `{"value": T}`
+// to satisfy OpenAI's mandatory object-root Structured Outputs rule.
+pub fn strict_root_schema_for[T]() -> (boolean, YamlValue) {
+  let raw_schema = openapi::schema_of[T]();
+  let strict_val = to_openai_strict_schema(raw_schema);
+  if is_plain_strict_object_root(raw_schema) {
+    (false, strict_val)
+  } else {
+    let props = Map[string, YamlValue]();
+    props.set("value", strict_val);
+    let root = Map[string, YamlValue]();
+    root.set("type", YamlValue::Str("object"));
+    root.set("properties", YamlValue::Map(props));
+    root.set("required", YamlValue::Seq([YamlValue::Str("value")]));
+    root.set("additionalProperties", YamlValue::Bool(false));
+    (true, YamlValue::Map(root))
+  }
+}
