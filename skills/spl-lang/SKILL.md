@@ -847,3 +847,200 @@ Traps represent unrecoverable contract or arithmetic violations and cannot be ca
 | `UnmockedEffect` | Invoking an effect operation with no handler in current `__fx` (including unmocked test effects) |
 | `Panic` | Explicit `panic(msg)`, failing `assert`/`assert_eq`, or `range(..., 0)` with zero step |
 | `InternalInvariant` | Unreachable match fallback or invalid internal runtime dispatch |
+
+
+## Examples
+
+```spl
+pub fn sum_to(n: number) -> number {
+  let total = 0;
+  for i in range(1, n+1) {
+    total = total + i;
+  }
+  total
+}
+
+pub fn factorial_bigint(n: bigint) -> bigint {
+  let acc = 1n;
+  let cur = n;
+  loop {
+    if cur <= 1n {
+      break;
+    }
+    acc = acc * cur;
+    cur = cur - 1n;
+  }
+  acc
+}
+
+pub fn block_expression_demo(flag: boolean) -> string | Null {
+  let result = if flag {
+    12
+  } else {
+    13
+  };
+  `v${result.to_string()}`
+}
+
+pub fn safe_math_demo(a: number, b: number) -> number {
+  // Finite number arithmetic traps on / 0 or overflow; checked_* returns Option[number].
+  a.checked_div(b).unwrap_or(0)
+}
+
+pub struct User {
+  name: string,
+  score: number,
+}
+
+pub struct Bot {
+  name: string,
+  score: number,
+  model: string,
+}
+
+trait Printable {
+  fn print(self) -> string;
+}
+
+trait WithModel {
+  fn getModel(self) -> string;
+}
+
+trait PrintableWithModel: Printable + WithModel {
+   fn printWithModel(self) -> string;
+}
+
+fn format(e: {name: string, score: number, ..}) -> string {
+  `${e.name} [${e.score}]`
+}
+
+impl Printable for User {
+  fn print(self) -> string { format(self) }
+}
+
+impl Printable for Bot {
+  fn print(self) -> string { format(self) }
+}
+
+impl WithModel for Bot {
+  fn getModel(self) -> string {
+    self.model
+  }
+}
+
+impl PrintableWithModel for Bot {
+  fn printWithModel(self) -> string {
+    format(self) + "and the model is " + self.model
+  }
+}
+
+ let u1 = User { name: "Agda", score: 20 };
+  let b1 = Bot { name: "Terra", score: 30, model: "gpt-6" };
+
+  assert_eq(u1.print(), "Agda [20]");
+  assert_eq(b1.print(), "Terra [30]");
+
+// Nominal sum type with unit, tuple, and struct variants
+pub enum Shape {
+  Point,
+  Circle(number),
+  Rect { width: number, height: number },
+}
+
+// Isorecursive ADT (expression tree)
+pub enum Expr {
+  Lit(number),
+  Neg(Expr),
+  Add(Expr, Expr),
+  Mul(Expr, Expr),
+}
+
+pub fn area(s: Shape) -> number {
+  match s {
+    Shape::Point => 0,
+    Shape::Circle(r) => 3.14159 * (r * r),
+    Shape::Rect { width, height } => width * height,
+  }
+}
+
+pub fn eval_expr(e: Expr) -> number {
+  match e {
+    Expr::Lit(n) => n,
+    Expr::Neg(inner) => -eval_expr(inner),
+    Expr::Add(l, r) => eval_expr(l) + eval_expr(r),
+    Expr::Mul(l, r) => eval_expr(l) * eval_expr(r),
+  }
+}
+
+// Exhaustive match over structural union `number | string | Null`
+pub fn format_union(val: number | string | Null) -> string {
+  match val {
+    n: number if n > 100 => "large:" + n.to[string](),
+    n: number => "num:" + n.to[string](),
+    s: string => "str:" + s,
+    null => "empty",
+  }
+}
+
+// Or-patterns, tuple destructuring, and nominal distinction of Result[string, string]
+pub fn classify_digit(n: number) -> string {
+  match n {
+    0 => "zero",
+    1 | 3 | 5 | 7 | 9 => "odd-digit",
+    2 | 4 | 6 | 8 => "even-digit",
+    _ => "other",
+  }
+}
+
+pub fn swap_pair(pair: (number, string)) -> (string, number) {
+  match pair {
+    (n, s) => (s, n),
+  }
+}
+
+pub fn distinguish_same_payload(ok_flag: boolean) -> string {
+  let res: Result[string, string] = if ok_flag { Ok("payload") } else { Err("payload") };
+  match res {
+    Ok(v) => "OK:" + v,
+    Err(e) => "ERR:" + e,
+  }
+}
+
+pub fn main() -> number {
+  let tree = Expr::Mul(Expr::Add(Expr::Lit(2), Expr::Lit(5)), Expr::Lit(6));
+  eval_expr(tree)
+}
+
+test "ADTs, recursive evaluation, tuples, and exhaustive matching" {
+  assert_eq(area(Shape::Point), 0);
+  assert_eq(area(Shape::Rect { width: 4, height: 5 }), 20);
+  assert_eq(main(), 42);
+  assert_eq(eval_expr(Expr::Neg(Expr::Lit(9))), -9);
+  assert_eq(format_union(150), "large:150");
+  assert_eq(format_union(7), "num:7");
+  assert_eq(format_union("hi"), "str:hi");
+  assert_eq(format_union(null), "empty");
+  assert_eq(classify_digit(3), "odd-digit");
+  assert_eq(classify_digit(8), "even-digit");
+  assert_eq(classify_digit(42), "other");
+  let swapped = swap_pair((10, "ten"));
+  assert_eq(swapped.0, "ten");
+  assert_eq(swapped.1, 10);
+  assert_eq(distinguish_same_payload(true), "OK:payload");
+  assert_eq(distinguish_same_payload(false), "ERR:payload");
+}
+
+
+fn add_n(x: number, n: number) -> number {
+  x + n
+}
+
+fn triple(x: number) -> number {
+  x * 3
+}
+
+// Generic higher-order function (effect-polymorphic!)
+pub fn transform[A, B](items: Array[A], f: (A) -> B) -> Array[B] {
+  map(items, f)
+}
+```

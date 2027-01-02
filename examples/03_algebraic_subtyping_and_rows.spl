@@ -14,6 +14,42 @@ pub struct Bot {
   model: string,
 }
 
+trait Printable {
+  fn print(self) -> string;
+}
+
+trait WithModel {
+  fn getModel(self) -> string;
+}
+
+trait PrintableWithModel: Printable + WithModel {
+   fn printWithModel(self) -> string;
+}
+
+fn format(e: {name: string, score: number, ..}) -> string {
+  `${e.name} [${e.score}]`
+}
+
+impl Printable for User {
+  fn print(self) -> string { format(self) }
+}
+
+impl Printable for Bot {
+  fn print(self) -> string { format(self) }
+}
+
+impl WithModel for Bot {
+  fn getModel(self) -> string {
+    self.model
+  }
+}
+
+impl PrintableWithModel for Bot {
+  fn printWithModel(self) -> string {
+    format(self) + "and the model is " + self.model
+  }
+}
+
 // Top type `Object`: accepts primitives, structs, arrays, enums, functions uniformly.
 pub fn describe_any(x: Object) -> string {
   `${x.type_name()}: ${x.to_string()}`
@@ -64,6 +100,13 @@ pub fn main() -> string {
 test "subtyping, interfaces, and row polymorphism" {
   let u = User { name: "Ada", score: 10 };
   let b = Bot { name: "Luna", score: 20, model: "v6" };
+  
+  let u1 = User { name: "Agda", score: 20 };
+  let b1 = Bot { name: "Terra", score: 30, model: "gpt-6" };
+
+  assert_eq(u1.print(), "Agda [20]");
+  assert_eq(b1.print(), "Terra [30]");
+  
   assert_eq(read_label(u), "Ada");
   assert_eq(read_label(b), "Luna");
   assert_eq(read_label({ name: "Anon", extra: 1 }), "Anon");
