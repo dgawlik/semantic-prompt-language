@@ -178,6 +178,8 @@ export class WasmProgramPlan {
         name,
         module: checked.moduleName,
         fields: [],
+        isReadonly: s.isReadonly || undefined,
+        invariantFnName: s.invariants && s.invariants.length > 0 ? `__inv_${name}` : undefined,
       });
       const layout: StructLayout = { name, descId: id, fields: [], typeIdx: -1 };
       this.structLayouts.set(name, layout);
@@ -220,6 +222,7 @@ export class WasmProgramPlan {
       const layout = this.structLayouts.get(name)!;
       const spec = this.descriptors[layout.descId];
       spec.fields = [];
+      const invFields = checked.structInvariantFields.get(name);
       const tpSet = new Set(s.typeParams.map((tp) => tp.name));
       s.fields.forEach((f, idx) => {
         const fieldId = this.internField(f.name);
@@ -232,7 +235,7 @@ export class WasmProgramPlan {
           scalarKind,
           descId,
         });
-        spec.fields!.push({ name: f.name, fieldId, descId, mutable: true });
+        spec.fields!.push({ name: f.name, fieldId, descId, mutable: !s.isReadonly && !invFields?.has(f.name) });
       });
     }
 
@@ -396,6 +399,15 @@ export class WasmProgramPlan {
           elemDescId: elemId,
         }));
       }
+      case "readonly_array": {
+        const elemId = this.descIdForTy(r.elem, typeParams);
+        return this.getOrCreateDesc(`roarr:${elemId}`, () => ({
+          kind: "readonly_array",
+          name: `ReadonlyArray[${this.descriptors[elemId]?.name ?? "Object"}]`,
+          elemDescId: elemId,
+          isReadonly: true,
+        }));
+      }
       case "tuple": {
         const elemIds = r.elems.map((e) => this.descIdForTy(e, typeParams));
         return this.getOrCreateDesc(`tup:${elemIds.join(",")}`, () => ({
@@ -507,6 +519,15 @@ export class WasmProgramPlan {
           kind: "array",
           name: `Array[${this.descriptors[elemId]?.name ?? "Object"}]`,
           elemDescId: elemId,
+        }));
+      }
+      case "t_readonly_array": {
+        const elemId = this.descIdForTypeAst(t.elem, typeParams);
+        return this.getOrCreateDesc(`roarr:${elemId}`, () => ({
+          kind: "readonly_array",
+          name: `ReadonlyArray[${this.descriptors[elemId]?.name ?? "Object"}]`,
+          elemDescId: elemId,
+          isReadonly: true,
         }));
       }
       case "t_tuple": {
@@ -768,8 +789,11 @@ export class WasmProgramPlan {
       case "tuple_lit":
         return expr.elems.some((e) => this.isAsyncExpr(e));
       case "record_lit":
-      case "struct_lit":
         return expr.fields.some((f) => this.isAsyncExpr(f.value));
+      case "struct_lit":
+        return Boolean(expr.base && this.isAsyncExpr(expr.base)) || expr.fields.some((f) => this.isAsyncExpr(f.value));
+      case "quantifier":
+        return this.isAsyncExpr(expr.domain) || this.isAsyncExpr(expr.body);
       case "template_str":
         return expr.parts.some((p) => p.kind === "expr" && this.isAsyncExpr(p.expr));
       case "field":
@@ -931,8 +955,14 @@ function blockUsesFx(block: BlockExpr, checked: CheckedProgram): boolean {
         e.elems.forEach(visitExpr);
         return;
       case "record_lit":
-      case "struct_lit":
         e.fields.forEach((f) => visitExpr(f.value));
+        return;
+      case "struct_lit":
+        if (e.base) visitExpr(e.base);
+        e.fields.forEach((f) => visitExpr(f.value));
+        return;
+      case "quantifier":
+        uses = true; // uses toIter(__fx)
         return;
       case "field":
         visitExpr(e.object);
@@ -1095,8 +1125,15 @@ export function analyzeCapturedMutableVars(paramNames: string[], body: BlockExpr
         expr.elems.forEach((e) => walk(e, inLambda, lambdaLocals));
         return;
       case "record_lit":
-      case "struct_lit":
         expr.fields.forEach((f) => walk(f.value, inLambda, lambdaLocals));
+        return;
+      case "struct_lit":
+        if (expr.base) walk(expr.base, inLambda, lambdaLocals);
+        expr.fields.forEach((f) => walk(f.value, inLambda, lambdaLocals));
+        return;
+      case "quantifier":
+        walk(expr.domain, inLambda, lambdaLocals);
+        walk(expr.body, inLambda, lambdaLocals);
         return;
       case "template_str":
         for (const p of expr.parts) if (p.kind === "expr") walk(p.expr, inLambda, lambdaLocals);

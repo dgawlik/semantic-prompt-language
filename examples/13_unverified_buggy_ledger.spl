@@ -1,0 +1,106 @@
+// Example 13: Buggy Ledger Application (INTENTIONALLY FAILS `spl verify`!)
+// This program typechecks, compiles, and passes naive happy-path unit tests,
+// yet `spl verify` catches 4 real soundness/correctness bugs with counterexamples:
+//   1. `transfer_buggy`: missing `!ref_eq(from, to)` -> self-transfer aliasing bug
+//   2. `split_payout_unchecked`: missing `recipients != 0n` -> division-by-zero trap
+//   3. `sneaky_fee`: mutates `treasury` outside its `modifies from` frame
+//   4. `float_pennies_match`: IEEE-754 QF_FP proves `(0.1 + 0.2) == 0.3` is FALSE
+//
+// Run:
+//   spl verify examples/13_unverified_buggy_ledger.spl --emit-test
+
+module unverified_buggy_ledger;
+
+pub struct Account {
+  id: string,
+  balance: bigint,
+  invariant self.balance >= 0n,
+}
+
+impl Account {
+  pub fn debit(self, amt: bigint) -> Null
+    requires (amt > 0n) and (self.balance >= amt)
+    modifies self
+    ensures self.balance == (old(self.balance) - amt)
+  {
+    self.balance = self.balance - amt;
+    null
+  }
+
+  pub fn credit(self, amt: bigint) -> Null
+    requires amt > 0n
+    modifies self
+    ensures self.balance == (old(self.balance) + amt)
+  {
+    self.balance = self.balance + amt;
+    null
+  }
+}
+
+// BUG 1: Missing `requires !ref_eq(from, to)`!
+// If `from` and `to` alias the same Account, debit then credit leaves `balance` unchanged,
+// violating `from.balance == old(from.balance) - amt`!
+pub fn transfer_buggy(from: Account, to: Account, amt: bigint) -> Null
+  requires (amt > 0n) and (from.balance >= amt)
+  modifies from, to
+  ensures from.balance == (old(from.balance) - amt)
+  ensures to.balance == (old(to.balance) + amt)
+{
+  from.debit(amt);
+  to.credit(amt);
+  null
+}
+
+// BUG 2: Missing `requires recipients != 0n`!
+// `spl verify` catches `E_VERIFY_DIV_BY_ZERO` with counterexample `recipients = 0n`.
+pub fn split_payout_unchecked(total: bigint, recipients: bigint) -> bigint
+  ensures true
+{
+  total / recipients
+}
+
+// BUG 3: Frame violation (`E_VERIFY_MODIFIES`)!
+// Declares `modifies from` only, yet secretly credits `treasury`.
+pub fn sneaky_fee(from: Account, treasury: Account, fee: bigint) -> Null
+  requires (fee > 0n) and (from.balance >= fee) and (!ref_eq(from, treasury))
+  modifies from
+  ensures from.balance == (old(from.balance) - fee)
+{
+  from.debit(fee);
+  treasury.credit(fee);
+  null
+}
+
+// BUG 4: IEEE-754 floating-point rounding (`QF_FP`)!
+// Naive intuition assumes `0.1 + 0.2 == 0.3`, which `spl verify` refutes bit-precisely.
+pub fn float_pennies_match() -> boolean
+  ensures result == true
+{
+  (0.1 + 0.2) == 0.3
+}
+
+pub fn main() -> string {
+  // Happy-path inputs hide Bugs 1–3 at runtime!
+  let alice = Account { id: "alice", balance: 100n };
+  let bob = Account { id: "bob", balance: 20n };
+  let treasury = Account { id: "treasury", balance: 500n };
+
+  transfer_buggy(alice, bob, 25n);
+  let share = split_payout_unchecked(100n, 4n);
+  sneaky_fee(alice, treasury, 5n);
+  `alice=${alice.balance}, bob=${bob.balance}, treasury=${treasury.balance}, share=${share}`
+}
+
+test "happy-path unit tests pass even though formal verification catches 4 real bugs" {
+  let alice = Account { id: "alice", balance: 100n };
+  let bob = Account { id: "bob", balance: 20n };
+  let treasury = Account { id: "treasury", balance: 500n };
+
+  transfer_buggy(alice, bob, 25n);
+  assert_eq(alice.balance, 75n);
+  assert_eq(bob.balance, 45n);
+  assert_eq(split_payout_unchecked(100n, 4n), 25n);
+  sneaky_fee(alice, treasury, 5n);
+  assert_eq(treasury.balance, 505n);
+  assert_eq(float_pennies_match(), false);
+}

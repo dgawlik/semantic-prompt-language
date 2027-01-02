@@ -138,14 +138,17 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
         return isAsyncExpr(expr.left, polyParamNames) || isAsyncExpr(expr.right, polyParamNames);
       case "try_prop":
         return isAsyncExpr(expr.expr, polyParamNames);
+      case "quantifier":
+        return isAsyncExpr(expr.domain, polyParamNames) || isAsyncExpr(expr.body, polyParamNames);
       case "return_expr":
         return Boolean(expr.value && isAsyncExpr(expr.value, polyParamNames));
       case "array_lit":
       case "tuple_lit":
         return expr.elems.some((e) => isAsyncExpr(e, polyParamNames));
       case "record_lit":
-      case "struct_lit":
         return expr.fields.some((f) => isAsyncExpr(f.value, polyParamNames));
+      case "struct_lit":
+        return Boolean(expr.base && isAsyncExpr(expr.base, polyParamNames)) || expr.fields.some((f) => isAsyncExpr(f.value, polyParamNames));
       case "field":
         return isAsyncExpr(expr.object, polyParamNames);
       case "index":
@@ -213,6 +216,8 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
         }
       case "t_array":
         return `__rt.makeArrayDesc(${emitTypeAstDesc(ast.elem, typeParamNames)})`;
+      case "t_readonly_array":
+        return `__rt.makeReadonlyArrayDesc(${emitTypeAstDesc(ast.elem, typeParamNames)})`;
       case "t_tuple":
         return `__rt.makeTupleDesc([${ast.elems.map((e) => emitTypeAstDesc(e, typeParamNames)).join(", ")}])`;
       case "t_union":
@@ -265,6 +270,8 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
         return "__rt.DESC_JS_VALUE";
       case "array":
         return `__rt.makeArrayDesc(${emitTyDesc(r.elem, typeParamNames)})`;
+      case "readonly_array":
+        return `__rt.makeReadonlyArrayDesc(${emitTyDesc(r.elem, typeParamNames)})`;
       case "tuple":
         return `__rt.makeTupleDesc([${r.elems.map((e) => emitTyDesc(e, typeParamNames)).join(", ")}])`;
       case "union":
@@ -320,15 +327,32 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
     );
   }
 
+  const deferredStructFinalize: Array<() => void> = [];
   for (const s of checked.structs.values()) {
+    const invFields = checked.structInvariantFields.get(s.name);
     const fieldsJs = s.fields
-      .map((f) => `{ name: ${JSON.stringify(f.name)}, type: ${emitTypeAstDesc(f.type)}, mutable: true }`)
+      .map(
+        (f) =>
+          `{ name: ${JSON.stringify(f.name)}, type: ${emitTypeAstDesc(f.type)}, mutable: ${!s.isReadonly && !invFields?.has(f.name)} }`
+      )
       .join(", ");
-    lines.push(`__rt.finalizeStructDesc(__DESC_${s.name}, [${fieldsJs}]);`);
+    deferredStructFinalize.push(() => {
+      const invFn =
+        s.invariants && s.invariants.length > 0
+          ? `(self) => (${s.invariants
+              .map((inv) => emitExpr(inv.expr, { asyncMode: false, polyParamNames: new Set(), typeParamNames: new Set() }))
+              .join(" && ")})`
+          : "undefined";
+      const optsJs =
+        s.isReadonly || (s.invariants && s.invariants.length > 0)
+          ? `, [], { isReadonly: ${Boolean(s.isReadonly)}, invariantCheck: ${invFn} }`
+          : "";
+      lines.push(`__rt.finalizeStructDesc(__DESC_${s.name}, [${fieldsJs}]${optsJs});`);
+    });
     if (s.isPub) {
       dtsLines.push(
         `export interface ${s.name}${s.typeParams.length ? `<${s.typeParams.map((tp) => tp.name).join(", ")}>` : ""} { ${s.fields
-          .map((f) => `${f.name}: ${typeAstToTs(f.type)};`)
+          .map((f) => `${s.isReadonly ? "readonly " : ""}${f.name}: ${typeAstToTs(f.type)};`)
           .join(" ")} }`
       );
     }
@@ -407,6 +431,13 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
         return "break;";
       case "continue_expr":
         return "continue;";
+      case "quantifier": {
+        const domJs = emitExpr(expr.domain, ectx);
+        const bodyJs = emitExpr(expr.body, ectx);
+        const helper = expr.quant === "forall" ? "__rt.splForall" : "__rt.splExists";
+        return `${helper}(${domJs}, (${expr.binding}) => (${bodyJs}))`;
+      }
+
       case "return_expr":
         return `throw new __rt.SplEarlyReturn(${expr.value ? emitExpr(expr.value, ectx) : "null"});`;
       case "if_expr": {
@@ -602,6 +633,9 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
         if (expr.variant) {
           return `__rt.splEnumStruct(__DESC_${expr.name}, ${JSON.stringify(expr.name)}, ${JSON.stringify(expr.variant)}, ${obj})`;
         }
+        if (expr.base) {
+          return `__rt.splStructUpdate(__DESC_${expr.name}, ${emitExpr(expr.base, ectx)}, ${obj})`;
+        }
         return `__rt.splStruct(__DESC_${expr.name}, ${obj})`;
       }
 
@@ -692,7 +726,22 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
 
         if (mc?.kind === "effect") {
           const effCall = `__rt.splRequireEffect(__fx, ${JSON.stringify(mc.effectName)}).${mc.targetName}(${args.join(", ")})`;
-          return mc.isAsyncEffect ? `(await ${effCall})` : effCall;
+          const rawRes = mc.isAsyncEffect ? `(await ${effCall})` : effCall;
+          const effDecl = mc.effectName ? checked.effects.get(mc.effectName)?.decl : undefined;
+          const sig = effDecl?.methods.find((m) => m.name === mc.targetName);
+          if (sig?.contracts && sig.contracts.ensures.length > 0) {
+            const pNames = sig.params.map((p) => p.name);
+            const checks = sig.contracts.ensures
+              .map((en) => {
+                const bName = en.binder ?? "result";
+                return `(((${bName}) => (${emitExpr(en.expr, { asyncMode: false, polyParamNames: new Set(), typeParamNames: ectx.typeParamNames })}))(__ev))`;
+              })
+              .join(" && ");
+            const paramBinds = pNames.map((pn, i) => `const ${pn} = ${args[i]};`).join(" ");
+            const body = `${paramBinds} return __rt.splCheckEffectEnsures(${rawRes}, (__ev) => (${checks}), ${JSON.stringify(`${mc.effectName}.${mc.targetName}`)});`;
+            return mc.isAsyncEffect ? `(await (async () => { ${body} })())` : `((() => { ${body} })())`;
+          }
+          return rawRes;
         }
 
         const obj = emitExpr(expr.object, ectx);
@@ -753,6 +802,7 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
           if (name === "JsRef") return `new __rt.JsRef(${args[0]})`;
           if (name === "panic") return `__rt.splPanic(${args[0]})`;
           if (name === "assert") return `__rt.splAssert(${args.join(", ")})`;
+          if (name === "assume") return `__rt.splAssume(${args.join(", ")})`;
           if (name === "assert_eq") return `__rt.splAssertEq(${args.join(", ")})`;
           if (name === "len") return `${args[0]}.length`;
           if (name === "json_parse") return `__rt.stdJson.parse(${args[0]})`;
@@ -794,10 +844,20 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
           const ext = checked.externs.get(name);
           if (ext) {
             const retDesc = emitTypeAstDesc(ext.retType, ectx.typeParamNames);
-            if (ext.isAsync) {
-              return `(await __rt.splCallJsAsync(${retDesc}, __rt.splRequireEffect(__fx, "ffi_async")[${JSON.stringify(ext.jsName)}], [${args.join(", ")}]))`;
+            let ensArg = "";
+            if (ext.contracts && ext.contracts.ensures.length > 0) {
+              const checks = ext.contracts.ensures
+                .map((en) => {
+                  const bName = en.binder ?? "result";
+                  return `(((${bName}) => (${emitExpr(en.expr, { asyncMode: false, polyParamNames: new Set(), typeParamNames: ectx.typeParamNames })}))(__ev))`;
+                })
+                .join(" && ");
+              ensArg = `, (__ev) => (${checks})`;
             }
-            return `__rt.splCallJs(${retDesc}, __rt.splRequireEffect(__fx, "ffi")[${JSON.stringify(ext.jsName)}], [${args.join(", ")}])`;
+            if (ext.isAsync) {
+              return `(await __rt.splCallJsAsync(${retDesc}, __rt.splRequireEffect(__fx, "ffi_async")[${JSON.stringify(ext.jsName)}], [${args.join(", ")}]${ensArg}))`;
+            }
+            return `__rt.splCallJs(${retDesc}, __rt.splRequireEffect(__fx, "ffi")[${JSON.stringify(ext.jsName)}], [${args.join(", ")}]${ensArg})`;
           }
 
           const fnInfo = checked.functions.get(name);
@@ -883,6 +943,13 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
         const body = emitBlockBody(expr.body, ectx, false);
         const code = `const ${nextVar} = __getIter(${iter}, __fx);\nwhile (true) {\nconst ${stepVar} = ${nextVar}();\nif (!__rt.isEnumTag(${stepVar}, "Option", "Some")) break;\nlet ${expr.binding} = ${stepVar}._values[0];\n${body}\n}\nreturn null;`;
         return asyncFor ? `(await (async () => {\n${code}\n})())` : `((() => {\n${code}\n})())`;
+      }
+
+      case "quantifier": {
+        const domJs = emitExpr(expr.domain, ectx);
+        const bodyJs = emitExpr(expr.body, ectx);
+        const helper = expr.quant === "forall" ? "__rt.splForall" : "__rt.splExists";
+        return `${helper}(${domJs}, (${expr.binding}) => (${bodyJs}))`;
       }
 
       case "return_expr":
@@ -995,6 +1062,12 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
         return `__rt.splIndexGet(${obj}, ${args[0]})`;
       case "arr.set":
         return `__rt.splIndexSet(${obj}, ${args[0]}, ${args[1]})`;
+      case "arr.freeze":
+        return `__rt.splArrayFreeze(${obj})`;
+      case "roarr.len":
+        return `${obj}.length`;
+      case "roarr.get":
+        return `__rt.splIndexGet(${obj}, ${args[0]})`;
       case "range.len":
         return `${obj}.len()`;
       case "iter.iter":
@@ -1062,6 +1135,9 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
         return `${obj}.${id}(${args.join(", ")})`;
     }
   };
+
+  // --- Emit Deferred Struct Descriptors (after emitExpr is initialized) ---
+  for (const run of deferredStructFinalize) run();
 
   // --- Emit Inherent & Trait Impl Methods ---
 
@@ -1143,17 +1219,23 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
       lines.push(`async function __spl_${info.name}$async(${sigParams}) {\n${asyncBody}\n}`);
     }
 
-    // Exported pub fn wrapped with FFI boundary validation (§8.1)
+    // Exported pub fn wrapped with FFI boundary validation (§8.1) + runtime `requires` check (VERIFICATION_SPEC §9.3)
     if (info.isPub) {
       exportedNames.push(info.name);
       const paramDescs = info.params.map((p) => emitTyDesc(p.type)).join(", ");
+      const reqCheck =
+        fn.contracts && fn.contracts.requires.length > 0
+          ? `, (${paramNames.join(", ")}) => (${fn.contracts.requires
+              .map((r) => emitExpr(r.expr, { asyncMode: false, polyParamNames: new Set(), typeParamNames }))
+              .join(" && ")})`
+          : "";
       lines.push(
-        `const ${info.name} = __rt.splExportWrap(${JSON.stringify(info.name)}, [${paramDescs}], ${info.isAsync}, (...__args) => __spl_${info.name}(...__args, typeof __defaultFx !== "undefined" ? __defaultFx : __rt.createDefaultFx()));`
+        `const ${info.name} = __rt.splExportWrap(${JSON.stringify(info.name)}, [${paramDescs}], ${info.isAsync}, (...__args) => __spl_${info.name}(...__args, typeof __defaultFx !== "undefined" ? __defaultFx : __rt.createDefaultFx())${reqCheck});`
       );
       if (info.isEffectPolymorphic && !info.isAsync) {
         exportedNames.push(`${info.name}$async`);
         lines.push(
-          `const ${info.name}$async = __rt.splExportWrap(${JSON.stringify(`${info.name}$async`)}, [${paramDescs}], true, (...__args) => __spl_${info.name}$async(...__args, typeof __defaultFx !== "undefined" ? __defaultFx : __rt.createDefaultFx()));`
+          `const ${info.name}$async = __rt.splExportWrap(${JSON.stringify(`${info.name}$async`)}, [${paramDescs}], true, (...__args) => __spl_${info.name}$async(...__args, typeof __defaultFx !== "undefined" ? __defaultFx : __rt.createDefaultFx())${reqCheck});`
         );
       }
 
@@ -1228,6 +1310,8 @@ function typeAstToTs(ast: TypeAst): string {
       }
     case "t_array":
       return `Array<${typeAstToTs(ast.elem)}>`;
+    case "t_readonly_array":
+      return `ReadonlyArray<${typeAstToTs(ast.elem)}>`;
     case "t_tuple":
       return `[${ast.elems.map(typeAstToTs).join(", ")}]`;
     case "t_union":
@@ -1269,6 +1353,8 @@ function tyToTs(ty: Ty, checked: CheckedProgram): string {
       return r.name === "Numeric" ? "number | bigint" : "unknown";
     case "array":
       return `Array<${tyToTs(r.elem, checked)}>`;
+    case "readonly_array":
+      return `ReadonlyArray<${tyToTs(r.elem, checked)}>`;
     case "tuple":
       return `[${r.elems.map((e) => tyToTs(e, checked)).join(", ")}]`;
     case "union":

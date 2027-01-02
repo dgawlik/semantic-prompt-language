@@ -48,7 +48,10 @@ type_param      = IDENT , [ ":" , type_ref , { "+" , type_ref } ] ;
 type_ref        = IDENT , [ type_arg_list ] ;
 type_arg_list   = "[" , [ type_expr , { "," , type_expr } , [ "," ] ] , "]" ;
 
-struct_decl     = "struct" , IDENT , [ type_param_list ] , struct_fields ;
+struct_decl     = [ "readonly" ] , "struct" , IDENT , [ type_param_list ] ,
+                  "{" , [ struct_member , { "," , struct_member } , [ "," ] ] , "}" ;
+struct_member   = IDENT , ":" , type_expr
+                | "invariant" , expr ; (* contextual: lookahead != ':' *)
 struct_fields   = "{" , [ struct_field , { "," , struct_field } , [ "," ] ] , "}" ;
 struct_field    = IDENT , ":" , type_expr ;
 
@@ -65,7 +68,7 @@ trait_decl      = "trait" , IDENT , [ type_param_list ] ,
 assoc_type_decl = "type" , IDENT , ";" ;
 
 trait_method_sig = "fn" , IDENT , [ type_param_list ] ,
-                   typed_param_list_with_self , return_sig_required , ";" ;
+                   typed_param_list_with_self , return_sig_required , { fn_contract } , ";" ;
 
 impl_decl       = "impl" , [ type_param_list ] ,
                   [ type_ref , "for" ] , type_expr ,
@@ -75,18 +78,26 @@ assoc_type_bind = "type" , IDENT , "=" , type_expr , ";" ;
 
 effect_decl     = [ "async" ] , "effect" , IDENT , "{" , { effect_method_sig } , "}" ;
 effect_method_sig = "fn" , IDENT , [ type_param_list ] ,
-                    typed_param_list , return_sig_required , ";" ;
+                    typed_param_list , return_sig_required , { fn_contract } , ";" ;
 
 type_alias_decl = "type" , IDENT , [ type_param_list ] , "=" , type_expr , ";" ;
 
 extern_fn_decl  = [ "async" ] , "extern" , [ "async" ] , "fn" , IDENT ,
-                  typed_param_list , "->" , type_expr , [ "=" , STRING ] , ";" ;
+                  typed_param_list , "->" , type_expr , [ "=" , STRING ] , { fn_contract } , ";" ;
 
 fn_decl         = "fn" , IDENT , [ type_param_list ] ,
-                  param_list , [ return_sig ] , block_expr ;
+                  param_list , [ return_sig ] , { fn_contract } , block_expr ;
 
 method_fn_decl  = "fn" , IDENT , [ type_param_list ] ,
-                  param_list_with_self , [ return_sig ] , block_expr ;
+                  param_list_with_self , [ return_sig ] , { fn_contract } , block_expr ;
+
+fn_contract     = "requires" , expr
+                | "ensures" , [ "(" , IDENT , ")" , "=>" ] , expr
+                | "modifies" , expr , { "," , expr }
+                | "decreases" , expr , { "," , expr } ;
+
+loop_contract   = "invariant" , expr
+                | "decreases" , expr , { "," , expr } ;
 
 test_decl       = "test" , STRING , block_expr ;
 
@@ -116,6 +127,7 @@ inter_type      = primary_type , { "&" , primary_type } ;
 
 primary_type    = prim_type
                 | "Array" , "[" , type_expr , "]"
+                | "ReadonlyArray" , "[" , type_expr , "]"
                 | named_type
                 | record_type
                 | fn_or_tuple_or_paren_type ;
@@ -176,15 +188,17 @@ expr            = return_expr
                 | while_expr
                 | for_expr
                 | with_effects_expr
+                | quantifier_expr
                 | lambda_expr
                 | flat_binary_or_pipe_expr ;
 
 return_expr     = "return" , [ expr ] ;
 break_expr      = "break" ;
 continue_expr   = "continue" ;
-loop_expr       = "loop" , block_expr ;
-while_expr      = "while" , expr , block_expr ;
-for_expr        = "for" , IDENT , "in" , expr , block_expr ;
+loop_expr       = "loop" , { loop_contract } , block_expr ;
+while_expr      = "while" , expr , { loop_contract } , block_expr ;
+for_expr        = "for" , IDENT , "in" , expr , { loop_contract } , block_expr ;
+quantifier_expr = ( "forall" | "exists" ) , IDENT , "in" , expr , "=>" , expr ;
 
 with_effects_expr = "with_effects" , "{" ,
                     [ effect_handler_entry , { "," , effect_handler_entry } , [ "," ] ] ,

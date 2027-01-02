@@ -58,6 +58,7 @@ export interface WasmDescSpec {
     | "object"
     | "never"
     | "array"
+    | "readonly_array"
     | "tuple"
     | "record"
     | "struct"
@@ -73,6 +74,8 @@ export interface WasmDescSpec {
     | "jsvalue";
   name: string;
   module?: string;
+  isReadonly?: boolean;
+  invariantFnName?: string;
   elemDescId?: number;
   elemDescIds?: number[];
   memberDescIds?: number[];
@@ -100,6 +103,7 @@ export interface WasmExportSpec {
   paramKinds: WasmScalarKind[];
   retKind: WasmScalarKind;
   reifiedTypeParamCount?: number;
+  requiresFnName?: string;
 }
 
 export interface WasmTestSpec {
@@ -118,7 +122,8 @@ export interface WasmModuleMeta {
   exports: WasmExportSpec[];
   internalFns: WasmExportSpec[];
   tests: WasmTestSpec[];
-  externFns: Array<{ name: string; jsName: string; isAsync: boolean; retDescId: number }>;
+  externFns: Array<{ name: string; jsName: string; isAsync: boolean; retDescId: number; ensuresFnName?: string }>;
+  effectEnsures?: Record<string, string>;
 }
 
 export interface WasmRawIntrinsics {
@@ -232,6 +237,11 @@ function buildDescriptors(
       map.set(id, d);
       return d;
     }
+    if (spec.kind === "readonly_array") {
+      const d = rt.makeReadonlyArrayDesc(resolveDesc(spec.elemDescId));
+      map.set(id, d);
+      return d;
+    }
     if (spec.kind === "tuple") {
       const d = rt.makeTupleDesc((spec.elemDescIds ?? []).map((e) => resolveDesc(e)));
       map.set(id, d);
@@ -286,7 +296,15 @@ function buildDescriptors(
         type: resolveDesc(f.descId),
         mutable: f.mutable,
       }));
-      rt.finalizeStructDesc(pending, fields);
+      const invariantCheck = spec.invariantFnName
+        ? (selfObj: unknown): boolean => {
+            const exportsRec = getIntrinsics() as unknown as Record<string, unknown>;
+            const invFn = exportsRec[spec.invariantFnName!] as ((v: unknown) => number) | undefined;
+            if (!invFn) return true;
+            return invFn(jsToWasm(selfObj, spec.id)) !== 0;
+          }
+        : undefined;
+      rt.finalizeStructDesc(pending, fields, [], { isReadonly: spec.isReadonly, invariantCheck });
     } else if (spec.kind === "enum") {
       const pending = map.get(spec.id)!;
       const variants = (spec.variants ?? []).map((v) => ({
@@ -368,13 +386,15 @@ export async function instantiateSplWasm(
         const descId = intr.__w_obj_desc(val);
         const desc = descriptorsMap.get(descId) ?? rt.makeArrayDesc(rt.DESC_OBJECT);
         const elemDesc = desc.elem ?? rt.DESC_OBJECT;
-        const out = rt.splArray<unknown>(elemDesc, []);
+        const isRo = desc.kind === "ReadonlyArray";
+        const out: unknown[] = [];
+        rt.attachMeta(out, isRo ? rt.makeReadonlyArrayDesc(elemDesc) : rt.makeArrayDesc(elemDesc));
         seen.set(keyObj, out);
         const len = intr.__w_arr_len(val);
         for (let i = 0; i < len; i++) {
           out.push(wasmToJs(intr.__w_arr_get(val, i), seen));
         }
-        return out;
+        return isRo ? Object.freeze(out) : out;
       }
       case TAG_TUPLE: {
         const keyObj = val as object;
@@ -406,15 +426,15 @@ export async function instantiateSplWasm(
         const descId = intr.__w_struct_desc(val);
         const spec = descSpecById.get(descId);
         const desc = descriptorsMap.get(descId) ?? rt.DESC_OBJECT;
-        const fieldsObj: Record<string, unknown> = {};
-        const st = rt.splStruct(desc, fieldsObj);
+        const st: Record<string, unknown> = {};
+        rt.attachMeta(st, desc);
         seen.set(keyObj, st);
         if (spec?.fields) {
           for (const f of spec.fields) {
             st[f.name] = wasmToJs(intr.__w_get_field(val, f.fieldId), seen);
           }
         }
-        return st;
+        return desc.isReadonly ? Object.freeze(st) : st;
       }
       case TAG_ENUM: {
         const descId = intr.__w_enum_desc(val);
@@ -1088,7 +1108,15 @@ export async function instantiateSplWasm(
           throw new rt.SplTrap("UnmockedEffect", `Effect method '${effName}.${methodName}' is not provided`);
         }
         const jArgs = wasmToJs(argsArr) as unknown[];
-        return jsToWasm(fn(...jArgs));
+        const wRes = jsToWasm(fn(...jArgs));
+        const effEnsName = meta.effectEnsures?.[`${effName}.${methodName}`];
+        if (effEnsName) {
+          const checkFn = (intr as unknown as Record<string, unknown>)[effEnsName] as ((v: unknown) => number) | undefined;
+          if (checkFn && checkFn(wRes) === 0) {
+            throw new rt.SplTrap("ContractViolation", `Effect '${effName}.${methodName}' postcondition (ensures) violated by handler`);
+          }
+        }
+        return wRes;
       },
 
       effect_call_async: (fx: unknown, effId: number, methodId: number, argsArr: unknown): unknown => {
@@ -1101,7 +1129,19 @@ export async function instantiateSplWasm(
           throw new rt.SplTrap("UnmockedEffect", `Effect method '${effName}.${methodName}' is not provided`);
         }
         const jArgs = wasmToJs(argsArr) as unknown[];
-        const p = Promise.resolve().then(() => fn(...jArgs)).then((res) => jsToWasm(res));
+        const effEnsName = meta.effectEnsures?.[`${effName}.${methodName}`];
+        const p = Promise.resolve()
+          .then(() => fn(...jArgs))
+          .then((res) => {
+            const wRes = jsToWasm(res);
+            if (effEnsName) {
+              const checkFn = (intr as unknown as Record<string, unknown>)[effEnsName] as ((v: unknown) => number) | undefined;
+              if (checkFn && checkFn(wRes) === 0) {
+                throw new rt.SplTrap("ContractViolation", `Effect '${effName}.${methodName}' postcondition (ensures) violated by handler`);
+              }
+            }
+            return wRes;
+          });
         return intr.__w_box_host(HOST_KIND_PROMISE, p);
       },
 
@@ -1123,7 +1163,14 @@ export async function instantiateSplWasm(
           const retDesc = descriptorsMap.get(spec.retDescId) ?? rt.DESC_OBJECT;
           const validated = rt.splFromJs(retDesc, out === undefined ? null : out);
           if (rt.isEnumTag(validated, "Result", "Err")) return jsToWasm(validated, DESC_ID_RESULT);
-          return makeResultOk(jsToWasm((validated as unknown as { _values: unknown[] })._values[0], spec.retDescId));
+          const wVal = jsToWasm((validated as unknown as { _values: unknown[] })._values[0], spec.retDescId);
+          if (spec.ensuresFnName) {
+            const checkFn = (intr as unknown as Record<string, unknown>)[spec.ensuresFnName] as ((v: unknown) => number) | undefined;
+            if (checkFn && checkFn(wVal) === 0) {
+              return makeResultErr("E_EXTERN_CONTRACT", `Extern function '${spec.name}' postcondition (ensures) violated`);
+            }
+          }
+          return makeResultOk(wVal);
         } catch (err) {
           return makeResultErr("JsException", err instanceof Error ? err.message : String(err));
         }
@@ -1148,7 +1195,14 @@ export async function instantiateSplWasm(
             const retDesc = descriptorsMap.get(spec.retDescId) ?? rt.DESC_OBJECT;
             const validated = rt.splFromJs(retDesc, out === undefined ? null : out);
             if (rt.isEnumTag(validated, "Result", "Err")) return jsToWasm(validated, DESC_ID_RESULT);
-            return makeResultOk(jsToWasm((validated as unknown as { _values: unknown[] })._values[0], spec.retDescId));
+            const wVal = jsToWasm((validated as unknown as { _values: unknown[] })._values[0], spec.retDescId);
+            if (spec.ensuresFnName) {
+              const checkFn = (intr as unknown as Record<string, unknown>)[spec.ensuresFnName] as ((v: unknown) => number) | undefined;
+              if (checkFn && checkFn(wVal) === 0) {
+                return makeResultErr("E_EXTERN_CONTRACT", `Async extern function '${spec.name}' postcondition (ensures) violated`);
+              }
+            }
+            return makeResultOk(wVal);
           } catch (err) {
             return makeResultErr("JsException", err instanceof Error ? err.message : String(err));
           }
@@ -1260,14 +1314,31 @@ export async function instantiateSplWasm(
       const validated = paramDescs.map((desc, idx) => {
         const res = rt.splFromJs(desc, args[idx]);
         if (rt.isEnumTag(res, "Result", "Err")) {
-          const err = (res as unknown as { _values: Array<{ message: string; path?: string }> })._values[0];
+          const err = (res as unknown as { _values: Array<{ code?: string; message: string; path?: string }> })._values[0];
           throw new rt.SplFfiError(
+            err.code ?? "TypeMismatch",
             `Invalid argument ${idx} for exported SPL function '${spec.name}': ${err.message}`,
             err.path ?? `$[${idx}]`
           );
         }
         return (res as unknown as { _values: unknown[] })._values[0];
       });
+      if (spec.requiresFnName) {
+        const reqFn = instance.exports[spec.requiresFnName] as ((...a: unknown[]) => number) | undefined;
+        if (reqFn) {
+          const reqArgs: unknown[] = [];
+          for (let i = 0; i < spec.paramKinds.length; i++) {
+            const rawArg = validated[i];
+            const kind = spec.paramKinds[i];
+            if (kind === "f64") reqArgs.push(rt.splNormNum(rawArg as number));
+            else if (kind === "i32") reqArgs.push(rawArg ? 1 : 0);
+            else reqArgs.push(jsToWasm(rawArg, spec.paramDescs[i]));
+          }
+          if (reqFn(...reqArgs) === 0) {
+            throw new rt.SplFfiError("ContractViolation", `Precondition (requires) failed on exported function '${spec.name}'`);
+          }
+        }
+      }
       return invokeCore(validated, defaultFx ?? rt.createDefaultFx());
     };
   };

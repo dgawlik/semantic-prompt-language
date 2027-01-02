@@ -167,14 +167,27 @@ Non-trapping arithmetic returning `Option[number]` (`None` on division by zero, 
 - Indexing: `s[i] -> Option[string]`
 - Plus all `Iterable[string]` methods (`.iter()`, `.to_array()`, `.map()`, `.filter()`, `.reduce()`).
 
-### 4.4 `Array[T]`
+### 4.4 `Array[T]` & `ReadonlyArray[T]`
 
-- `.len() -> number`
-- `.push(v: T) -> Null`
-- `.pop() -> Option[T]`
-- `.get(i: number) -> Option[T]` (same as `arr[i]`)
-- `.set(i: number, v: T) -> Result[Null, BoundsError]` (`arr[i] = v;` traps on OOB)
-- Plus all `Iterable[T]` methods (`.iter()`, `.to_array()`, `.map()`, `.filter()`, `.reduce()`).
+- `Array[T]` (mutable, invariant):
+  - `.len() -> number`
+  - `.push(v: T) -> Null`
+  - `.pop() -> Option[T]`
+  - `.get(i: number) -> Option[T]` (same as `arr[i]`)
+  - `.set(i: number, v: T) -> Result[Null, BoundsError]` (`arr[i] = v;` traps on OOB)
+  - `.freeze() -> ReadonlyArray[T]` (allocates an isolated frozen shallow copy)
+  - Plus all `Iterable[T]` methods (`.iter()`, `.to_array()`, `.map()`, `.filter()`, `.reduce()`).
+- `ReadonlyArray[T]` (immutable, covariant):
+  - `.len() -> number`
+  - `.get(i: number) -> Option[T]` (same as `ro[i]`)
+  - Plus all `Iterable[T]` methods (`.iter()`, `.to_array()`, `.map()`, `.filter()`, `.reduce()`).
+
+### 4.4b Formal Verification Intrinsics (`VERIFICATION_SPEC.md`)
+
+- `assert(cond: boolean) -> Null` — Checked statically as a VC by `spl verify` and at runtime (`SplTrap::ContractViolation`).
+- `assume(cond: boolean) -> Null` — Introduces an unchecked hypothesis in `spl verify` (flagged in `spl audit` and rejected by `--strict`) and checks at runtime (`SplTrap::ContractViolation`).
+- `old(expr)` — Valid only inside `ensures` and loop `invariant` clauses; evaluates `expr` in function-entry pre-state.
+- `forall x in domain => pred` / `exists x in domain => pred` — Domain-bounded quantifiers over `Range`, `Array[T]`, or `ReadonlyArray[T]`, verifiable via SMT and executable at runtime.
 
 ### 4.5 `Range`
 
@@ -246,5 +259,6 @@ Traps represent unrecoverable contract or arithmetic violations and cannot be ca
 | `NonFiniteNumber` | Arithmetic producing `NaN` or `±Infinity` (e.g., `sqrt(-1)`, overflow) |
 | `IndexOutOfBounds` | Statement assignment `arr[i] = v;` with invalid/out-of-bounds index |
 | `UnmockedEffect` | Invoking an effect operation with no handler in current `__fx` (including unmocked test effects) |
-| `Panic` | Explicit `panic(msg)`, failing `assert`/`assert_eq`, or `range(..., 0)` with zero step |
+| `ContractViolation` | Failing `assert`, `assume`, struct `invariant`, or runtime contract check |
+| `Panic` | Explicit `panic(msg)`, failing `assert_eq`, or `range(..., 0)` with zero step |
 | `InternalInvariant` | Unreachable match fallback or invalid internal runtime dispatch |

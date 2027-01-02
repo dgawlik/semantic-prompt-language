@@ -397,3 +397,11 @@ Every potential soundness hazard identified during specification review is mitig
 | Reflection on empty generic `Array[T]` | Raw JS `[]` erases `T` | Non-enumerable `[SPL_META]` Symbol + reified `TypeDescriptor` params (§7.1) |
 | Match guards breaking exhaustiveness | Guarded arm treated as covering variant when guard is `false` | Guards are excluded from exhaustiveness coverage (§4.4) |
 | Infinite recursive type unfolding | Biunification diverges on cyclic aliases | Isorecursive nominal types; unguarded cyclic aliases rejected (§2.5) |
+
+---
+
+## 10. Related Specifications
+
+- **Runtime, Package Toolchain & Effect Auditor**: [RUNTIME.md](RUNTIME.md)
+- **Native WebAssembly (WasmGC) Backend**: [WASM_SPEC.md](WASM_SPEC.md)
+- **Formal Verification, `readonly struct` & `ReadonlyArray[T]`**: [VERIFICATION_SPEC.md](VERIFICATION_SPEC.md)

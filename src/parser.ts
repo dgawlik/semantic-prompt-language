@@ -1,7 +1,9 @@
 import {
   BinaryOp,
   BlockExpr,
+  ContractClausesAst,
   EffectDecl,
+  EnsuresClauseAst,
   EnumDecl,
   EnumVariantAst,
   EnumVariantPayloadAst,
@@ -11,6 +13,7 @@ import {
   ImplDecl,
   ImportDecl,
   LValue,
+  LoopContractsAst,
   MatchArm,
   ParamAst,
   Pattern,
@@ -186,8 +189,10 @@ export function parse(source: string): ProgramAst {
     const tok = peek();
     if (tok.kind === "KW") {
       switch (tok.value) {
+        case "readonly":
+          return parseStructDecl(isPub, true);
         case "struct":
-          return parseStructDecl(isPub);
+          return parseStructDecl(isPub, false);
         case "enum":
           return parseEnumDecl(isPub);
         case "trait":
@@ -267,12 +272,127 @@ export function parse(source: string): ProgramAst {
     return fields;
   };
 
-  const parseStructDecl = (isPub: boolean): StructDecl => {
-    const start = expect("KW", "struct").span;
+  const parseFnContracts = (): ContractClausesAst | undefined => {
+    const requires: Array<{ expr: Expr; span: Span }> = [];
+    const ensures: EnsuresClauseAst[] = [];
+    const modifies: Array<{ target: Expr; span: Span }> = [];
+    const decreases: Array<{ exprs: Expr[]; span: Span }> = [];
+
+    while (peek().kind === "IDENT") {
+      const kw = peek().value;
+      if (kw === "requires") {
+        const start = tokens[pos++].span;
+        const expr = parseExpr();
+        requires.push({ expr, span: mergeSpan(start, expr.span) });
+      } else if (kw === "ensures") {
+        const start = tokens[pos++].span;
+        let binder: string | undefined;
+        if (
+          at("PUNCT", "(") &&
+          peek(1).kind === "IDENT" &&
+          peek(2).kind === "PUNCT" &&
+          peek(2).value === ")" &&
+          peek(3).kind === "PUNCT" &&
+          peek(3).value === "=>"
+        ) {
+          pos++; // (
+          binder = tokens[pos++].value;
+          pos++; // )
+          pos++; // =>
+        }
+        const expr = parseExpr();
+        ensures.push({ binder, expr, span: mergeSpan(start, expr.span) });
+      } else if (kw === "modifies") {
+        const start = tokens[pos++].span;
+        do {
+          const target = parseExpr();
+          modifies.push({ target, span: mergeSpan(start, target.span) });
+        } while (eat("PUNCT", ","));
+      } else if (kw === "decreases") {
+        const start = tokens[pos++].span;
+        const exprs: Expr[] = [];
+        do {
+          exprs.push(parseExpr());
+        } while (eat("PUNCT", ","));
+        decreases.push({ exprs, span: mergeSpan(start, exprs[exprs.length - 1].span) });
+      } else {
+        break;
+      }
+    }
+
+    if (requires.length === 0 && ensures.length === 0 && modifies.length === 0 && decreases.length === 0) {
+      return undefined;
+    }
+    return { requires, ensures, modifies, decreases };
+  };
+
+  const parseLoopContracts = (): LoopContractsAst | undefined => {
+    const invariants: Array<{ expr: Expr; span: Span }> = [];
+    const decreases: Array<{ exprs: Expr[]; span: Span }> = [];
+
+    while (peek().kind === "IDENT") {
+      const kw = peek().value;
+      if (kw === "invariant") {
+        const start = tokens[pos++].span;
+        const expr = parseExpr();
+        invariants.push({ expr, span: mergeSpan(start, expr.span) });
+      } else if (kw === "decreases") {
+        const start = tokens[pos++].span;
+        const exprs: Expr[] = [];
+        do {
+          exprs.push(parseExpr());
+        } while (eat("PUNCT", ","));
+        decreases.push({ exprs, span: mergeSpan(start, exprs[exprs.length - 1].span) });
+      } else {
+        break;
+      }
+    }
+
+    if (invariants.length === 0 && decreases.length === 0) {
+      return undefined;
+    }
+    return { invariants, decreases };
+  };
+
+  const parseStructDecl = (isPub: boolean, isReadonly: boolean): StructDecl => {
+    const start = isReadonly ? expect("KW", "readonly").span : peek().span;
+    expect("KW", "struct");
     const name = expectIdent("struct name").value;
     const typeParams = parseTypeParams();
-    const fields = parseStructFields();
-    return { kind: "struct", isPub, name, typeParams, fields, span: mergeSpan(start, prev().span) };
+    expect("PUNCT", "{");
+    const fields: StructFieldAst[] = [];
+    const invariants: Array<{ expr: Expr; span: Span }> = [];
+    while (!at("PUNCT", "}") && !at("EOF")) {
+      if (
+        peek().kind === "IDENT" &&
+        peek().value === "invariant" &&
+        !(peek(1).kind === "PUNCT" && peek(1).value === ":")
+      ) {
+        const invStart = tokens[pos++].span;
+        const expr = parseExpr();
+        invariants.push({ expr, span: mergeSpan(invStart, expr.span) });
+        if (!eat("PUNCT", ",") && !eat("PUNCT", ";")) {
+          if (!at("PUNCT", "}")) break;
+        }
+        continue;
+      }
+      const fName = expectIdent("field name");
+      expect("PUNCT", ":");
+      const fType = parseType();
+      fields.push({ name: fName.value, type: fType, span: mergeSpan(fName.span, fType.span) });
+      if (!eat("PUNCT", ",")) break;
+    }
+    expect("PUNCT", "}");
+    return {
+      kind: "struct",
+      isPub,
+      isReadonly: isReadonly || undefined,
+      name,
+      typeParams,
+      fields,
+      invariants: invariants.length > 0 ? invariants : undefined,
+      span: mergeSpan(start, prev().span),
+    };
   };
 
   const parseEnumDecl = (isPub: boolean): EnumDecl => {
@@ -309,6 +429,7 @@ export function parse(source: string): ProgramAst {
     const typeParams = parseTypeParams();
     const { hasSelf, params } = parseParamList(allowSelf, true);
     const { effectCap, retType } = parseReturnSig(true);
+    const contracts = parseFnContracts();
     const end = expect("PUNCT", ";").span;
     return {
       name,
@@ -317,6 +438,7 @@ export function parse(source: string): ProgramAst {
       params,
       effectCap,
       retType: retType!,
+      contracts,
       span: mergeSpan(start, end),
     };
   };
@@ -440,6 +562,7 @@ export function parse(source: string): ProgramAst {
     if (eat("OP", "=")) {
       jsName = expect("STRING", undefined, "JS binding name").value;
     }
+    const contracts = parseFnContracts();
     const end = expect("PUNCT", ";").span;
     return {
       kind: "extern_fn",
@@ -449,6 +572,7 @@ export function parse(source: string): ProgramAst {
       jsName,
       params,
       retType,
+      contracts,
       span: mergeSpan(start, end),
     };
   };
@@ -520,6 +644,7 @@ export function parse(source: string): ProgramAst {
     const typeParams = parseTypeParams();
     const { hasSelf, params } = parseParamList(allowSelf, false);
     const { effectCap, retType } = parseReturnSig(false);
+    const contracts = parseFnContracts();
     const body = parseBlock();
     return {
       kind: "fn",
@@ -530,6 +655,7 @@ export function parse(source: string): ProgramAst {
       params,
       effectCap,
       retType,
+      contracts,
       body,
       span: mergeSpan(start, body.span),
     };
@@ -639,6 +765,11 @@ export function parse(source: string): ProgramAst {
         const elem = parseType();
         const end = expect("PUNCT", "]").span;
         return { kind: "t_array", elem, span: mergeSpan(tok.span, end) };
+      }
+      if (tok.value === "ReadonlyArray" && eat("PUNCT", "[")) {
+        const elem = parseType();
+        const end = expect("PUNCT", "]").span;
+        return { kind: "t_readonly_array", elem, span: mergeSpan(tok.span, end) };
       }
       const typeArgs: TypeAst[] = [];
       if (eat("PUNCT", "[")) {
@@ -759,22 +890,25 @@ export function parse(source: string): ProgramAst {
           return { kind: "continue_expr", span: tok.span };
         case "loop": {
           pos++;
+          const contracts = parseLoopContracts();
           const body = parseBlock();
-          return { kind: "loop_expr", body, span: mergeSpan(tok.span, body.span) };
+          return { kind: "loop_expr", contracts, body, span: mergeSpan(tok.span, body.span) };
         }
         case "while": {
           pos++;
           const cond = parseExpr();
+          const contracts = parseLoopContracts();
           const body = parseBlock();
-          return { kind: "while_expr", cond, body, span: mergeSpan(tok.span, body.span) };
+          return { kind: "while_expr", cond, contracts, body, span: mergeSpan(tok.span, body.span) };
         }
         case "for": {
           pos++;
           const binding = expectIdent("loop variable").value;
           expect("KW", "in");
           const iter = parseExpr();
+          const contracts = parseLoopContracts();
           const body = parseBlock();
-          return { kind: "for_expr", binding, iter, body, span: mergeSpan(tok.span, body.span) };
+          return { kind: "for_expr", binding, iter, contracts, body, span: mergeSpan(tok.span, body.span) };
         }
         case "with_effects": {
           pos++;
@@ -792,6 +926,23 @@ export function parse(source: string): ProgramAst {
           return { kind: "with_effects", handlers, body, span: mergeSpan(tok.span, body.span) };
         }
       }
+    }
+
+    // Contextual bounded quantifiers: `forall x in domain => pred`, `exists x in domain => pred`
+    if (
+      tok.kind === "IDENT" &&
+      (tok.value === "forall" || tok.value === "exists") &&
+      peek(1).kind === "IDENT" &&
+      peek(2).kind === "KW" &&
+      peek(2).value === "in"
+    ) {
+      const quant = tokens[pos++].value as "forall" | "exists";
+      const binding = expectIdent("quantifier variable").value;
+      expect("KW", "in");
+      const domain = parseExpr();
+      expect("PUNCT", "=>");
+      const body = parseExpr();
+      return { kind: "quantifier", quant, binding, domain, body, span: mergeSpan(tok.span, body.span) };
     }
 
     // Try parsing lambda `(a, b) => expr` or `(a: T) -> R => expr`
@@ -1042,20 +1193,25 @@ export function parse(source: string): ProgramAst {
   };
 
   const looksLikeStructLiteral = (): boolean => {
-    // Inside `{ ... }`, check if empty `{}` or starts with `ident :` or `ident ,` or `ident }`
+    // Inside `{ ... }`, check if empty `{}`, starts with `..`, or `ident :` / `ident ,` / `ident }`
     // Note: only called after uppercase identifier or `Enum::Variant`
     if (!at("PUNCT", "{")) return false;
     const t1 = peek(1);
     const t2 = peek(2);
-    if (t1.kind === "PUNCT" && t1.value === "}") return true;
+    if (t1.kind === "PUNCT" && (t1.value === "}" || t1.value === "..")) return true;
     if (t1.kind === "IDENT" && t2.kind === "PUNCT" && (t2.value === ":" || t2.value === "," || t2.value === "}")) {
       return true;
     }
     return false;
   };
 
-  const parseFieldInitList = (): Array<{ name: string; value: Expr; span: Span }> => {
+  const parseFieldInitList = (): { base?: Expr; fields: Array<{ name: string; value: Expr; span: Span }> } => {
     expect("PUNCT", "{");
+    let base: Expr | undefined;
+    if (eat("PUNCT", "..")) {
+      base = parseExpr();
+      eat("PUNCT", ",");
+    }
     const fields: Array<{ name: string; value: Expr; span: Span }> = [];
     while (!at("PUNCT", "}") && !at("EOF")) {
       const fName = expectIdent("field name");
@@ -1070,7 +1226,7 @@ export function parse(source: string): ProgramAst {
       if (!eat("PUNCT", ",")) break;
     }
     expect("PUNCT", "}");
-    return fields;
+    return { base, fields };
   };
 
   const parsePrimaryExpr = (): Expr => {
@@ -1201,7 +1357,8 @@ export function parse(source: string): ProgramAst {
         }
         // Struct-style enum variant literal `PaymentStatus::Failed { reason: "x" }`
         if (segments.length === 2 && /^[A-Z]/.test(segments[0]) && /^[A-Z]/.test(segments[1]) && looksLikeStructLiteral()) {
-          const fields = parseFieldInitList();
+          const { base, fields } = parseFieldInitList();
+          if (base) fail("Struct copy-update '..base' is not supported on enum variants", tok);
           return {
             kind: "struct_lit",
             name: segments[0],
@@ -1213,7 +1370,7 @@ export function parse(source: string): ProgramAst {
         return { kind: "path_expr", segments, span: mergeSpan(tok.span, prev().span) };
       }
 
-      // Struct literal `Order { id: "1", total: 10 }` or generic `Box[number] { value: 1 }`
+      // Struct literal `Order { id: "1", total: 10 }` or generic `Box[number] { value: 1 }` or copy-update `Order { ..base, total: 20 }`
       if (/^[A-Z]/.test(tok.value)) {
         const saved = pos;
         let typeArgs: TypeAst[] | undefined;
@@ -1230,8 +1387,8 @@ export function parse(source: string): ProgramAst {
           }
         }
         if (looksLikeStructLiteral()) {
-          const fields = parseFieldInitList();
-          return { kind: "struct_lit", name: tok.value, typeArgs, fields, span: mergeSpan(tok.span, prev().span) };
+          const { base, fields } = parseFieldInitList();
+          return { kind: "struct_lit", name: tok.value, typeArgs, base, fields, span: mergeSpan(tok.span, prev().span) };
         }
       }
 

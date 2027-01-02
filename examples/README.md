@@ -15,6 +15,8 @@ Every example in this directory is statically verified and executed by the autom
 | 09 | [09_runtime_reflection.spl](09_runtime_reflection.spl) | Zero-wrapper `meta()`, `type_name()`, `meta[T]()`, empty `Array[T]` metadata, `FieldInfo`, type-checked dynamic `construct()` |
 | 10 | [10_js_ts_ffi_interop.spl](10_js_ts_ffi_interop.spl) | `FromJs`/`ToJs`, `extern fn` / `async extern fn`, `JsRef[T]`, exported `pub fn` FFI boundary validation |
 | 11 | [11_mini_app_order_pipeline.spl](11_mini_app_order_pipeline.spl) | End-to-end mini-app combining ADTs, structs, traits, row polymorphism, UFCS, pipes, `?`, async effects, JSON & test mocks |
+| 12 | [12_verified_ledger_app.spl](12_verified_ledger_app.spl) | Formally verified ledger app (**passes** `spl verify`): `readonly struct`, `ReadonlyArray`, `invariant`, `modifies`, `!ref_eq`, loops, quantifiers |
+| 13 | [13_unverified_buggy_ledger.spl](13_unverified_buggy_ledger.spl) | Buggy ledger app (**fails** `spl verify` with 4 counterexamples): self-transfer aliasing, div-by-zero, `modifies` frame violation, IEEE-754 `0.1 + 0.2 != 0.3` |
 
 ## Full Package & WebAssembly Examples
 
@@ -31,6 +33,8 @@ npm run build
 
 # Check, inspect inferred types/effects, run tests, execute main(), or build JS + .d.ts
 node dist/src/cli.js check   examples/11_mini_app_order_pipeline.spl
+node dist/src/cli.js verify  examples/12_verified_ledger_app.spl
+node dist/src/cli.js verify  examples/13_unverified_buggy_ledger.spl --emit-test
 node dist/src/cli.js inspect examples/08_effects_async_and_mocking.spl
 node dist/src/cli.js test    examples/11_mini_app_order_pipeline.spl
 node dist/src/cli.js run     examples/11_mini_app_order_pipeline.spl

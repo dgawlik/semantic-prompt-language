@@ -32,9 +32,10 @@ export type Ty =
   | { kind: "js_value" }
   | { kind: "js_ref"; inner: Ty }
   | { kind: "array"; elem: Ty }
+  | { kind: "readonly_array"; elem: Ty }
   | { kind: "tuple"; elems: Ty[] }
   | { kind: "record"; fields: Map<string, FieldPolarity>; open: boolean }
-  | { kind: "struct"; name: string; typeArgs: Ty[]; fields: Map<string, Ty> }
+  | { kind: "struct"; name: string; typeArgs: Ty[]; fields: Map<string, Ty>; isReadonly?: boolean; invariantFields?: Set<string> }
   | { kind: "enum"; name: string; typeArgs: Ty[] }
   | { kind: "fn"; params: Ty[]; effects: EffectSet; ret: Ty }
   | { kind: "union"; members: Ty[] }
@@ -62,6 +63,10 @@ export const TY_IFACE_ENUM: Ty = { kind: "iface", name: "Enum" };
 
 export function makeArrayTy(elem: Ty): Ty {
   return { kind: "array", elem };
+}
+
+export function makeReadonlyArrayTy(elem: Ty): Ty {
+  return { kind: "readonly_array", elem };
 }
 
 export function makeTupleTy(elems: Ty[]): Ty {
@@ -192,6 +197,9 @@ export class TypeSolver {
         for (const u of ty.upper) this.markWeak(u, seen);
         return;
       case "array":
+        this.markWeak(ty.elem, seen);
+        return;
+      case "readonly_array":
         this.markWeak(ty.elem, seen);
         return;
       case "js_ref":
@@ -331,6 +339,11 @@ export class TypeSolver {
       return cov && contra;
     }
 
+    // ReadonlyArrays: STRICTLY COVARIANT (VERIFICATION_SPEC §4.3)
+    if (lhs.kind === "readonly_array" && rhs.kind === "readonly_array") {
+      return this.constrain(lhs.elem, rhs.elem, span, cache);
+    }
+
     // Tuples: COVARIANT (§2.2)
     if (lhs.kind === "tuple" && rhs.kind === "tuple") {
       if (lhs.elems.length !== rhs.elems.length) {
@@ -349,18 +362,21 @@ export class TypeSolver {
       return lhs.typeArgs.every((a, i) => this.constrain(a, rhs.typeArgs[i], span, cache));
     }
 
-    // Nominal Structs: nominal identity (invariant in mutable fields)
+    // Nominal Structs: nominal identity (covariant in typeArgs if readonly, invariant otherwise)
     if (lhs.kind === "struct" && rhs.kind === "struct") {
       if (lhs.name !== rhs.name || lhs.typeArgs.length !== rhs.typeArgs.length) {
         this.report(span, `Nominal struct '${lhs.name}' is not assignable to '${rhs.name}' (§2.4)`);
         return false;
+      }
+      if (lhs.isReadonly && rhs.isReadonly) {
+        return lhs.typeArgs.every((a, i) => this.constrain(a, rhs.typeArgs[i], span, cache));
       }
       return lhs.typeArgs.every(
         (a, i) => this.constrain(a, rhs.typeArgs[i], span, cache) && this.constrain(rhs.typeArgs[i], a, span, cache)
       );
     }
 
-    // Nominal Struct -> Structural Row Record (§2.4, §2.5)
+    // Nominal Struct -> Structural Row Record (§2.4, §2.5, VERIFICATION_SPEC §4.2, §4.4)
     if (lhs.kind === "struct" && rhs.kind === "record") {
       for (const [k, rPol] of rhs.fields.entries()) {
         const lField = lhs.fields.get(k);
@@ -369,7 +385,25 @@ export class TypeSolver {
           return false;
         }
         if (rPol.read && !this.constrain(lField, rPol.read, span, cache)) return false;
-        if (rPol.write && !this.constrain(rPol.write, lField, span, cache)) return false;
+        if (rPol.write) {
+          if (lhs.isReadonly) {
+            this.diagnostics.push({
+              code: "E_READONLY_FIELD_WRITE",
+              message: `Readonly struct '${lhs.name}' cannot satisfy mutable row constraint on field '${k}'`,
+              span,
+            });
+            return false;
+          }
+          if (lhs.invariantFields?.has(k)) {
+            this.diagnostics.push({
+              code: "E_INVARIANT_ROW_MUTATION",
+              message: `Struct '${lhs.name}' field '${k}' is protected by a struct invariant and cannot satisfy mutable row constraint '{ mut ${k}: ... }'`,
+              span,
+            });
+            return false;
+          }
+          if (!this.constrain(rPol.write, lField, span, cache)) return false;
+        }
       }
       if (!rhs.open && lhs.fields.size !== rhs.fields.size) {
         this.report(span, `Struct '${lhs.name}' has extra fields not permitted by closed record '${this.pretty(rhs)}'`);
@@ -455,6 +489,9 @@ export class TypeSolver {
     if (lhs.kind === "array" && rhs.kind === "array") {
       return this.tryConstrainSpeculative(lhs.elem, rhs.elem) && this.tryConstrainSpeculative(rhs.elem, lhs.elem);
     }
+    if (lhs.kind === "readonly_array" && rhs.kind === "readonly_array") {
+      return this.tryConstrainSpeculative(lhs.elem, rhs.elem);
+    }
     if (lhs.kind === "tuple" && rhs.kind === "tuple") {
       return lhs.elems.length === rhs.elems.length && lhs.elems.every((e, i) => this.tryConstrainSpeculative(e, rhs.elems[i]));
     }
@@ -485,7 +522,7 @@ export class TypeSolver {
       case "Callable":
         return ty.kind === "fn";
       case "Composite":
-        return ty.kind === "array" || ty.kind === "struct" || ty.kind === "record" || ty.kind === "tuple" || ty.kind === "enum";
+        return ty.kind === "array" || ty.kind === "readonly_array" || ty.kind === "struct" || ty.kind === "record" || ty.kind === "tuple" || ty.kind === "enum";
       case "Record":
         return ty.kind === "struct" || ty.kind === "record";
       case "Tuple":
@@ -525,6 +562,8 @@ export class TypeSolver {
       }
       case "array":
         return makeArrayTy(this.resolvePositive(ty.elem, seen));
+      case "readonly_array":
+        return makeReadonlyArrayTy(this.resolvePositive(ty.elem, seen));
       case "js_ref":
         return { kind: "js_ref", inner: this.resolvePositive(ty.inner, seen) };
       case "tuple":
@@ -534,7 +573,14 @@ export class TypeSolver {
       case "struct": {
         const fields = new Map<string, Ty>();
         for (const [k, v] of ty.fields.entries()) fields.set(k, this.resolvePositive(v, seen));
-        return { kind: "struct", name: ty.name, typeArgs: ty.typeArgs.map((a) => this.resolvePositive(a, seen)), fields };
+        return {
+          kind: "struct",
+          name: ty.name,
+          typeArgs: ty.typeArgs.map((a) => this.resolvePositive(a, seen)),
+          fields,
+          isReadonly: ty.isReadonly,
+          invariantFields: ty.invariantFields,
+        };
       }
       case "record": {
         const fields = new Map<string, FieldPolarity>();
@@ -580,6 +626,8 @@ export class TypeSolver {
       }
       case "array":
         return makeArrayTy(this.resolvePositive(ty.elem, seen));
+      case "readonly_array":
+        return makeReadonlyArrayTy(this.resolveNegative(ty.elem, seen));
       case "tuple":
         return makeTupleTy(ty.elems.map((e) => this.resolveNegative(e, seen)));
       case "enum":
@@ -625,6 +673,8 @@ export function formatTy(ty: Ty, seen = new Set<number>()): string {
       return `JsRef[${formatTy(ty.inner, seen)}]`;
     case "array":
       return `Array[${formatTy(ty.elem, seen)}]`;
+    case "readonly_array":
+      return `ReadonlyArray[${formatTy(ty.elem, seen)}]`;
     case "tuple":
       return `(${ty.elems.map((e) => formatTy(e, seen)).join(", ")})`;
     case "struct":

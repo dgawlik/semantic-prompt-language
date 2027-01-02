@@ -19,6 +19,7 @@ import {
   findPackageRoot,
   formatAuditTree,
   formatTy,
+  formatVerifyReport,
   generateLlmContext,
   isEnumTag,
   linkAndCheckPackage,
@@ -27,6 +28,7 @@ import {
   runTestWithTimeout,
   scaffoldPackage,
   serializeLockfile,
+  verifyProgram,
 } from "./index.js";
 
 const VERSION = "6.0.0";
@@ -41,6 +43,7 @@ function printHelp(): void {
       "  spl install [dir] [--frozen]",
       "  spl update [dir]",
       "  spl check [path] [--all-tests] [--no-tests] [--timeout <ms>] [--frozen] [--target <js|wasm-gc>]",
+      "  spl verify [path] [--mode <deductive|bounded>] [--bound <k>] [--fn <name>] [--solver <z3|cvc5|builtin|path>] [--timeout-ms <ms>] [--rlimit <n>] [--check-traps] [--check-termination] [--strict] [--emit-smt <dir>] [--emit-test] [--json]",
       "  spl test [path] [--filter <pattern>] [--all] [--timeout <ms>] [--target <js|wasm-gc>]",
       "  spl build [path] [--out <dir>] [--runtime <import-spec>] [--target <js|wasm-gc>]",
       "  spl run [path] [--fn <name>] [--args <json-array>] [--target <js|wasm-gc>]",
@@ -78,7 +81,7 @@ function getPositionalTarget(argv: string[]): string | undefined {
     if (tok === "--") break;
     if (tok.startsWith("-")) {
       // Skip value for known value-taking flags
-      if (["--name", "--timeout", "--filter", "--out", "--runtime", "--fn", "--args", "--deny", "--max-bytes", "--target"].includes(tok)) {
+      if (["--name", "--timeout", "--timeout-ms", "--rlimit", "--mode", "--bound", "--solver", "--emit-smt", "--filter", "--out", "--runtime", "--fn", "--args", "--deny", "--max-bytes", "--target"].includes(tok)) {
         i++;
       }
       continue;
@@ -504,6 +507,53 @@ async function main(): Promise<void> {
             console.log(`  ${fn.isPub ? "pub " : ""}fn ${name}(${fn.params.join(", ")})${eff} ${fn.returnType}${fn.isAsync ? " [async]" : ""}`);
           }
         }
+        return;
+      }
+
+      case "verify": {
+        const target = resolveTarget(getPositionalTarget(argv));
+        const modeRaw = getFlag(argv, "--mode") ?? "deductive";
+        if (modeRaw !== "deductive" && modeRaw !== "bounded") {
+          throw new Error(`Unsupported --mode '${modeRaw}'. Expected 'deductive' or 'bounded'.`);
+        }
+        const bound = Number(getFlag(argv, "--bound") ?? "8");
+        const fnFilter = getFlag(argv, "--fn");
+        const solver = getFlag(argv, "--solver");
+        const timeoutMs = Number(getFlag(argv, "--timeout-ms") ?? "5000");
+        const rlimit = Number(getFlag(argv, "--rlimit") ?? "1000000");
+        const checkTraps = argv.includes("--check-traps") || !argv.includes("--no-check-traps");
+        const checkTermination = argv.includes("--check-termination");
+        const strict = argv.includes("--strict");
+        const emitSmtDir = getFlag(argv, "--emit-smt");
+        const emitTest = argv.includes("--emit-test");
+        const asJson = argv.includes("--json");
+        const frozen = argv.includes("--frozen");
+
+        const checked =
+          target.mode === "package"
+            ? (await linkAndCheckPackage(target.rootDir, { frozen })).checked
+            : check(fs.readFileSync(target.filePath, "utf8"));
+
+        const report = verifyProgram(checked, {
+          mode: modeRaw,
+          bound,
+          fnFilter,
+          solver,
+          timeoutMs,
+          rlimit,
+          checkTraps,
+          checkTermination,
+          strict,
+          emitSmtDir,
+          emitTest,
+        });
+
+        if (asJson) {
+          console.log(JSON.stringify(report, null, 2));
+        } else {
+          console.log(formatVerifyReport(report));
+        }
+        if (!report.ok) process.exit(1);
         return;
       }
 

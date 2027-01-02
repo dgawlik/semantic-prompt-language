@@ -48,11 +48,30 @@ export type TypeAst =
   | { kind: "t_prim"; name: "number" | "string" | "boolean" | "bigint" | "symbol" | "Null" | "Object" | "Never" | "JsValue"; span: Span }
   | { kind: "t_named"; name: string; typeArgs: TypeAst[]; span: Span }
   | { kind: "t_array"; elem: TypeAst; span: Span }
+  | { kind: "t_readonly_array"; elem: TypeAst; span: Span }
   | { kind: "t_tuple"; elems: TypeAst[]; span: Span }
   | { kind: "t_record"; fields: RecordFieldTypeAst[]; open: boolean; span: Span }
   | { kind: "t_union"; members: TypeAst[]; span: Span }
   | { kind: "t_intersection"; members: TypeAst[]; span: Span }
   | { kind: "t_fn"; params: TypeAst[]; effects?: string[]; ret: TypeAst; span: Span };
+
+export interface EnsuresClauseAst {
+  binder?: string;
+  expr: Expr;
+  span: Span;
+}
+
+export interface ContractClausesAst {
+  requires: Array<{ expr: Expr; span: Span }>;
+  ensures: EnsuresClauseAst[];
+  modifies: Array<{ target: Expr; span: Span }>;
+  decreases: Array<{ exprs: Expr[]; span: Span }>;
+}
+
+export interface LoopContractsAst {
+  invariants: Array<{ expr: Expr; span: Span }>;
+  decreases: Array<{ exprs: Expr[]; span: Span }>;
+}
 
 export interface ImportDecl {
   kind: "import";
@@ -71,9 +90,11 @@ export interface StructFieldAst {
 export interface StructDecl {
   kind: "struct";
   isPub: boolean;
+  isReadonly?: boolean;
   name: string;
   typeParams: TypeParamAst[];
   fields: StructFieldAst[];
+  invariants?: Array<{ expr: Expr; span: Span }>;
   span: Span;
 }
 
@@ -110,6 +131,7 @@ export interface TraitMethodSig {
   params: ParamAst[];
   effectCap?: string[];
   retType: TypeAst;
+  contracts?: ContractClausesAst;
   span: Span;
 }
 
@@ -160,6 +182,7 @@ export interface ExternFnDecl {
   jsName: string;
   params: ParamAst[];
   retType: TypeAst;
+  contracts?: ContractClausesAst;
   span: Span;
 }
 
@@ -172,6 +195,7 @@ export interface FnDecl {
   params: ParamAst[];
   effectCap?: string[];
   retType?: TypeAst;
+  contracts?: ContractClausesAst;
   body: BlockExpr;
   span: Span;
 }
@@ -275,7 +299,7 @@ export type Expr =
   | { kind: "array_lit"; elems: Expr[]; span: Span }
   | { kind: "tuple_lit"; elems: Expr[]; span: Span }
   | { kind: "record_lit"; fields: Array<{ name: string; value: Expr; span: Span }>; span: Span }
-  | { kind: "struct_lit"; name: string; variant?: string; typeArgs?: TypeAst[]; fields: Array<{ name: string; value: Expr; span: Span }>; span: Span }
+  | { kind: "struct_lit"; name: string; variant?: string; typeArgs?: TypeAst[]; base?: Expr; fields: Array<{ name: string; value: Expr; span: Span }>; span: Span }
   | { kind: "unary"; op: UnaryOp; operand: Expr; span: Span }
   | { kind: "binary"; op: BinaryOp; left: Expr; right: Expr; span: Span }
   | { kind: "pipe"; left: Expr; right: Expr; span: Span }
@@ -287,9 +311,10 @@ export type Expr =
   | { kind: "call"; callee: Expr; typeArgs?: TypeAst[]; args: Expr[]; span: Span }
   | { kind: "if_expr"; cond: Expr; thenBranch: BlockExpr; elseBranch?: BlockExpr | Extract<Expr, { kind: "if_expr" }>; span: Span }
   | { kind: "match_expr"; scrutinee: Expr; arms: MatchArm[]; span: Span }
-  | { kind: "loop_expr"; body: BlockExpr; span: Span }
-  | { kind: "while_expr"; cond: Expr; body: BlockExpr; span: Span }
-  | { kind: "for_expr"; binding: string; iter: Expr; body: BlockExpr; span: Span }
+  | { kind: "loop_expr"; contracts?: LoopContractsAst; body: BlockExpr; span: Span }
+  | { kind: "while_expr"; cond: Expr; contracts?: LoopContractsAst; body: BlockExpr; span: Span }
+  | { kind: "for_expr"; binding: string; iter: Expr; contracts?: LoopContractsAst; body: BlockExpr; span: Span }
+  | { kind: "quantifier"; quant: "forall" | "exists"; binding: string; domain: Expr; body: Expr; span: Span }
   | { kind: "return_expr"; value?: Expr; span: Span }
   | { kind: "break_expr"; span: Span }
   | { kind: "continue_expr"; span: Span }

@@ -10,6 +10,7 @@ import {
   MatchArm,
   Pattern,
   Stmt,
+  StructDecl,
   TypeAst,
 } from "./ast.js";
 import { CheckedProgram } from "./checker.js";
@@ -435,6 +436,8 @@ export function compileWasmProgram(
   const TRAP_MATCH_MSG = plan.internString("Non-exhaustive match at runtime");
   const TRAP_CALL_CODE = plan.internString("TypeError");
   const TRAP_CALL_MSG = plan.internString("Value is not callable");
+  const TRAP_CONTRACT_CODE = plan.internString("ContractViolation");
+  const TRAP_CONTRACT_MSG = plan.internString("Struct invariant violated upon construction");
 
   // --- 4. Core WasmGC Runtime Helper Functions ---
   const helpers = emitCoreHelpers(mod, T, H, plan, {
@@ -563,6 +566,55 @@ export function compileWasmProgram(
     return { fnIdx, isAsync: fp.isAsync };
   };
 
+  // Pre-declare struct invariant check functions: `__inv_<name>(self: anyref) -> i32`
+  const structInvFnIdx = new Map<string, number>();
+  const structInvBuilders: Array<{ name: string; decl: StructDecl; body: WasmFuncBuilder }> = [];
+  for (const [sName, sDecl] of checked.structs) {
+    if (!sDecl.invariants || sDecl.invariants.length === 0) continue;
+    const { fnIdx, body } = mod.addFunc([VT_ANY], [VT_I32]);
+    mod.exportFunc(`__inv_${sName}`, fnIdx);
+    structInvFnIdx.set(sName, fnIdx);
+    structInvBuilders.push({ name: sName, decl: sDecl, body });
+  }
+
+  // Pre-declare pub fn `requires` boundary check functions: `__req_<fn>(...params) -> i32`
+  const fnReqExportName = new Map<string, string>();
+  const fnReqBuilders: Array<{ name: string; fp: FnWasmPlan; body: WasmFuncBuilder }> = [];
+  for (const [name, fp] of plan.fnPlans) {
+    if (!fp.isPub || !fp.decl?.contracts || fp.decl.contracts.requires.length === 0) continue;
+    const reqParamTypes = fp.paramKinds.map(scalarToValType);
+    const { fnIdx, body } = mod.addFunc(reqParamTypes, [VT_I32]);
+    const reqExport = `__req_${name}`;
+    mod.exportFunc(reqExport, fnIdx);
+    fnReqExportName.set(name, reqExport);
+    fnReqBuilders.push({ name, fp, body });
+  }
+
+  // Pre-declare extern fn & effect `ensures` runtime boundary check functions
+  const extEnsExportName = new Map<string, string>();
+  const extEnsBuilders: Array<{ name: string; clauses: NonNullable<import("./ast.js").ContractClausesAst["ensures"]>; body: WasmFuncBuilder }> = [];
+  for (const [eName, ext] of checked.externs) {
+    if (!ext.contracts?.ensures.length) continue;
+    const { fnIdx, body } = mod.addFunc([VT_ANY], [VT_I32]);
+    const expName = `__ext_ens_${eName}`;
+    mod.exportFunc(expName, fnIdx);
+    extEnsExportName.set(eName, expName);
+    extEnsBuilders.push({ name: eName, clauses: ext.contracts.ensures, body });
+  }
+  const effEnsMap: Record<string, string> = {};
+  const effEnsBuilders: Array<{ key: string; clauses: NonNullable<import("./ast.js").ContractClausesAst["ensures"]>; body: WasmFuncBuilder }> = [];
+  for (const [effName, effInfo] of checked.effects) {
+    if (!effInfo.decl) continue;
+    for (const m of effInfo.decl.methods) {
+      if (!m.contracts?.ensures.length) continue;
+      const { fnIdx, body } = mod.addFunc([VT_ANY], [VT_I32]);
+      const expName = `__eff_ens_${effName}_${m.name}`;
+      mod.exportFunc(expName, fnIdx);
+      effEnsMap[`${effName}.${m.name}`] = expName;
+      effEnsBuilders.push({ key: `${effName}.${m.name}`, clauses: m.contracts.ensures, body });
+    }
+  }
+
   // --- 6. Emit Function Bodies ---
   const compilerCtx: EmitterShared = {
     mod,
@@ -578,12 +630,60 @@ export function compileWasmProgram(
     inherentFnIdx,
     traitImplFnIdx,
     traitDispatchFnIdx,
+    structInvFnIdx,
     getFnClosureWrapper,
     TRAP_MATCH_CODE,
     TRAP_MATCH_MSG,
     TRAP_CALL_CODE,
     TRAP_CALL_MSG,
+    TRAP_CONTRACT_CODE,
+    TRAP_CONTRACT_MSG,
   };
+
+  // Emit struct invariant check functions
+  for (const { name: sName, decl: sDecl, body: ib } of structInvBuilders) {
+    const ictx = createFnEmitCtx(ib, null, "i32", false, new Set(), new Set(sDecl.typeParams.map((tp) => tp.name)), sName);
+    ictx.scopes[0].set("self", { idx: 0, kind: "any", boxedCell: false, structName: sName });
+    const okLoc = ib.addLocal(VT_I32);
+    ib.i32Const(1).localSet(okLoc);
+    for (const inv of sDecl.invariants!) {
+      ib.localGet(okLoc).if_([0x40]);
+      emitExpr(compilerCtx, ictx, inv.expr, "i32");
+      ib.localSet(okLoc).end();
+    }
+    ib.localGet(okLoc);
+  }
+
+  // Emit pub fn `requires` boundary check functions
+  for (const { name, fp, body: rb } of fnReqBuilders) {
+    const rctx = createFnEmitCtx(rb, null, "i32", false, new Set(), new Set(fp.decl!.typeParams.map((tp) => tp.name)));
+    fp.paramNames.forEach((pName, i) => {
+      const structName = getStructNameFromTy(plan.resolveTy(checked.functions.get(name)?.params[i]?.type));
+      rctx.scopes[0].set(pName, { idx: i, kind: fp.paramKinds[i], boxedCell: false, structName });
+    });
+    const okLoc = rb.addLocal(VT_I32);
+    rb.i32Const(1).localSet(okLoc);
+    for (const req of fp.decl!.contracts!.requires) {
+      rb.localGet(okLoc).if_([0x40]);
+      emitExpr(compilerCtx, rctx, req.expr, "i32");
+      rb.localSet(okLoc).end();
+    }
+    rb.localGet(okLoc);
+  }
+
+  // Emit extern fn & effect `ensures` runtime check functions
+  for (const { clauses, body: eb } of [...extEnsBuilders, ...effEnsBuilders]) {
+    const ectx = createFnEmitCtx(eb, null, "i32", false, new Set(), new Set());
+    const okLoc = eb.addLocal(VT_I32);
+    eb.i32Const(1).localSet(okLoc);
+    for (const en of clauses) {
+      ectx.scopes[0].set(en.binder ?? "result", { idx: 0, kind: "any", boxedCell: false });
+      eb.localGet(okLoc).if_([0x40]);
+      emitExpr(compilerCtx, ectx, en.expr, "i32");
+      eb.localSet(okLoc).end();
+    }
+    eb.localGet(okLoc);
+  }
 
   // Emit all top-level SPL functions
   for (const [name, fp] of plan.fnPlans) {
@@ -709,6 +809,7 @@ export function compileWasmProgram(
       paramKinds: fp.paramKinds,
       retKind: fp.retKind,
       reifiedTypeParamCount: fp.reifiedTypeParams.length,
+      requiresFnName: fnReqExportName.get(fp.name),
     };
     internalSpecs.push(spec);
     if (fp.isPub) exportSpecs.push(spec);
@@ -723,7 +824,11 @@ export function compileWasmProgram(
     exports: exportSpecs,
     internalFns: internalSpecs,
     tests: testSpecs,
-    externFns: plan.externSpecs,
+    externFns: plan.externSpecs.map((es) => ({
+      ...es,
+      ensuresFnName: extEnsExportName.get(es.name),
+    })),
+    effectEnsures: Object.keys(effEnsMap).length > 0 ? effEnsMap : undefined,
   };
 
   const loaderJs = buildWasmLoaderJs(meta, runtimeImport);
@@ -1953,11 +2058,14 @@ interface EmitterShared {
   inherentFnIdx: Map<string, number>;
   traitImplFnIdx: Map<string, number>;
   traitDispatchFnIdx: Map<string, number>;
+  structInvFnIdx: Map<string, number>;
   getFnClosureWrapper: (fnName: string) => { fnIdx: number; isAsync: boolean };
   TRAP_MATCH_CODE: number;
   TRAP_MATCH_MSG: number;
   TRAP_CALL_CODE: number;
   TRAP_CALL_MSG: number;
+  TRAP_CONTRACT_CODE: number;
+  TRAP_CONTRACT_MSG: number;
 }
 
 function createFnEmitCtx(
@@ -2371,7 +2479,7 @@ function emitExpr(S: EmitterShared, ctx: FnEmitCtx, expr: Expr, want: WasmScalar
       const useCell = ctx.capturedMutableVars.has(expr.binding);
       const iterTy = S.plan.resolveTy(S.checked.exprInfo.get(expr.iter)?.type);
       const elemKind: WasmScalarKind = !useCell
-        ? iterTy?.kind === "array"
+        ? iterTy?.kind === "array" || iterTy?.kind === "readonly_array"
           ? S.plan.scalarKindForTy(iterTy.elem)
           : iterTy?.kind === "struct" && iterTy.name === "Range"
             ? "f64"
@@ -2570,7 +2678,13 @@ function emitExpr(S: EmitterShared, ctx: FnEmitCtx, expr: Expr, want: WasmScalar
         b.unreachable();
         return;
       }
-      // Evaluate field values in source order into locals to preserve side-effect order
+      // Evaluate base (if copy-update `S { ..base, f: v }`) and field values in source order
+      let baseLoc: number | undefined;
+      if (expr.base) {
+        baseLoc = b.addLocal(vtRef(layout.typeIdx, true));
+        emitExpr(S, ctx, expr.base, "any");
+        b.refCast(layout.typeIdx).localSet(baseLoc);
+      }
       const byName = new Map<string, number>();
       for (const f of expr.fields) {
         const fl = layout.fields.find((x) => x.name === f.name)!;
@@ -2579,13 +2693,79 @@ function emitExpr(S: EmitterShared, ctx: FnEmitCtx, expr: Expr, want: WasmScalar
         b.localSet(loc);
         byName.set(f.name, loc);
       }
-      if (want === "void") return;
+      const invFn = S.structInvFnIdx.get(expr.name);
+      if (want === "void" && invFn === undefined) return;
       b.i32Const(layout.descId);
       for (const fl of layout.fields) {
-        b.localGet(byName.get(fl.name)!);
+        if (byName.has(fl.name)) {
+          b.localGet(byName.get(fl.name)!);
+        } else {
+          b.localGet(baseLoc!).structGet(layout.typeIdx, fl.slotIdx);
+        }
       }
       b.structNew(layout.typeIdx);
+      if (invFn !== undefined) {
+        const instLoc = b.addLocal(VT_ANY);
+        b.localTee(instLoc).call(invFn).i32Eqz().if_([0x40]);
+        b.i32Const(S.TRAP_CONTRACT_CODE).i32Const(S.TRAP_CONTRACT_MSG).call(S.H.trap).unreachable();
+        b.end();
+        if (want === "void") return;
+        b.localGet(instLoc);
+      }
       emitCoerce(b, S.T, "any", want);
+      return;
+    }
+    case "quantifier": {
+      const nextLoc = b.addLocal(VT_ANY);
+      const stepLoc = b.addLocal(vtRef(S.T.splEnum, true));
+      const resLoc = b.addLocal(VT_I32);
+      const someTag = S.plan.internTag("Some");
+      const isForall = expr.quant === "forall";
+      b.i32Const(isForall ? 1 : 0).localSet(resLoc);
+      emitExpr(S, ctx, expr.domain, "any");
+      emitPushFx(ctx, S);
+      b.call(S.helpers.toIter).localSet(nextLoc);
+
+      b.block([0x40]);
+      ctx.blockDepth++;
+      const exitDepth = ctx.blockDepth;
+      b.loop([0x40]);
+      ctx.blockDepth++;
+      const loopDepth = ctx.blockDepth;
+
+      b.localGet(nextLoc).globalGet(S.gEmptyAnyArr);
+      emitPushFx(ctx, S);
+      b.call(S.helpers.invokeClosure).refCast(S.T.splEnum).localTee(stepLoc);
+      b.structGet(S.T.splEnum, 1).i32Const(someTag).i32Ne().brIf(ctx.blockDepth - exitDepth);
+
+      ctx.scopes.push(new Map());
+      const domTy = S.plan.resolveTy(S.checked.exprInfo.get(expr.domain)?.type);
+      const elemKind: WasmScalarKind =
+        domTy?.kind === "array" || domTy?.kind === "readonly_array"
+          ? S.plan.scalarKindForTy(domTy.elem)
+          : domTy?.kind === "struct" && domTy.name === "Range"
+            ? "f64"
+            : "any";
+      const elLoc = b.addLocal(scalarToValType(elemKind));
+      b.localGet(stepLoc).structGet(S.T.splEnum, 2).i32Const(0).arrayGet(S.T.anyArr);
+      emitCoerce(b, S.T, "any", elemKind);
+      b.localSet(elLoc);
+      ctx.scopes[ctx.scopes.length - 1].set(expr.binding, { idx: elLoc, kind: elemKind, boxedCell: false });
+
+      emitExpr(S, ctx, expr.body, "i32");
+      ctx.scopes.pop();
+      if (isForall) {
+        b.i32Eqz().if_([0x40]).i32Const(0).localSet(resLoc).br(ctx.blockDepth + 1 - exitDepth).end();
+      } else {
+        b.if_([0x40]).i32Const(1).localSet(resLoc).br(ctx.blockDepth + 1 - exitDepth).end();
+      }
+      b.br(ctx.blockDepth - loopDepth);
+      ctx.blockDepth--;
+      b.end();
+      ctx.blockDepth--;
+      b.end();
+      b.localGet(resLoc);
+      emitCoerce(b, S.T, "i32", want);
       return;
     }
     case "field": {
@@ -3047,7 +3227,7 @@ function emitCallExpr(
       emitCoerce(b, S.T, "any", want);
       return;
     }
-    if (name === "assert") {
+    if (name === "assert" || name === "assume") {
       emitExpr(S, ctx, expr.args[0], "i32");
       if (expr.args[1] && expr.args[1].kind === "str_lit") {
         b.i32Const(S.plan.internString(expr.args[1].value));
@@ -3586,12 +3766,40 @@ function emitBuiltinMethod(
       return;
     }
 
-    // Arrays (native WasmGC!)
+    // Arrays & ReadonlyArrays (native WasmGC!)
     case "arr.len":
+    case "roarr.len":
       emitExpr(S, ctx, expr.object, "any");
       b.refCast(S.T.splArray).structGet(S.T.splArray, 1).f64ConvertI32S();
       emitCoerce(b, S.T, "f64", want);
       return;
+    case "arr.freeze": {
+      const roTy = S.checked.exprInfo.get(expr)?.type;
+      const roDescId = S.plan.descIdForTy(roTy, ctx.typeParamNames);
+      const srcLoc = b.addLocal(vtRef(S.T.splArray, true));
+      const dstLoc = b.addLocal(vtRef(S.T.splArray, true));
+      const lenLoc = b.addLocal(VT_I32);
+      const iLoc = b.addLocal(VT_I32);
+      emitExpr(S, ctx, expr.object, "any");
+      b.refCast(S.T.splArray).localTee(srcLoc).structGet(S.T.splArray, 1).localSet(lenLoc);
+      b.i32Const(roDescId).i32Const(0).globalGet(S.gEmptyAnyArr).structNew(S.T.splArray).localSet(dstLoc);
+      b.i32Const(0).localSet(iLoc);
+      b.block([0x40]).loop([0x40]);
+      b.localGet(iLoc).localGet(lenLoc).i32GeS().brIf(1);
+      b.localGet(dstLoc)
+        .refCast(S.T.splArray)
+        .localGet(srcLoc)
+        .refCast(S.T.splArray)
+        .structGet(S.T.splArray, 2)
+        .localGet(iLoc)
+        .arrayGet(S.T.anyArr)
+        .call(S.helpers.arrPush);
+      b.localGet(iLoc).i32Const(1).i32Add().localSet(iLoc);
+      b.br(0).end().end();
+      b.localGet(dstLoc);
+      emitCoerce(b, S.T, "any", want);
+      return;
+    }
     case "arr.push":
       emitExpr(S, ctx, expr.object, "any");
       b.refCast(S.T.splArray);
@@ -3608,6 +3816,7 @@ function emitBuiltinMethod(
       emitCoerce(b, S.T, "any", want);
       return;
     case "arr.get":
+    case "roarr.get":
       emitExpr(S, ctx, expr.object, "any");
       b.refCast(S.T.splArray);
       emitExpr(S, ctx, expr.args[0], "f64");
@@ -4759,8 +4968,19 @@ function collectFreeVars(lam: Extract<Expr, { kind: "lambda" }>): Set<string> {
         e.elems.forEach((el) => visit(el, scope));
         return;
       case "record_lit":
-      case "struct_lit":
         e.fields.forEach((f) => visit(f.value, scope));
+        return;
+      case "struct_lit":
+        if (e.base) visit(e.base, scope);
+        e.fields.forEach((f) => visit(f.value, scope));
+        return;
+      case "quantifier":
+        visit(e.domain, scope);
+        {
+          const next = new Set(scope);
+          next.add(e.binding);
+          visit(e.body, next);
+        }
         return;
       case "template_str":
         for (const p of e.parts) if (p.kind === "expr") visit(p.expr, scope);
@@ -4884,8 +5104,15 @@ function callsNonPureFn(block: BlockExpr, plan: WasmProgramPlan): boolean {
         e.elems.forEach(visit);
         return;
       case "record_lit":
-      case "struct_lit":
         e.fields.forEach((f) => visit(f.value));
+        return;
+      case "struct_lit":
+        if (e.base) visit(e.base);
+        e.fields.forEach((f) => visit(f.value));
+        return;
+      case "quantifier":
+        visit(e.domain);
+        visit(e.body);
         return;
       case "field":
         visit(e.object);

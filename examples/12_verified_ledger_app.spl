@@ -1,0 +1,136 @@
+// Example 12: Formally Verified Ledger Application (PASSES `spl verify`)
+// Demonstrates VERIFICATION_SPEC.md:
+//   - Deeply immutable `readonly struct` + `..base` copy-update + `ReadonlyArray[T]`
+//   - Mutable `struct` with encapsulated `invariant` & `impl` methods
+//   - Explicit heap framing (`modifies`, `old(...)`, `!ref_eq(from, to)`)
+//   - Division-by-zero freedom, deductive `while` loop `invariant`/`decreases`, and `forall`
+//
+// Run:
+//   spl verify examples/12_verified_ledger_app.spl
+//   spl run    examples/12_verified_ledger_app.spl
+
+module verified_ledger_app;
+
+pub readonly struct Receipt {
+  from_id: string,
+  to_id: string,
+  amount: bigint,
+  fee: bigint,
+  invariant (self.amount > 0n) and (self.fee >= 0n),
+}
+
+pub struct Account {
+  id: string,
+  balance: bigint,
+  invariant self.balance >= 0n,
+}
+
+impl Account {
+  pub fn debit(self, amt: bigint) -> Null
+    requires (amt > 0n) and (self.balance >= amt)
+    modifies self
+    ensures self.balance == (old(self.balance) - amt)
+  {
+    self.balance = self.balance - amt;
+    null
+  }
+
+  pub fn credit(self, amt: bigint) -> Null
+    requires amt > 0n
+    modifies self
+    ensures self.balance == (old(self.balance) + amt)
+  {
+    self.balance = self.balance + amt;
+    null
+  }
+}
+
+// Proved: exact balance conservation and no aliasing corruption
+pub fn transfer(from: Account, to: Account, amt: bigint) -> Receipt
+  requires (amt > 0n) and (from.balance >= amt) and (!ref_eq(from, to))
+  modifies from, to
+  ensures from.balance == (old(from.balance) - amt)
+  ensures to.balance == (old(to.balance) + amt)
+  ensures (from.balance + to.balance) == (old(from.balance) + old(to.balance))
+  ensures result.amount == amt
+{
+  from.debit(amt);
+  to.credit(amt);
+  Receipt { from_id: from.id, to_id: to.id, amount: amt, fee: 0n }
+}
+
+// Proved: call-site framing guarantees `treasury` is untouched by `transfer(alice, bob, ...)`
+pub fn transfer_preserving_treasury(alice: Account, bob: Account, treasury: Account, amt: bigint) -> Receipt
+  requires (amt > 0n) and (alice.balance >= amt)
+  requires (!ref_eq(alice, bob)) and (!ref_eq(alice, treasury)) and (!ref_eq(bob, treasury))
+  modifies alice, bob
+  ensures treasury.balance == old(treasury.balance)
+  ensures result.fee == 2n
+{
+  let base = transfer(alice, bob, amt);
+  Receipt { ..base, fee: 2n }
+}
+
+// Proved: division-by-zero trap freedom via `requires`
+pub fn split_payout(total: bigint, recipients: bigint) -> bigint
+  requires (total >= 0n) and (recipients > 0n)
+  ensures result >= 0n
+{
+  total / recipients
+}
+
+// Proved: deductive `while` loop with `invariant` and `decreases` termination measure
+pub fn accumulate_bonuses(days: bigint) -> bigint
+  requires days >= 0n
+  ensures result >= 0n
+{
+  let day = 0n;
+  let bonus = 0n;
+  while day < days
+    invariant (day >= 0n) and (day <= days)
+    invariant bonus >= 0n
+    decreases days - day
+  {
+    bonus = bonus + day;
+    day = day + 1n;
+  }
+  bonus
+}
+
+// Proved: bounded quantifier over deeply immutable ReadonlyArray[bigint]
+pub fn confirm_all_positive(entries: ReadonlyArray[bigint]) -> boolean
+  requires forall x in entries => x > 0n
+  ensures result == true
+{
+  forall x in entries => x > 0n
+}
+
+pub fn main() -> string {
+  let alice = Account { id: "alice", balance: 100n };
+  let bob = Account { id: "bob", balance: 40n };
+  let treasury = Account { id: "treasury", balance: 500n };
+
+  let receipt = transfer_preserving_treasury(alice, bob, treasury, 30n);
+  let share = split_payout(100n, 4n);
+  let bonus = accumulate_bonuses(5n);
+  let batch = [10n, 20n, 30n].freeze();
+  let ok = confirm_all_positive(batch);
+
+  `alice=${alice.balance}, bob=${bob.balance}, treasury=${treasury.balance}, fee=${receipt.fee}, share=${share}, bonus=${bonus}, all_pos=${ok}`
+}
+
+test "verified ledger application runs and preserves all invariants" {
+  let alice = Account { id: "alice", balance: 100n };
+  let bob = Account { id: "bob", balance: 40n };
+  let treasury = Account { id: "treasury", balance: 500n };
+
+  let r = transfer_preserving_treasury(alice, bob, treasury, 30n);
+  assert_eq(alice.balance, 70n);
+  assert_eq(bob.balance, 70n);
+  assert_eq(treasury.balance, 500n);
+  assert_eq(r.amount, 30n);
+  assert_eq(r.fee, 2n);
+  assert_eq(split_payout(100n, 4n), 25n);
+  assert_eq(accumulate_bonuses(5n), 10n);
+  assert_eq(confirm_all_positive([1n, 2n, 3n].freeze()), true);
+}

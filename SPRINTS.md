@@ -90,3 +90,36 @@ Concentric evolutionary implementation plan derived from [SPEC.md](SPEC.md).
 - [x] Add comprehensive WasmGC stress-test suite (`test/wasm_gc_stress.test.ts`) covering all 12 rows of `WASM_SPEC.md §7` including all 11 examples (`examples/01..11`) and `examples/lunar` compiled natively via `--target wasm-gc`
 - [x] Run full `npm run typecheck`, `npm test`, and CLI verification
 - [x] Check off all checkboxes in `SPRINTS.md` and report results
+
+
+---
+
+# SPL v6 Formal Verification & Value-Immutability Sprints ([VERIFICATION_SPEC.md](VERIFICATION_SPEC.md))
+
+## Sprint 14 (Verification Sprint 1): `readonly struct`, `ReadonlyArray[T]`, Copy-Update & Contract AST / Runtime
+- [x] Extend `src/ast.ts`, `src/lexer.ts`, `src/parser.ts` with zero-breaking contextual contracts (`requires`, `ensures`, `modifies`, `invariant`, `decreases`, `forall`/`exists`), `readonly struct`, `ReadonlyArray[T]`, and `Struct { ..base, f: v }` copy-update
+- [x] Extend `src/types.ts` and `src/checker.ts` with `ReadonlyArray[T]` (covariant), `readonly struct` deep `Immutable(T)` checking & covariance, mutable struct `invariant` field encapsulation & `{ mut ... }` row restriction, contract type/purity/shadowing/`old()` checks, and `assume(cond)`
+- [x] Add `SplTrap::ContractViolation`, `ReadonlyArray[T]` + `.freeze()`/`.to_array()`, `readonly struct` freezing, `Struct { ..base }` lowering, bounded `forall`/`exists` runtime lowering, and boundary `requires`/invariant/`assert`/`assume` checks to both ESM JS (`src/runtime.ts`, `src/codegen.ts`) and WasmGC (`src/wasm_runtime.ts`, `src/wasm_ir.ts`, `src/wasm_codegen.ts`)
+- [x] Add Sprint 14 unit tests (`test/verification_contracts.test.ts`) covering grammar backward-compatibility, deep immutability, invariant encapsulation, and runtime boundary enforcement on both JS & WasmGC
+
+## Sprint 15 (Verification Sprint 2): Pure Functional VC Engine, SMT-LIB2 Driver & `spl verify`
+- [x] Implement external SMT-LIB2 solver driver (`src/smt_solver.ts`): auto-detect `z3`/`cvc5`/`SPL_SMT_SOLVER`, pluggable backend interface, deterministic timeout/rlimit, `--emit-smt`, model parsing, and 4-valued VC status (`PROVED`, `PROVED_WITH_ASSUMPTIONS`, `FAILED`, `UNKNOWN`)
+- [x] Implement Verification IR (`src/verify_ir.ts`) and SMT-LIB2 encoder (`src/smt_emit.ts`) for pure functions (`bigint`, `boolean`, `string`, tuples, `enum` ADTs, `readonly struct`, `ReadonlyArray[T]`, `if`, `match`, `assert`, `assume`, `requires`, `ensures`, div/rem-by-0 & `panic` trap VCs)
+- [x] Implement deductive Weakest Precondition (WP) verifier (`src/verifier.ts`), concrete SPL counterexample reconstruction, public API (`verify` in `src/index.ts`), and `spl verify` CLI command in `src/cli.ts`
+- [x] Add Sprint 15 tests (`test/verification_smt.test.ts`) verifying SMT-LIB2 emission, deductive WP proofs, counterexample reconstruction, and CLI `spl verify`
+
+## Sprint 16 (Verification Sprint 3): Bounded Symbolic Mode & Safe-Int / `QF_FP` Numerics
+- [x] Implement bounded symbolic execution mode (`--mode bounded --bound k`) with loop/recursion unrolling, explicit `UNWIND_EXCEEDED` reporting, trap-freedom hunting (`--check-traps`), and `--emit-test` counterexample test snippet generation
+- [x] Implement two-tier sound numeric encoding: Safe-Int Fast Path (`[-2^53+1, 2^53-1]` with mandatory bounds VCs) + bit-precise IEEE-754 `QF_FP` fallback (`Float64`, `RNE`, `fp.isFinite`, divisor `!= 0`, `-0.0` normalization, `.checked_*`)
+- [x] Add Sprint 16 tests covering bounded mode, `UNWIND_EXCEEDED`, safe-int overflow detection, and `QF_FP` rounding/finiteness VCs
+
+## Sprint 17 (Verification Sprint 4): Explicit Heap, `modifies`, Loops, `decreases` & Quantifiers
+- [x] Implement Burstall-Bornat explicit heap encoding (`H_f`, `H_arr_len`, `H_arr_data`, `alloc`, `ref_eq`), `old(...)`, `modifies` frame checking, call-site frame axioms, and visible-state mutable struct invariant checks (construction, outgoing calls, method exit)
+- [x] Implement deductive loop verification (`while`/`loop`/`for` `invariant` & `decreases`), termination checking (mandatory for recursive spec functions), and bounded `forall`/`exists` SMT encoding
+- [x] Add Sprint 17 tests covering aliasing counterexamples (`transfer(a, a)`), `modifies` framing, loop invariants, termination/spec-recursion soundness, and quantifiers
+
+## Sprint 18 (Verification Sprint 5): Trait/Effect/Extern Contracts, Audit & Full V1–V18 Stress Suite
+- [x] Implement trait behavioral subtyping (LSP) verification on `impl Trait`, `extern fn` / `effect` `ensures` axioms + runtime wrapper enforcement (ESM JS & WasmGC), and `spl audit` assumption reporting (`PROVED_WITH_ASSUMPTIONS`)
+- [x] Update `SPEC.md` cross-reference, `grammar/spl_v6.ebnf`, and `BUILTINS.md` for verification & immutability extensions
+- [x] Add comprehensive stress-test suite (`test/verification_stress.test.ts`) verifying all 18 rows of `VERIFICATION_SPEC.md §11` (V1–V18) on both JS & WasmGC + real Z3 (when installed) and deterministic SMT harness
+- [x] Run full `npm run typecheck`, `npm test`, and CLI smoke tests; check off all checkboxes in `SPRINTS.md` and report results

@@ -16,6 +16,10 @@ export * from "./wasm_emit.js";
 export * from "./wasm_ir.js";
 export * from "./wasm_runtime.js";
 export * from "./wasm_codegen.js";
+export * from "./smt_solver.js";
+export * from "./smt_emit.js";
+export * from "./verify_ir.js";
+export * from "./verifier.js";
 
 import { parse } from "./parser.js";
 import { CheckedProgram, checkProgram } from "./checker.js";
@@ -23,10 +27,15 @@ import { CompileOptions, CompileOutput, compileProgram } from "./codegen.js";
 import { WasmCompileOutput, compileAndLoadWasm as compileAndLoadWasmChecked, compileWasmProgram } from "./wasm_codegen.js";
 import { LoadedWasmSplModule } from "./wasm_runtime.js";
 import { runTestWithTimeout } from "./linker.js";
+import { VerifyOptions, VerifyReport, verifyProgram } from "./verifier.js";
 import * as runtime from "./runtime.js";
 
 export function check(source: string): CheckedProgram {
   return checkProgram(parse(source));
+}
+
+export function verify(source: string, options?: VerifyOptions): VerifyReport {
+  return verifyProgram(check(source), options);
 }
 
 export function compile(source: string, options?: CompileOptions): CompileOutput & { checked: CheckedProgram } {

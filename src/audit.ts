@@ -14,6 +14,7 @@ export interface FunctionAuditNode {
   isPub: boolean;
   isAsync: boolean;
   effects: string[];
+  usesAssume?: boolean;
 }
 
 export interface ModuleAuditNode {
@@ -41,6 +42,7 @@ export interface EffectDiffEntry {
 export interface AuditReport {
   rootPackage: string;
   allEffects: string[];
+  assumptions: string[];
   packages: Record<string, PackageAuditNode>;
   diffs: EffectDiffEntry[];
 }
@@ -48,6 +50,7 @@ export interface AuditReport {
 export function auditLinkedPackage(linked: LinkedPackageResult, existingLock?: SplLockfile): AuditReport {
   const pkgNodes: Record<string, PackageAuditNode> = {};
   const allEffectsSet = new Set<string>();
+  const assumptions: string[] = [];
 
   for (const pkg of linked.graph.packages.values()) {
     pkgNodes[pkg.name] = {
@@ -102,7 +105,11 @@ export function auditLinkedPackage(linked: LinkedPackageResult, existingLock?: S
       isPub,
       isAsync: fnInfo.isAsync,
       effects: effs,
+      usesAssume: fnInfo.usesAssume || undefined,
     });
+    if (fnInfo.usesAssume) {
+      assumptions.push(`${modPath}::${origName}`);
+    }
     const pSet = pkgEffectSets.get(pkgName)!;
     for (const e of effs) {
       pSet.add(e);
@@ -152,6 +159,7 @@ export function auditLinkedPackage(linked: LinkedPackageResult, existingLock?: S
   return {
     rootPackage: linked.graph.root.name,
     allEffects: Array.from(allEffectsSet).sort(),
+    assumptions: assumptions.sort(),
     packages: pkgNodes,
     diffs,
   };
@@ -198,9 +206,14 @@ export function formatAuditTree(report: AuditReport, showDiff = false): string {
       lines.push(`  module ${mod.modulePath} ${mTag}`);
       for (const fn of mod.functions) {
         const fTag = fn.effects.length > 0 ? `[${fn.effects.join(", ")}]` : "[pure]";
-        lines.push(`    ${fn.isPub ? "pub " : ""}fn ${fn.name}${fn.isAsync ? " (async)" : ""} ${fTag}`);
+        const assumeTag = fn.usesAssume ? " [ASSUMPTION]" : "";
+        lines.push(`    ${fn.isPub ? "pub " : ""}fn ${fn.name}${fn.isAsync ? " (async)" : ""} ${fTag}${assumeTag}`);
       }
     }
+  }
+
+  if (report.assumptions.length > 0) {
+    lines.push("", `Unverified assumptions (assume): ${report.assumptions.join(", ")}`);
   }
 
   if (showDiff) {

@@ -1,6 +1,7 @@
 import {
   BinaryOp,
   BlockExpr,
+  ContractClausesAst,
   Diagnostic,
   EffectDecl,
   EnumDecl,
@@ -8,6 +9,7 @@ import {
   ExternFnDecl,
   FnDecl,
   ImplDecl,
+  LoopContractsAst,
   MatchArm,
   Pattern,
   ProgramAst,
@@ -48,6 +50,7 @@ import {
   makeMutRecordTy,
   makeOptionTy,
   makeOrderingTy,
+  makeReadonlyArrayTy,
   makeRecordTy,
   makeResultTy,
   makeTupleTy,
@@ -97,6 +100,7 @@ export const SEALED_BUILTIN_TYPES = new Set([
   "Object",
   "Never",
   "Array",
+  "ReadonlyArray",
   "Option",
   "Result",
   "Ordering",
@@ -138,6 +142,7 @@ export interface CheckedFnInfo {
   isAsync: boolean;
   isEffectPolymorphic: boolean;
   effectCap?: string[];
+  usesAssume?: boolean;
   decl?: FnDecl;
 }
 
@@ -161,6 +166,7 @@ export interface CheckedProgram {
   program: ProgramAst;
   moduleName: string;
   structs: Map<string, StructDecl>;
+  structInvariantFields: Map<string, Set<string>>;
   enums: Map<string, EnumDecl>;
   traits: Map<string, TraitDecl>;
   effects: Map<string, { isAsync: boolean; decl?: EffectDecl }>;
@@ -317,6 +323,7 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
           t.typeArgs.forEach(walk);
           return;
         case "t_array":
+        case "t_readonly_array":
           walk(t.elem);
           return;
         case "t_tuple":
@@ -339,6 +346,94 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
   };
   for (const [name, alias] of typeAliases.entries()) {
     checkAliasCycle(name, new Set([name]), alias.span);
+  }
+
+  // Pass 2b: Extract invariant-protected fields for each struct (VERIFICATION_SPEC §4.4)
+  const structInvariantFields = new Map<string, Set<string>>();
+  const collectSelfFields = (expr: Expr, out: Set<string>): void => {
+    switch (expr.kind) {
+      case "field":
+        if (expr.object.kind === "ident" && expr.object.name === "self") {
+          out.add(expr.field);
+        } else {
+          collectSelfFields(expr.object, out);
+        }
+        return;
+      case "binary":
+      case "pipe":
+        collectSelfFields(expr.left, out);
+        collectSelfFields(expr.right, out);
+        return;
+      case "unary":
+        collectSelfFields(expr.operand, out);
+        return;
+      case "is_expr":
+      case "try_prop":
+        collectSelfFields(expr.expr, out);
+        return;
+      case "index":
+        collectSelfFields(expr.object, out);
+        collectSelfFields(expr.index, out);
+        return;
+      case "method_call":
+        collectSelfFields(expr.object, out);
+        expr.args.forEach((a) => collectSelfFields(a, out));
+        return;
+      case "call":
+        collectSelfFields(expr.callee, out);
+        expr.args.forEach((a) => collectSelfFields(a, out));
+        return;
+      case "if_expr":
+        collectSelfFields(expr.cond, out);
+        expr.thenBranch.stmts.forEach((s) => {
+          if (s.kind === "let_stmt") collectSelfFields(s.init, out);
+          else if (s.kind === "expr_stmt") collectSelfFields(s.expr, out);
+        });
+        if (expr.thenBranch.tail) collectSelfFields(expr.thenBranch.tail, out);
+        if (expr.elseBranch) collectSelfFields(expr.elseBranch, out);
+        return;
+      case "match_expr":
+        collectSelfFields(expr.scrutinee, out);
+        expr.arms.forEach((a) => {
+          if (a.guard) collectSelfFields(a.guard, out);
+          collectSelfFields(a.body, out);
+        });
+        return;
+      case "quantifier":
+        collectSelfFields(expr.domain, out);
+        collectSelfFields(expr.body, out);
+        return;
+      case "block":
+        expr.stmts.forEach((s) => {
+          if (s.kind === "let_stmt") collectSelfFields(s.init, out);
+          else if (s.kind === "expr_stmt") collectSelfFields(s.expr, out);
+        });
+        if (expr.tail) collectSelfFields(expr.tail, out);
+        return;
+      case "array_lit":
+      case "tuple_lit":
+        expr.elems.forEach((e) => collectSelfFields(e, out));
+        return;
+      case "record_lit":
+      case "struct_lit":
+        if (expr.kind === "struct_lit" && expr.base) collectSelfFields(expr.base, out);
+        expr.fields.forEach((f) => collectSelfFields(f.value, out));
+        return;
+      case "template_str":
+        expr.parts.forEach((p) => {
+          if (p.kind === "expr") collectSelfFields(p.expr, out);
+        });
+        return;
+      default:
+        return;
+    }
+  };
+  for (const s of structs.values()) {
+    if (s.invariants && s.invariants.length > 0) {
+      const fset = new Set<string>();
+      for (const inv of s.invariants) collectSelfFields(inv.expr, fset);
+      structInvariantFields.set(s.name, fset);
+    }
   }
 
   // Helper: Resolve TypeAst -> Ty (isorecursive for nominal structs/enums!)
@@ -372,6 +467,8 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
         }
       case "t_array":
         return makeArrayTy(resolveType(ast.elem, typeParamMap, aliasStack, structStack));
+      case "t_readonly_array":
+        return makeReadonlyArrayTy(resolveType(ast.elem, typeParamMap, aliasStack, structStack));
       case "t_tuple":
         return makeTupleTy(ast.elems.map((e) => resolveType(e, typeParamMap, aliasStack, structStack)));
       case "t_union":
@@ -451,7 +548,14 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
               fields.set(f.name, resolveType(f.type, nextMap, aliasStack, nextStructStack));
             }
           }
-          return { kind: "struct", name: s.name, typeArgs: args, fields };
+          return {
+            kind: "struct",
+            name: s.name,
+            typeArgs: args,
+            fields,
+            isReadonly: s.isReadonly,
+            invariantFields: structInvariantFields.get(s.name),
+          };
         }
         if (enums.has(ast.name)) {
           const e = enums.get(ast.name)!;
@@ -509,9 +613,94 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
   const getTargetTypeName = (t: TypeAst): string => {
     if (t.kind === "t_prim") return t.name;
     if (t.kind === "t_array") return "Array";
+    if (t.kind === "t_readonly_array") return "ReadonlyArray";
     if (t.kind === "t_named") return t.name;
     return formatTy(resolveType(t, new Map()));
   };
+
+  // Deep immutability check (VERIFICATION_SPEC §4.1)
+  const isDeeplyImmutable = (
+    ty: Ty,
+    allowTypeParams = false,
+    seen = new Set<string>()
+  ): boolean => {
+    const r = solver.resolvePositive(ty);
+    switch (r.kind) {
+      case "prim":
+      case "bot":
+        return true;
+      case "iface":
+        return r.name === "Primitive" || r.name === "Numeric";
+      case "param":
+        return allowTypeParams;
+      case "var":
+        return true; // unresolved var validated once instantiated/constrained
+      case "tuple":
+        return r.elems.every((e) => isDeeplyImmutable(e, allowTypeParams, seen));
+      case "readonly_array":
+        return isDeeplyImmutable(r.elem, allowTypeParams, seen);
+      case "struct": {
+        if (r.name === "Range") return true;
+        const sDecl = structs.get(r.name);
+        if (!sDecl?.isReadonly) return false;
+        const key = `struct:${r.name}:${r.typeArgs.map((a) => formatTy(a)).join(",")}`;
+        if (seen.has(key)) return true;
+        const nextSeen = new Set(seen);
+        nextSeen.add(key);
+        if (!r.typeArgs.every((a) => isDeeplyImmutable(a, allowTypeParams, nextSeen))) return false;
+        const fields = r.fields.size > 0 ? r.fields : getStructFields(r.name, r.typeArgs);
+        for (const ft of fields.values()) {
+          if (!isDeeplyImmutable(ft, allowTypeParams, nextSeen)) return false;
+        }
+        return true;
+      }
+      case "enum": {
+        const eDecl = enums.get(r.name);
+        if (!eDecl) return false;
+        const key = `enum:${r.name}:${r.typeArgs.map((a) => formatTy(a)).join(",")}`;
+        if (seen.has(key)) return true;
+        const nextSeen = new Set(seen);
+        nextSeen.add(key);
+        const tpMap = new Map<string, Ty>();
+        eDecl.typeParams.forEach((tp, idx) => tpMap.set(tp.name, r.typeArgs[idx] ?? TY_TOP));
+        for (const v of eDecl.variants) {
+          if (v.payload.kind === "tuple") {
+            for (const pt of v.payload.types) {
+              if (!isDeeplyImmutable(resolveType(pt, tpMap), allowTypeParams, nextSeen)) return false;
+            }
+          } else if (v.payload.kind === "struct") {
+            for (const pf of v.payload.fields) {
+              if (!isDeeplyImmutable(resolveType(pf.type, tpMap), allowTypeParams, nextSeen)) return false;
+            }
+          }
+        }
+        return true;
+      }
+      case "union":
+        return r.members.every((m) => isDeeplyImmutable(m, allowTypeParams, seen));
+      default:
+        return false;
+    }
+  };
+
+  // Pass 2c: Enforce deep immutability on `readonly struct` declarations (VERIFICATION_SPEC §4.2)
+  for (const s of structs.values()) {
+    if (!s.isReadonly) continue;
+    const tpMap = new Map<string, Ty>();
+    for (const tp of s.typeParams) {
+      tpMap.set(tp.name, { kind: "param", name: tp.name, bounds: tp.bounds.map((b) => b.name) });
+    }
+    for (const f of s.fields) {
+      const ft = resolveType(f.type, tpMap, new Set(), new Set([s.name]));
+      if (!isDeeplyImmutable(ft, true)) {
+        report(
+          "E_MUTABLE_IN_READONLY_STRUCT",
+          `Field '${f.name}: ${formatTy(ft)}' in readonly struct '${s.name}' must be deeply immutable (VERIFICATION_SPEC §4.2)`,
+          f.span
+        );
+      }
+    }
+  }
 
   for (const d of program.decls) {
     if (d.kind !== "impl") continue;
@@ -727,7 +916,7 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
           return ["Eq", "FromJs", "ToJs"].includes(traitName);
       }
     }
-    if (ty.kind === "array") {
+    if (ty.kind === "array" || ty.kind === "readonly_array") {
       return traitName === "Eq" || traitName === "Iterable" || traitName === "FromJs" || traitName === "ToJs";
     }
     if (ty.kind === "tuple" || ty.kind === "record" || ty.kind === "enum") {
@@ -759,7 +948,7 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
   /** Returns the element type `T` if `ty` implements `Iterable[T]`, or `undefined` if not iterable. */
   const tryIterableElem = (ty: Ty): Ty | undefined => {
     const res = solver.resolvePositive(ty);
-    if (res.kind === "array") return res.elem;
+    if (res.kind === "array" || res.kind === "readonly_array") return res.elem;
     if (res.kind === "prim" && res.name === "string") return TY_STRING;
     if (res.kind === "struct" && res.name === "Range") return TY_NUMBER;
     if (res.kind === "struct" && res.name === "Set") return res.typeArgs[0] ?? TY_TOP;
@@ -796,6 +985,7 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
   // Context for checking a function / method / test body
   interface CheckCtx {
     currentFn?: string;
+    currentImplStruct?: string;
     expectedRet: Ty;
     typeParamMap: Map<string, Ty>;
     effects: Set<string>;
@@ -804,6 +994,10 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
     inLoop: boolean;
     mockedEffects: Set<string>;
     inTest: boolean;
+    inSpec?: boolean;
+    allowOld?: boolean;
+    inOld?: boolean;
+    usesAssume?: boolean;
   }
 
   const isTypeUnion = (t: Ty): boolean => {
@@ -900,20 +1094,47 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
         } else if (st.target.kind === "lv_field") {
           const objTy = checkExpr(st.target.object, inner, ctx);
           const resolvedObj = solver.resolvePositive(objTy);
-          // Closed shape & field write polarity check (§2.4, §2.5)
-          const writeConstraint = makeRecordTy(new Map([[st.target.field, { write: valTy }]]), true);
+          // Closed shape, readonly struct, invariant encapsulation & field write polarity check (§2.4, §2.5, VERIFICATION_SPEC §4.2, §4.4)
           if (resolvedObj.kind === "tuple") {
             report("E_IMMUTABLE", `Tuple elements are immutable (§2.2)`, st.target.span);
           } else if (resolvedObj.kind === "prim") {
             report("E_IMMUTABLE", `Primitive '${resolvedObj.name}' is immutable (§2.2)`, st.target.span);
+          } else if (resolvedObj.kind === "struct") {
+            if (resolvedObj.isReadonly) {
+              report(
+                "E_READONLY_FIELD_WRITE",
+                `Cannot mutate field '${st.target.field}' of readonly struct '${resolvedObj.name}' (VERIFICATION_SPEC §4.2)`,
+                st.target.span
+              );
+            } else if (
+              resolvedObj.invariantFields?.has(st.target.field) &&
+              ctx.currentImplStruct !== resolvedObj.name
+            ) {
+              report(
+                "E_INVARIANT_FIELD_WRITE",
+                `Field '${st.target.field}' of struct '${resolvedObj.name}' is protected by an invariant and cannot be mutated outside 'impl ${resolvedObj.name}' (VERIFICATION_SPEC §4.4)`,
+                st.target.span
+              );
+            } else {
+              const sFields = resolvedObj.fields.size > 0 ? resolvedObj.fields : getStructFields(resolvedObj.name, resolvedObj.typeArgs);
+              const fTy = sFields.get(st.target.field);
+              if (!fTy) {
+                report("E_TYPE", `Struct '${resolvedObj.name}' has no field '${st.target.field}'`, st.target.span);
+              } else {
+                solver.constrain(valTy, fTy, st.span);
+              }
+            }
           } else {
+            const writeConstraint = makeRecordTy(new Map([[st.target.field, { write: valTy }]]), true);
             solver.constrain(objTy, writeConstraint, st.span);
           }
         } else if (st.target.kind === "lv_index") {
           const objTy = checkExpr(st.target.object, inner, ctx);
           const idxTy = checkExpr(st.target.index, inner, ctx);
           const resolvedObj = solver.resolvePositive(objTy);
-          if (resolvedObj.kind === "array") {
+          if (resolvedObj.kind === "readonly_array") {
+            report("E_READONLY_INDEX_WRITE", `Cannot mutate element of ReadonlyArray (VERIFICATION_SPEC §4.3)`, st.target.span);
+          } else if (resolvedObj.kind === "array") {
             solver.constrain(idxTy, TY_NUMBER, st.target.index.span);
             solver.constrain(valTy, resolvedObj.elem, st.span);
           } else if (resolvedObj.kind === "struct" && resolvedObj.name === "Map") {
@@ -1397,11 +1618,25 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
         }
         const tpMap = new Map<string, Ty>();
         const args = sDecl.typeParams.map((tp, idx) => {
-          const t = expr.typeArgs?.[idx] ? resolveType(expr.typeArgs[idx], ctx.typeParamMap) : solver.freshVar(0, true);
+          const t = expr.typeArgs?.[idx]
+            ? resolveType(expr.typeArgs[idx], ctx.typeParamMap)
+            : solver.freshVar(0, !sDecl.isReadonly);
           tpMap.set(tp.name, t);
           return t;
         });
         const expected = new Map(sDecl.fields.map((f) => [f.name, resolveType(f.type, tpMap, new Set(), new Set([sDecl.name]))]));
+        const structTy: Ty = {
+          kind: "struct",
+          name: sDecl.name,
+          typeArgs: args,
+          fields: expected,
+          isReadonly: sDecl.isReadonly,
+          invariantFields: structInvariantFields.get(sDecl.name),
+        };
+        if (expr.base) {
+          const baseTy = checkExpr(expr.base, scope, ctx);
+          solver.constrain(baseTy, structTy, expr.base.span);
+        }
         const provided = new Set<string>();
         for (const f of expr.fields) {
           provided.add(f.name);
@@ -1410,10 +1645,24 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
           if (!exp) report("E_UNKNOWN_FIELD", `Struct '${expr.name}' has no field '${f.name}'`, f.span);
           else solver.constrain(ft, exp, f.span);
         }
-        for (const k of expected.keys()) {
-          if (!provided.has(k)) report("E_MISSING_FIELD", `Missing required field '${k}' on struct '${expr.name}'`, expr.span);
+        if (!expr.base) {
+          for (const k of expected.keys()) {
+            if (!provided.has(k)) report("E_MISSING_FIELD", `Missing required field '${k}' on struct '${expr.name}'`, expr.span);
+          }
         }
-        return recordInfo({ kind: "struct", name: sDecl.name, typeArgs: args, fields: expected });
+        if (sDecl.isReadonly) {
+          for (const a of args) {
+            const ra = solver.resolvePositive(a);
+            if (ra.kind !== "var" && ra.kind !== "param" && !isDeeplyImmutable(ra, false)) {
+              report(
+                "E_MUTABLE_IN_READONLY_STRUCT",
+                `Type argument '${formatTy(ra)}' in readonly struct '${sDecl.name}' must be deeply immutable (VERIFICATION_SPEC §4.2)`,
+                expr.span
+              );
+            }
+          }
+        }
+        return recordInfo(structTy);
       }
 
       case "unary": {
@@ -1628,7 +1877,7 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
         const objTy = checkExpr(expr.object, scope, ctx);
         const idxTy = checkExpr(expr.index, scope, ctx);
         const res = solver.resolvePositive(objTy);
-        if (res.kind === "array") {
+        if (res.kind === "array" || res.kind === "readonly_array") {
           solver.constrain(idxTy, TY_NUMBER, expr.index.span);
           return recordInfo(makeOptionTy(res.elem));
         }
@@ -1762,7 +2011,13 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
       case "call": {
         const calleeName = expr.callee.kind === "ident" ? expr.callee.name : undefined;
         let argTys: Ty[];
-        if (
+        if (calleeName === "old") {
+          const innerCtx = ctx.inOld ? ctx : { ...ctx, inOld: true };
+          if (ctx.inOld) {
+            report("E_NESTED_OLD", `Nested 'old(old(...))' is not permitted (VERIFICATION_SPEC §3.3)`, expr.span);
+          }
+          argTys = expr.args.map((a) => checkExpr(a, scope, innerCtx));
+        } else if (
           (calleeName === "map" || calleeName === "filter") &&
           expr.args.length === 2 &&
           expr.args[1].kind === "lambda"
@@ -1818,6 +2073,7 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
       }
 
       case "loop_expr": {
+        if (expr.contracts) checkLoopContracts(expr.contracts, scope, ctx);
         const prevLoop = ctx.inLoop;
         ctx.inLoop = true;
         checkBlock(expr.body, scope, ctx);
@@ -1829,6 +2085,7 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
       case "while_expr": {
         const condTy = checkExpr(expr.cond, scope, ctx);
         solver.constrain(condTy, TY_BOOLEAN, expr.cond.span);
+        if (expr.contracts) checkLoopContracts(expr.contracts, scope, ctx);
         const prevLoop = ctx.inLoop;
         ctx.inLoop = true;
         checkBlock(expr.body, scope, ctx);
@@ -1841,11 +2098,37 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
         const elemTy = requireIterableElem(iterTy, expr.iter.span);
         const loopScope = scope.child();
         loopScope.set(expr.binding, { type: elemTy, weak: false });
+        if (expr.contracts) checkLoopContracts(expr.contracts, loopScope, ctx);
         const prevLoop = ctx.inLoop;
         ctx.inLoop = true;
         checkBlock(expr.body, loopScope, ctx);
         ctx.inLoop = prevLoop;
         return recordInfo(TY_NULL);
+      }
+
+      case "quantifier": {
+        const domTy = checkExpr(expr.domain, scope, ctx);
+        const resDom = solver.resolvePositive(domTy);
+        let elemTy: Ty;
+        if (resDom.kind === "array" || resDom.kind === "readonly_array") {
+          elemTy = resDom.elem;
+        } else if (resDom.kind === "struct" && resDom.name === "Range") {
+          elemTy = TY_NUMBER;
+        } else if (resDom.kind === "var") {
+          elemTy = solver.freshVar();
+        } else {
+          report(
+            "E_QUANTIFIER_DOMAIN",
+            `Quantifier '${expr.quant}' domain must be Range, Array[T], or ReadonlyArray[T], got '${formatTy(resDom)}' (VERIFICATION_SPEC §5.5)`,
+            expr.domain.span
+          );
+          elemTy = TY_TOP;
+        }
+        const qScope = scope.child();
+        qScope.set(expr.binding, { type: elemTy, weak: false });
+        const bodyTy = checkExpr(expr.body, qScope, ctx);
+        solver.constrain(bodyTy, TY_BOOLEAN, expr.body.span);
+        return recordInfo(TY_BOOLEAN);
       }
 
       case "return_expr": {
@@ -1979,6 +2262,28 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
       if (name === "assert") {
         if (argTys[0]) solver.constrain(argTys[0], TY_BOOLEAN, expr.args[0].span);
         return TY_NULL;
+      }
+      if (name === "assume") {
+        if (argTys.length !== 1) {
+          report("E_ARITY", `'assume' expects 1 boolean argument, got ${argTys.length}`, expr.span);
+        } else {
+          solver.constrain(argTys[0], TY_BOOLEAN, expr.args[0].span);
+        }
+        ctx.usesAssume = true;
+        return TY_NULL;
+      }
+      if (name === "old") {
+        if (!ctx.inSpec || !ctx.allowOld) {
+          report("E_OLD_OUTSIDE_SPEC", `'old(...)' is only valid inside 'ensures' and loop 'invariant' clauses (VERIFICATION_SPEC §3.3)`, expr.span);
+        }
+        if (ctx.inOld) {
+          report("E_NESTED_OLD", `Nested 'old(old(...))' is not permitted (VERIFICATION_SPEC §3.3)`, expr.span);
+        }
+        if (argTys.length !== 1) {
+          report("E_ARITY", `'old' expects 1 argument, got ${argTys.length}`, expr.span);
+          return TY_TOP;
+        }
+        return argTys[0];
       }
       if (name === "assert_eq") {
         if (argTys.length === 2) {
@@ -2153,7 +2458,396 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
     return retVar;
   };
 
-  // Pass 5: Type-check all function bodies, impl methods, and tests
+  // Contract checking helpers (VERIFICATION_SPEC §3, §5)
+  const exprMentionsIdent = (e: Expr, target: string): boolean => {
+    switch (e.kind) {
+      case "ident":
+        return e.name === target;
+      case "binary":
+      case "pipe":
+        return exprMentionsIdent(e.left, target) || exprMentionsIdent(e.right, target);
+      case "unary":
+        return exprMentionsIdent(e.operand, target);
+      case "is_expr":
+      case "try_prop":
+        return exprMentionsIdent(e.expr, target);
+      case "field":
+        return exprMentionsIdent(e.object, target);
+      case "index":
+        return exprMentionsIdent(e.object, target) || exprMentionsIdent(e.index, target);
+      case "method_call":
+        return exprMentionsIdent(e.object, target) || e.args.some((a) => exprMentionsIdent(a, target));
+      case "call":
+        return exprMentionsIdent(e.callee, target) || e.args.some((a) => exprMentionsIdent(a, target));
+      case "if_expr":
+        return (
+          exprMentionsIdent(e.cond, target) ||
+          blockMentionsIdent(e.thenBranch, target) ||
+          Boolean(e.elseBranch && exprMentionsIdent(e.elseBranch, target))
+        );
+      case "match_expr":
+        return (
+          exprMentionsIdent(e.scrutinee, target) ||
+          e.arms.some((a) => Boolean(a.guard && exprMentionsIdent(a.guard, target)) || exprMentionsIdent(a.body, target))
+        );
+      case "quantifier":
+        return exprMentionsIdent(e.domain, target) || (e.binding !== target && exprMentionsIdent(e.body, target));
+      case "block":
+        return blockMentionsIdent(e, target);
+      case "array_lit":
+      case "tuple_lit":
+        return e.elems.some((x) => exprMentionsIdent(x, target));
+      case "record_lit":
+        return e.fields.some((f) => exprMentionsIdent(f.value, target));
+      case "struct_lit":
+        return Boolean(e.base && exprMentionsIdent(e.base, target)) || e.fields.some((f) => exprMentionsIdent(f.value, target));
+      case "template_str":
+        return e.parts.some((p) => p.kind === "expr" && exprMentionsIdent(p.expr, target));
+      case "lambda":
+        return !e.params.some((p) => p.name === target) && exprMentionsIdent(e.body, target);
+      default:
+        return false;
+    }
+  };
+
+  const blockMentionsIdent = (b: BlockExpr, target: string): boolean => {
+    for (const s of b.stmts) {
+      if (s.kind === "let_stmt" && exprMentionsIdent(s.init, target)) return true;
+      if (s.kind === "expr_stmt" && exprMentionsIdent(s.expr, target)) return true;
+    }
+    return Boolean(b.tail && exprMentionsIdent(b.tail, target));
+  };
+
+  const MUTATING_METHODS = new Set(["push", "pop", "set", "add", "delete", "clear"]);
+  const findSpecMutation = (e: Expr): Span | undefined => {
+    switch (e.kind) {
+      case "block":
+        for (const s of e.stmts) {
+          if (s.kind === "assign_stmt") return s.span;
+          if (s.kind === "let_stmt") {
+            const m = findSpecMutation(s.init);
+            if (m) return m;
+          } else if (s.kind === "expr_stmt") {
+            const m = findSpecMutation(s.expr);
+            if (m) return m;
+          }
+        }
+        return e.tail ? findSpecMutation(e.tail) : undefined;
+      case "method_call": {
+        if (MUTATING_METHODS.has(e.method)) return e.span;
+        const o = findSpecMutation(e.object);
+        if (o) return o;
+        for (const a of e.args) {
+          const m = findSpecMutation(a);
+          if (m) return m;
+        }
+        return undefined;
+      }
+      case "call": {
+        if (e.callee.kind === "ident") {
+          const f = fnDecls.get(e.callee.name);
+          if (f?.contracts?.modifies && f.contracts.modifies.length > 0) return e.span;
+        }
+        const c = findSpecMutation(e.callee);
+        if (c) return c;
+        for (const a of e.args) {
+          const m = findSpecMutation(a);
+          if (m) return m;
+        }
+        return undefined;
+      }
+      case "binary":
+      case "pipe":
+        return findSpecMutation(e.left) ?? findSpecMutation(e.right);
+      case "unary":
+        return findSpecMutation(e.operand);
+      case "is_expr":
+      case "try_prop":
+        return findSpecMutation(e.expr);
+      case "field":
+        return findSpecMutation(e.object);
+      case "index":
+        return findSpecMutation(e.object) ?? findSpecMutation(e.index);
+      case "if_expr":
+        return findSpecMutation(e.cond) ?? findSpecMutation(e.thenBranch) ?? (e.elseBranch ? findSpecMutation(e.elseBranch) : undefined);
+      case "match_expr": {
+        const s = findSpecMutation(e.scrutinee);
+        if (s) return s;
+        for (const a of e.arms) {
+          if (a.guard) {
+            const g = findSpecMutation(a.guard);
+            if (g) return g;
+          }
+          const b = findSpecMutation(a.body);
+          if (b) return b;
+        }
+        return undefined;
+      }
+      case "quantifier":
+        return findSpecMutation(e.domain) ?? findSpecMutation(e.body);
+      case "array_lit":
+      case "tuple_lit":
+        for (const el of e.elems) {
+          const m = findSpecMutation(el);
+          if (m) return m;
+        }
+        return undefined;
+      case "record_lit":
+        for (const f of e.fields) {
+          const m = findSpecMutation(f.value);
+          if (m) return m;
+        }
+        return undefined;
+      case "struct_lit":
+        if (e.base) {
+          const b = findSpecMutation(e.base);
+          if (b) return b;
+        }
+        for (const f of e.fields) {
+          const m = findSpecMutation(f.value);
+          if (m) return m;
+        }
+        return undefined;
+      default:
+        return undefined;
+    }
+  };
+
+  const checkSpecExpr = (expr: Expr, scope: Scope, baseCtx: CheckCtx, allowOld: boolean): Ty => {
+    const specCtx: CheckCtx = {
+      ...baseCtx,
+      currentFn: undefined, // do not pollute function call graph with spec calls
+      effects: new Set(),
+      inSpec: true,
+      allowOld,
+      inOld: false,
+      inTest: false,
+    };
+    const ty = checkExpr(expr, scope, specCtx);
+    if (specCtx.effects.size > 0) {
+      report(
+        "E_EFFECTFUL_SPEC",
+        `Specification expression must be pure; found effect(s): ${Array.from(specCtx.effects).join(", ")} (VERIFICATION_SPEC §5.2)`,
+        expr.span
+      );
+    }
+    const mutSpan = findSpecMutation(expr);
+    if (mutSpan) {
+      report(
+        "E_MUTATING_SPEC",
+        `Specification expression cannot perform mutations (VERIFICATION_SPEC §5.2)`,
+        mutSpan
+      );
+    }
+    return ty;
+  };
+
+  const checkDecreasesMeasure = (expr: Expr, scope: Scope, ctx: CheckCtx): void => {
+    const ty = solver.resolvePositive(checkSpecExpr(expr, scope, ctx, false));
+    const ok =
+      ty.kind === "var" ||
+      ty.kind === "param" ||
+      (ty.kind === "prim" && (ty.name === "bigint" || ty.name === "number" || ty.name === "boolean")) ||
+      ty.kind === "enum" ||
+      (ty.kind === "struct" && Boolean(ty.isReadonly));
+    if (!ok) {
+      report(
+        "E_DECREASES_TYPE",
+        `'decreases' measure must have type bigint, number, boolean, enum, or readonly struct; got '${formatTy(ty)}' (VERIFICATION_SPEC §5.1)`,
+        expr.span
+      );
+    }
+  };
+
+  const checkLoopContracts = (contracts: LoopContractsAst, scope: Scope, ctx: CheckCtx): void => {
+    for (const inv of contracts.invariants) {
+      const ty = checkSpecExpr(inv.expr, scope, ctx, true);
+      solver.constrain(ty, TY_BOOLEAN, inv.span);
+    }
+    for (const dec of contracts.decreases) {
+      for (const e of dec.exprs) checkDecreasesMeasure(e, scope, ctx);
+    }
+  };
+
+  const checkFnContracts = (
+    contracts: ContractClausesAst,
+    scope: Scope,
+    ctx: CheckCtx,
+    retTy: Ty,
+    paramNames: Set<string>
+  ): void => {
+    for (const req of contracts.requires) {
+      const ty = checkSpecExpr(req.expr, scope, ctx, false);
+      solver.constrain(ty, TY_BOOLEAN, req.span);
+    }
+    for (const ens of contracts.ensures) {
+      const ensScope = scope.child();
+      if (ens.binder) {
+        ensScope.set(ens.binder, { type: retTy, weak: false });
+      } else {
+        if (paramNames.has("result") && exprMentionsIdent(ens.expr, "result")) {
+          report(
+            "E_CONTRACT_RESULT_SHADOWED",
+            `Parameter 'result' shadows implicit return binder in 'ensures'; use explicit 'ensures (r) => ...' (VERIFICATION_SPEC §3.3)`,
+            ens.span
+          );
+        } else {
+          ensScope.set("result", { type: retTy, weak: false });
+        }
+      }
+      const ty = checkSpecExpr(ens.expr, ensScope, ctx, true);
+      solver.constrain(ty, TY_BOOLEAN, ens.span);
+    }
+    for (const mod of contracts.modifies) {
+      const targetTy = solver.resolvePositive(checkExpr(mod.target, scope, { ...ctx, currentFn: undefined, effects: new Set() }));
+      if (targetTy.kind !== "var" && targetTy.kind !== "param" && isDeeplyImmutable(targetTy, false)) {
+        report(
+          "E_MODIFIES_IMMUTABLE",
+          `'modifies' target has deeply immutable type '${formatTy(targetTy)}' (VERIFICATION_SPEC §4.2)`,
+          mod.span
+        );
+      }
+    }
+    for (const dec of contracts.decreases) {
+      for (const e of dec.exprs) checkDecreasesMeasure(e, scope, ctx);
+    }
+  };
+
+  // Pass 5: Type-check all struct invariants, trait/effect/extern contracts, function bodies, impl methods, and tests
+  for (const s of structs.values()) {
+    if (!s.invariants || s.invariants.length === 0) continue;
+    const tpMap = new Map<string, Ty>();
+    const args: Ty[] = [];
+    for (const tp of s.typeParams) {
+      const p: Ty = { kind: "param", name: tp.name, bounds: tp.bounds.map((b) => b.name) };
+      tpMap.set(tp.name, p);
+      args.push(p);
+    }
+    const fields = new Map<string, Ty>();
+    for (const f of s.fields) {
+      fields.set(f.name, resolveType(f.type, tpMap, new Set(), new Set([s.name])));
+    }
+    const selfTy: Ty = {
+      kind: "struct",
+      name: s.name,
+      typeArgs: args,
+      fields,
+      isReadonly: s.isReadonly,
+      invariantFields: structInvariantFields.get(s.name),
+    };
+    const scope = new Scope();
+    scope.set("self", { type: selfTy, weak: false });
+    const ctx: CheckCtx = {
+      currentImplStruct: s.name,
+      expectedRet: TY_BOOLEAN,
+      typeParamMap: tpMap,
+      effects: new Set(),
+      paramFnNames: new Set(),
+      isEffectPolymorphic: false,
+      inLoop: false,
+      mockedEffects: new Set(),
+      inTest: false,
+    };
+    for (const inv of s.invariants) {
+      const ty = checkSpecExpr(inv.expr, scope, ctx, false);
+      solver.constrain(ty, TY_BOOLEAN, inv.span);
+    }
+  }
+
+  for (const t of traits.values()) {
+    const baseMap = new Map<string, Ty>();
+    for (const tp of t.typeParams) baseMap.set(tp.name, { kind: "param", name: tp.name, bounds: tp.bounds.map((b) => b.name) });
+    baseMap.set("Self", { kind: "param", name: "Self", bounds: [t.name] });
+    for (const m of t.methods) {
+      if (!m.contracts) continue;
+      const tpMap = new Map(baseMap);
+      for (const tp of m.typeParams) tpMap.set(tp.name, { kind: "param", name: tp.name, bounds: tp.bounds.map((b) => b.name) });
+      const scope = new Scope();
+      const paramNames = new Set<string>();
+      if (m.hasSelf) scope.set("self", { type: tpMap.get("Self")!, weak: false });
+      for (const p of m.params) {
+        scope.set(p.name, { type: p.type ? resolveType(p.type, tpMap) : TY_TOP, weak: false });
+        paramNames.add(p.name);
+      }
+      const retTy = resolveType(m.retType, tpMap);
+      checkFnContracts(
+        m.contracts,
+        scope,
+        {
+          expectedRet: retTy,
+          typeParamMap: tpMap,
+          effects: new Set(),
+          paramFnNames: new Set(),
+          isEffectPolymorphic: false,
+          inLoop: false,
+          mockedEffects: new Set(),
+          inTest: false,
+        },
+        retTy,
+        paramNames
+      );
+    }
+  }
+
+  for (const eff of effectDecls.values()) {
+    if (!eff.decl) continue;
+    for (const m of eff.decl.methods) {
+      if (!m.contracts) continue;
+      const tpMap = new Map<string, Ty>();
+      for (const tp of m.typeParams) tpMap.set(tp.name, { kind: "param", name: tp.name, bounds: tp.bounds.map((b) => b.name) });
+      const scope = new Scope();
+      const paramNames = new Set<string>();
+      for (const p of m.params) {
+        scope.set(p.name, { type: p.type ? resolveType(p.type, tpMap) : TY_TOP, weak: false });
+        paramNames.add(p.name);
+      }
+      const retTy = resolveType(m.retType, tpMap);
+      checkFnContracts(
+        m.contracts,
+        scope,
+        {
+          expectedRet: retTy,
+          typeParamMap: tpMap,
+          effects: new Set(),
+          paramFnNames: new Set(),
+          isEffectPolymorphic: false,
+          inLoop: false,
+          mockedEffects: new Set(),
+          inTest: false,
+        },
+        retTy,
+        paramNames
+      );
+    }
+  }
+
+  for (const ext of externs.values()) {
+    if (!ext.contracts) continue;
+    const scope = new Scope();
+    const paramNames = new Set<string>();
+    for (const p of ext.params) {
+      scope.set(p.name, { type: p.type ? resolveType(p.type, new Map()) : TY_TOP, weak: false });
+      paramNames.add(p.name);
+    }
+    const retTy = resolveType(ext.retType, new Map());
+    checkFnContracts(
+      ext.contracts,
+      scope,
+      {
+        expectedRet: retTy,
+        typeParamMap: new Map(),
+        effects: new Set(),
+        paramFnNames: new Set(),
+        isEffectPolymorphic: false,
+        inLoop: false,
+        mockedEffects: new Set(),
+        inTest: false,
+      },
+      retTy,
+      paramNames
+    );
+  }
+
   const checkFnBody = (fn: FnDecl, info?: CheckedFnInfo, selfType?: Ty): void => {
     const scope = new Scope();
     const tpMap = new Map<string, Ty>();
@@ -2165,16 +2859,19 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
       if (fn.hasSelf) scope.set("self", { type: selfType, weak: false });
     }
     const paramFnNames = new Set<string>();
+    const paramNames = new Set<string>();
     const params = info
       ? info.params
       : fn.params.map((p) => ({ name: p.name, type: p.type ? resolveType(p.type, tpMap) : solver.freshVar() }));
     for (const p of params) {
       scope.set(p.name, { type: p.type, weak: false });
+      paramNames.add(p.name);
       if (p.type.kind === "fn" || p.type.kind === "var") paramFnNames.add(p.name);
     }
     const expectedRet = info ? info.retType : fn.retType ? resolveType(fn.retType, tpMap) : solver.freshVar();
     const ctx: CheckCtx = {
       currentFn: info?.name,
+      currentImplStruct: selfType?.kind === "struct" ? selfType.name : undefined,
       expectedRet,
       typeParamMap: tpMap,
       effects: new Set(),
@@ -2183,12 +2880,17 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
       inLoop: false,
       mockedEffects: new Set(),
       inTest: false,
+      usesAssume: false,
     };
     const bodyTy = checkBlock(fn.body, scope, ctx);
     solver.constrain(bodyTy, expectedRet, fn.body.span);
+    if (fn.contracts) {
+      checkFnContracts(fn.contracts, scope, ctx, expectedRet, paramNames);
+    }
     if (info) {
       info.inferredEffects = new Set(ctx.effects);
       info.isEffectPolymorphic = ctx.isEffectPolymorphic;
+      if (ctx.usesAssume) info.usesAssume = true;
     }
   };
 
@@ -2271,6 +2973,7 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
     program,
     moduleName,
     structs,
+    structInvariantFields,
     enums,
     traits,
     effects: effectDecls,
@@ -2291,6 +2994,8 @@ function substituteParams(ty: Ty, map: Map<string, Ty>): Ty {
       return map.get(ty.name) ?? ty;
     case "array":
       return makeArrayTy(substituteParams(ty.elem, map));
+    case "readonly_array":
+      return makeReadonlyArrayTy(substituteParams(ty.elem, map));
     case "js_ref":
       return { kind: "js_ref", inner: substituteParams(ty.inner, map) };
     case "tuple":
@@ -2300,7 +3005,14 @@ function substituteParams(ty: Ty, map: Map<string, Ty>): Ty {
     case "struct": {
       const fields = new Map<string, Ty>();
       for (const [k, v] of ty.fields.entries()) fields.set(k, substituteParams(v, map));
-      return { kind: "struct", name: ty.name, typeArgs: ty.typeArgs.map((a) => substituteParams(a, map)), fields };
+      return {
+        kind: "struct",
+        name: ty.name,
+        typeArgs: ty.typeArgs.map((a) => substituteParams(a, map)),
+        fields,
+        isReadonly: ty.isReadonly,
+        invariantFields: ty.invariantFields,
+      };
     }
     case "record": {
       const fields = new Map<string, FieldPolarity>();
@@ -2583,6 +3295,9 @@ function checkBuiltinMethod(
       if (argTys[1]) solver.constrain(argTys[1], recv.elem, span);
       return { id: "arr.set", ret: makeResultTy(TY_NULL, makeMutRecordTy({ code: TY_STRING, message: TY_STRING }, true)) };
     }
+    if (method === "freeze") {
+      return { id: "arr.freeze", ret: makeReadonlyArrayTy(recv.elem) };
+    }
     if (method === "map" && argTys[0]) {
       const b = solver.freshVar();
       solver.constrain(argTys[0], { kind: "fn", params: [recv.elem], effects: makeEffectSet([], [solver.freshEffectVar()]), ret: b }, span);
@@ -2610,6 +3325,15 @@ function checkBuiltinMethod(
       if (fr.kind === "fn") for (const e of fr.effects.fixed) ctx.effects.add(e);
       if (rawArgs[1]?.kind === "ident" && ctx.paramFnNames.has(rawArgs[1].name)) ctx.isEffectPolymorphic = true;
       return { id: "iter.reduce", ret: accVar };
+    }
+  }
+
+  // ReadonlyArray methods (covariant, immutable VERIFICATION_SPEC §4.3)
+  if (recv.kind === "readonly_array") {
+    if (method === "len") return { id: "roarr.len", ret: TY_NUMBER };
+    if (method === "get") {
+      if (argTys[0]) solver.constrain(argTys[0], TY_NUMBER, span);
+      return { id: "roarr.get", ret: makeOptionTy(recv.elem) };
     }
   }
 
@@ -2802,6 +3526,7 @@ function typeAstMentionsAny(t: TypeAst, tpSet: Set<string>): boolean {
     case "t_named":
       return tpSet.has(t.name) || t.typeArgs.some((a) => typeAstMentionsAny(a, tpSet));
     case "t_array":
+    case "t_readonly_array":
       return typeAstMentionsAny(t.elem, tpSet);
     case "t_tuple":
       return t.elems.some((e) => typeAstMentionsAny(e, tpSet));
@@ -2916,7 +3641,9 @@ export function collectReifiedGenericFns(checked: CheckedProgram): Map<string, s
       case "record_lit":
         return e.fields.some((f) => exprUsesReified(f.value, tpSet));
       case "struct_lit":
-        return e.fields.some((f) => exprUsesReified(f.value, tpSet));
+        return Boolean(e.base && exprUsesReified(e.base, tpSet)) || e.fields.some((f) => exprUsesReified(f.value, tpSet));
+      case "quantifier":
+        return exprUsesReified(e.domain, tpSet) || exprUsesReified(e.body, tpSet);
       case "template_str":
         return e.parts.some((p) => p.kind === "expr" && exprUsesReified(p.expr, tpSet));
       case "return_expr":

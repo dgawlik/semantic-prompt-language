@@ -15,6 +15,7 @@ export type TrapCode =
   | "NonFiniteNumber"
   | "IndexOutOfBounds"
   | "UnmockedEffect"
+  | "ContractViolation"
   | "Panic"
   | "InternalInvariant";
 
@@ -55,6 +56,7 @@ export type TypeKind =
   | "Enum"
   | "Tuple"
   | "Array"
+  | "ReadonlyArray"
   | "Function"
   | "Union"
   | "Interface"
@@ -91,6 +93,8 @@ export interface TypeDescriptor {
   readonly elem?: TypeDescriptor;
   readonly tupleElems?: readonly TypeDescriptor[];
   readonly unionMembers?: readonly TypeDescriptor[];
+  readonly isReadonly?: boolean;
+  readonly invariantCheck?: (self: unknown) => boolean;
 }
 
 export function attachMeta<T extends object>(obj: T, desc: TypeDescriptor): T {
@@ -168,6 +172,20 @@ export function makeArrayDesc(elem: TypeDescriptor): TypeDescriptor {
     variants: Object.freeze([]),
     constructors: Object.freeze([]),
     elem,
+  });
+}
+
+export function makeReadonlyArrayDesc(elem: TypeDescriptor): TypeDescriptor {
+  return Object.freeze({
+    name: `ReadonlyArray[${elem.name}]`,
+    module: "std::core",
+    kind: "ReadonlyArray",
+    typeArgs: Object.freeze([elem]),
+    fields: Object.freeze([]),
+    variants: Object.freeze([]),
+    constructors: Object.freeze([]),
+    elem,
+    isReadonly: true,
   });
 }
 
@@ -302,9 +320,10 @@ export function createPendingDesc(moduleName: string, name: string, kind: TypeKi
 export function finalizeStructDesc(
   target: TypeDescriptor,
   fields: FieldDescriptor[],
-  typeArgs: TypeDescriptor[] = []
+  typeArgs: TypeDescriptor[] = [],
+  options?: { isReadonly?: boolean; invariantCheck?: (self: unknown) => boolean }
 ): TypeDescriptor {
-  const built = makeStructDesc(target.module, target.name, fields, typeArgs);
+  const built = makeStructDesc(target.module, target.name, fields, typeArgs, options);
   Object.assign(target as unknown as Record<string, unknown>, built);
   return Object.freeze(target);
 }
@@ -323,7 +342,8 @@ export function makeStructDesc(
   moduleName: string,
   name: string,
   fields: FieldDescriptor[],
-  typeArgs: TypeDescriptor[] = []
+  typeArgs: TypeDescriptor[] = [],
+  options?: { isReadonly?: boolean; invariantCheck?: (self: unknown) => boolean }
 ): TypeDescriptor {
   const frozenFields = Object.freeze(fields.map((f) => Object.freeze({ ...f })));
   const ctorRef: { desc?: TypeDescriptor } = {};
@@ -348,7 +368,15 @@ export function makeStructDesc(
         }
         obj[f.name] = args[i];
       }
-      return Ok(attachMeta(obj, ctorRef.desc!));
+      attachMeta(obj, ctorRef.desc!);
+      if (options?.invariantCheck && !options.invariantCheck(obj)) {
+        return Err({
+          code: "InvariantViolation",
+          message: `Struct '${name}' invariant failed during construction`,
+        });
+      }
+      if (options?.isReadonly) Object.freeze(obj);
+      return Ok(obj);
     },
   });
 
@@ -360,6 +388,8 @@ export function makeStructDesc(
     fields: frozenFields,
     variants: Object.freeze([]),
     constructors: Object.freeze([ctor]),
+    isReadonly: options?.isReadonly,
+    invariantCheck: options?.invariantCheck,
   });
   ctorRef.desc = desc;
   return desc;
@@ -511,6 +541,14 @@ export function splRuntimeMatches(val: unknown, desc: TypeDescriptor): boolean {
     if (valMeta && valMeta.kind === "Array" && valMeta.elem) {
       return descEquals(valMeta.elem, elemDesc);
     }
+    if (valMeta && valMeta.kind === "ReadonlyArray") return false;
+    return val.every((item) => splRuntimeMatches(item, elemDesc));
+  }
+  if (desc.kind === "ReadonlyArray") {
+    if (!Array.isArray(val)) return false;
+    const elemDesc = desc.elem ?? DESC_OBJECT;
+    // ReadonlyArray[T] is strictly covariant in T
+    if (valMeta && valMeta.kind === "Array") return false;
     return val.every((item) => splRuntimeMatches(item, elemDesc));
   }
   if (desc.kind === "Tuple" && desc.tupleElems) {
@@ -873,6 +911,17 @@ export function splArray<T>(elemDesc: TypeDescriptor, items: T[]): T[] {
   return attachMeta([...items], makeArrayDesc(elemDesc));
 }
 
+export function splReadonlyArray<T>(elemDesc: TypeDescriptor, items: readonly T[]): readonly T[] {
+  const copy = attachMeta([...items], makeReadonlyArrayDesc(elemDesc));
+  return Object.freeze(copy);
+}
+
+export function splArrayFreeze<T>(arr: readonly T[]): readonly T[] {
+  const meta = splMeta(arr);
+  const elemDesc = meta.elem ?? DESC_OBJECT;
+  return splReadonlyArray(elemDesc, arr);
+}
+
 export function splTuple<T extends unknown[]>(elemDescs: TypeDescriptor[], items: T): Readonly<T> {
   const arr = [...items] as T;
   attachMeta(arr, makeTupleDesc(elemDescs));
@@ -889,7 +938,27 @@ export function splRecord<T extends Record<string, unknown>>(obj: T, desc?: Type
 }
 
 export function splStruct<T extends Record<string, unknown>>(desc: TypeDescriptor, obj: T): T {
-  return attachMeta({ ...obj }, desc);
+  const copy = attachMeta({ ...obj }, desc);
+  if (desc.invariantCheck && !desc.invariantCheck(copy)) {
+    throw new SplTrap("ContractViolation", `Struct '${desc.name}' invariant violated upon construction`);
+  }
+  if (desc.isReadonly) Object.freeze(copy);
+  return copy;
+}
+
+export function splStructUpdate<T extends Record<string, unknown>>(
+  desc: TypeDescriptor,
+  base: T,
+  overrides: Partial<T>
+): T {
+  const next: Record<string, unknown> = {};
+  for (const f of desc.fields) {
+    next[f.name] = base[f.name];
+  }
+  for (const [k, v] of Object.entries(overrides)) {
+    next[k] = v;
+  }
+  return splStruct(desc, next as T);
 }
 
 export function splIndexGet<T>(container: unknown, index: unknown): SplOption<T> {
@@ -1336,6 +1405,8 @@ interface FromJsWorkItem {
 export function splFromJs<T>(desc: TypeDescriptor, raw: unknown): SplResult<T, { code: string; message: string; path: string }> {
   const visited = new Map<object, unknown>();
   const worklist: FromJsWorkItem[] = [];
+  const postFreeze: object[] = [];
+  const postInvariants: Array<{ obj: object; desc: TypeDescriptor; path: string }> = [];
 
   const convertRoot = (val: unknown, d: TypeDescriptor, p: string): { ok: true; value: unknown } | { ok: false; err: { code: string; message: string; path: string } } => {
     if (d.kind === "JsValue") return { ok: true, value: val };
@@ -1432,17 +1503,18 @@ export function splFromJs<T>(desc: TypeDescriptor, raw: unknown): SplResult<T, {
       return { ok: false, err: { code: "UnionMismatch", message: `Value does not match any member of '${d.name}'`, path: p } };
     }
 
-    if (d.kind === "Array") {
+    if (d.kind === "Array" || d.kind === "ReadonlyArray") {
       if (!Array.isArray(val)) {
-        return { ok: false, err: { code: "TypeMismatch", message: `Expected Array, got ${val === null ? "null" : typeof val}`, path: p } };
+        return { ok: false, err: { code: "TypeMismatch", message: `Expected ${d.kind}, got ${val === null ? "null" : typeof val}`, path: p } };
       }
       if (visited.has(val)) return { ok: true, value: visited.get(val)! };
       const elemDesc = d.elem ?? DESC_OBJECT;
-      const clone = splArray(elemDesc, new Array(val.length));
+      const clone = attachMeta(new Array(val.length), d.kind === "ReadonlyArray" ? makeReadonlyArrayDesc(elemDesc) : makeArrayDesc(elemDesc));
       visited.set(val, clone);
       for (let i = 0; i < val.length; i++) {
         worklist.push({ target: clone, key: i, raw: val[i], desc: elemDesc, path: `${p}[${i}]` });
       }
+      if (d.kind === "ReadonlyArray") postFreeze.push(clone);
       return { ok: true, value: clone };
     }
 
@@ -1473,6 +1545,10 @@ export function splFromJs<T>(desc: TypeDescriptor, raw: unknown): SplResult<T, {
           return { ok: false, err: { code: "MissingField", message: `Missing required field '${f.name}' for '${d.name}'`, path: `${p}.${f.name}` } };
         }
         worklist.push({ target: clone, key: f.name, raw: rawRec[f.name], desc: f.type, path: `${p}.${f.name}` });
+      }
+      if (d.kind === "Struct") {
+        if (d.invariantCheck) postInvariants.push({ obj: clone, desc: d, path: p });
+        if (d.isReadonly) postFreeze.push(clone);
       }
       return { ok: true, value: clone };
     }
@@ -1536,6 +1612,19 @@ export function splFromJs<T>(desc: TypeDescriptor, raw: unknown): SplResult<T, {
     const conv = convertRoot(item.raw, item.desc, item.path);
     if (!conv.ok) return Err(conv.err);
     (item.target as Record<string | number, unknown>)[item.key] = conv.value;
+  }
+
+  for (const check of postInvariants) {
+    if (check.desc.invariantCheck && !check.desc.invariantCheck(check.obj)) {
+      return Err({
+        code: "InvariantViolation",
+        message: `Struct '${check.desc.name}' invariant violated on FFI input`,
+        path: check.path,
+      });
+    }
+  }
+  for (const fObj of postFreeze) {
+    Object.freeze(fObj);
   }
 
   return Ok(root.value as T, desc);
@@ -1860,10 +1949,10 @@ export function splMaterialize<T>(desc: TypeDescriptor, val: unknown): SplResult
     }
 
     try {
-      // Array[U]
-      if (d.kind === "Array") {
+      // Array[U] / ReadonlyArray[U]
+      if (d.kind === "Array" || d.kind === "ReadonlyArray") {
         if (!Array.isArray(v)) {
-          return { ok: false, err: { code: "TypeMismatch", message: `Expected Array, got ${splTypeName(v)}`, path: p } };
+          return { ok: false, err: { code: "TypeMismatch", message: `Expected ${d.kind}, got ${splTypeName(v)}`, path: p } };
         }
         const elemDesc = d.elem ?? DESC_OBJECT;
         const out: unknown[] = [];
@@ -1872,7 +1961,7 @@ export function splMaterialize<T>(desc: TypeDescriptor, val: unknown): SplResult
           if (!sub.ok) return sub;
           out.push(sub.value);
         }
-        return { ok: true, value: splArray(elemDesc, out) };
+        return { ok: true, value: d.kind === "ReadonlyArray" ? splReadonlyArray(elemDesc, out) : splArray(elemDesc, out) };
       }
 
       // Tuple
@@ -2076,7 +2165,8 @@ export function splExportWrap(
   fnName: string,
   paramDescs: TypeDescriptor[],
   isAsync: boolean,
-  impl: (...args: unknown[]) => unknown
+  impl: (...args: unknown[]) => unknown,
+  requiresCheck?: (...args: unknown[]) => boolean
 ): (...args: unknown[]) => unknown {
   if (isAsync) {
     return async (...rawArgs: unknown[]) => {
@@ -2091,6 +2181,9 @@ export function splExportWrap(
           throw new SplFfiError(e.code, `Invalid argument #${i} to '${fnName}': ${e.message}`, e.path);
         }
         checked.push(res._values![0]);
+      }
+      if (requiresCheck && !requiresCheck(...checked)) {
+        throw new SplFfiError("ContractViolation", `Precondition (requires) failed on exported function '${fnName}'`);
       }
       const out = await impl(...checked);
       return splToJs(out);
@@ -2109,6 +2202,9 @@ export function splExportWrap(
       }
       checked.push(res._values![0]);
     }
+    if (requiresCheck && !requiresCheck(...checked)) {
+      throw new SplFfiError("ContractViolation", `Precondition (requires) failed on exported function '${fnName}'`);
+    }
     return splToJs(impl(...checked));
   };
 }
@@ -2119,7 +2215,12 @@ function splArgToJs(v: unknown): unknown {
   return splToJs(v);
 }
 
-export function splCallJs<T>(retDesc: TypeDescriptor, fn: (...args: unknown[]) => unknown, args: unknown[]): SplResult<T, { code: string; message: string }> {
+export function splCallJs<T>(
+  retDesc: TypeDescriptor,
+  fn: (...args: unknown[]) => unknown,
+  args: unknown[],
+  ensuresCheck?: (val: unknown) => boolean
+): SplResult<T, { code: string; message: string }> {
   try {
     const raw = fn(...args.map(splArgToJs));
     const normalizedRaw = retDesc === DESC_NULL && raw === undefined ? null : raw;
@@ -2127,6 +2228,12 @@ export function splCallJs<T>(retDesc: TypeDescriptor, fn: (...args: unknown[]) =
     if (isEnumTag(converted, "Result", "Err")) {
       const e = converted._values![0] as { code: string; message: string; path: string };
       return Err({ code: e.code, message: `${e.message} (at ${e.path})` });
+    }
+    if (ensuresCheck && !ensuresCheck(converted._values![0])) {
+      return Err({
+        code: "E_EXTERN_CONTRACT",
+        message: "Extern function postcondition (ensures) violated on JS return value",
+      });
     }
     return converted as SplResult<T, { code: string; message: string }>;
   } catch (err) {
@@ -2137,7 +2244,8 @@ export function splCallJs<T>(retDesc: TypeDescriptor, fn: (...args: unknown[]) =
 export async function splCallJsAsync<T>(
   retDesc: TypeDescriptor,
   fn: (...args: unknown[]) => Promise<unknown>,
-  args: unknown[]
+  args: unknown[],
+  ensuresCheck?: (val: unknown) => boolean
 ): Promise<SplResult<T, { code: string; message: string }>> {
   try {
     const raw = await fn(...args.map(splArgToJs));
@@ -2147,10 +2255,23 @@ export async function splCallJsAsync<T>(
       const e = converted._values![0] as { code: string; message: string; path: string };
       return Err({ code: e.code, message: `${e.message} (at ${e.path})` });
     }
+    if (ensuresCheck && !ensuresCheck(converted._values![0])) {
+      return Err({
+        code: "E_EXTERN_CONTRACT",
+        message: "Async extern function postcondition (ensures) violated on JS return value",
+      });
+    }
     return converted as SplResult<T, { code: string; message: string }>;
   } catch (err) {
     return Err({ code: "JsException", message: err instanceof Error ? err.message : String(err) });
   }
+}
+
+export function splCheckEffectEnsures<T>(val: T, ensuresCheck: (v: T) => boolean, label: string): T {
+  if (!ensuresCheck(val)) {
+    throw new SplTrap("ContractViolation", `Effect '${label}' postcondition (ensures) violated by handler`);
+  }
+  return val;
 }
 
 // ============================================================================
@@ -2484,8 +2605,35 @@ export const stdMath = {
   },
 };
 
+export function splContractCheck(kind: string, cond: boolean, msg?: string): null {
+  if (!cond) throw new SplTrap("ContractViolation", msg ?? `Contract (${kind}) violated`);
+  return null;
+}
+
+export function splAssume(cond: boolean, msg = "Assumption failed"): null {
+  return splContractCheck("assume", cond, msg);
+}
+
+export function splForall<T>(domain: unknown, pred: (item: T) => boolean): boolean {
+  const next = splIter(domain);
+  while (true) {
+    const step = next();
+    if (!isEnumTag(step, "Option", "Some")) return true;
+    if (!pred(step._values![0] as T)) return false;
+  }
+}
+
+export function splExists<T>(domain: unknown, pred: (item: T) => boolean): boolean {
+  const next = splIter(domain);
+  while (true) {
+    const step = next();
+    if (!isEnumTag(step, "Option", "Some")) return false;
+    if (pred(step._values![0] as T)) return true;
+  }
+}
+
 export function splAssert(cond: boolean, msg = "Assertion failed"): null {
-  if (!cond) throw new SplTrap("Panic", msg);
+  if (!cond) throw new SplTrap("ContractViolation", msg);
   return null;
 }
 

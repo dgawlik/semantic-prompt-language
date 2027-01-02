@@ -304,6 +304,8 @@ function rewriteProgramDecls(
         return { ...t, name: mapTypeName(t.name), typeArgs: t.typeArgs.map(rwType) };
       case "t_array":
         return { ...t, elem: rwType(t.elem) };
+      case "t_readonly_array":
+        return { ...t, elem: rwType(t.elem) };
       case "t_tuple":
         return { ...t, elems: t.elems.map(rwType) };
       case "t_record":
@@ -414,6 +416,7 @@ function rewriteProgramDecls(
           ...e,
           name: mapTypeName(e.name),
           typeArgs: e.typeArgs?.map(rwType),
+          base: e.base ? rwExpr(e.base, locals) : undefined,
           fields: e.fields.map((f) => ({ ...f, value: rwExpr(f.value, locals) })),
         };
       case "unary":
@@ -495,6 +498,11 @@ function rewriteProgramDecls(
         const loopLocals = new Set(locals);
         loopLocals.add(e.binding);
         return { ...e, iter: rwExpr(e.iter, locals), body: rwBlock(e.body, loopLocals) };
+      }
+      case "quantifier": {
+        const qLocals = new Set(locals);
+        qLocals.add(e.binding);
+        return { ...e, domain: rwExpr(e.domain, locals), body: rwExpr(e.body, qLocals) };
       }
       case "return_expr":
         return { ...e, value: e.value ? rwExpr(e.value, locals) : undefined };
