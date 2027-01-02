@@ -5,4 +5,4 @@ kind = "lib"
 entry = "src/lib.spl"
 
 [test]
-timeout_ms = 10000
+timeout_ms = 5000

@@ -1,0 +1,101 @@
+module emitter;
+
+import self::types::{YamlValue, YamlError, StringifyOptions, default_options, codec_error};
+import self::chars::{repeat_str, join_strs, sort_strings};
+import self::scalar::{format_scalar_string};
+
+fn is_non_empty_collection(val: YamlValue) -> boolean {
+  match val {
+    YamlValue::Seq(xs) => xs.len() > 0,
+    YamlValue::Map(m) => m.len() > 0,
+    _ => false,
+  }
+}
+
+fn emit_scalar(val: YamlValue) -> string {
+  match val {
+    YamlValue::Null => "null",
+    YamlValue::Bool(b) => if b { "true" } else { "false" },
+    YamlValue::Num(n) => (if n == 0 { 0 } else { n }).to[string](),
+    YamlValue::Str(s) => format_scalar_string(s),
+    YamlValue::Seq(_) => "[]",
+    YamlValue::Map(_) => "{}",
+  }
+}
+
+fn emit_node(val: YamlValue, indent_cols: number, depth: number, opts: StringifyOptions, path: string) -> Result[string, YamlError] {
+  if depth > opts.max_depth {
+    return Err(codec_error("MaxDepthExceeded", `YAML stringify exceeded max depth (${opts.max_depth.to[string]()})`, path));
+  }
+  let pad = repeat_str(" ", indent_cols);
+  match val {
+    YamlValue::Seq(items) => {
+      if items.len() == 0 {
+        return Ok("[]");
+      }
+      let lines: Array[string] = [];
+      let i = 0;
+      while i < items.len() {
+        let item = match items[i] {
+          Some(v) => v,
+          None => YamlValue::Null,
+        };
+        let item_path = `${path}[${i.to[string]()}]`;
+        if is_non_empty_collection(item) {
+          let child = emit_node(item, indent_cols + opts.indent, depth + 1, opts, item_path)?;
+          lines.push(pad + "-\n" + child);
+        } else {
+          lines.push(pad + "- " + emit_scalar(item));
+        }
+        i = i + 1;
+      }
+      Ok(join_strs(lines, "\n"))
+    },
+    YamlValue::Map(m) => {
+      if m.len() == 0 {
+        return Ok("{}");
+      }
+      let keys: Array[string] = [];
+      for entry in m {
+        keys.push(entry.0);
+      }
+      let ordered_keys = if opts.sort_keys { sort_strings(keys) } else { keys };
+      let lines: Array[string] = [];
+      for k in ordered_keys {
+        let fk = format_scalar_string(k);
+        let v = match m.get(k) {
+          Some(val_v) => val_v,
+          None => YamlValue::Null,
+        };
+        let field_path = `${path}.${k}`;
+        if is_non_empty_collection(v) {
+          let child = emit_node(v, indent_cols + opts.indent, depth + 1, opts, field_path)?;
+          lines.push(pad + fk + ":\n" + child);
+        } else {
+          lines.push(pad + fk + ": " + emit_scalar(v));
+        }
+      }
+      Ok(join_strs(lines, "\n"))
+    },
+    _ => Ok(emit_scalar(val)),
+  }
+}
+
+pub fn stringify_yaml_with(val: YamlValue, opts: StringifyOptions) -> Result[string, YamlError] {
+  if (opts.indent < 1) or (opts.indent > 8) {
+    return Err(codec_error("InvalidOption", "StringifyOptions.indent must be between 1 and 8", "$"));
+  }
+  if opts.max_depth < 1 {
+    return Err(codec_error("InvalidOption", "StringifyOptions.max_depth must be at least 1", "$"));
+  }
+  let body = emit_node(val, 0, 0, opts, "$")?;
+  if opts.trailing_newline {
+    Ok(body + "\n")
+  } else {
+    Ok(body)
+  }
+}
+
+pub fn stringify_yaml(val: YamlValue) -> Result[string, YamlError] {
+  stringify_yaml_with(val, default_options())
+}

@@ -1,0 +1,525 @@
+module scalar;
+
+import self::types::{YamlValue, YamlError, parse_error};
+import self::chars::{
+  char_at,
+  slice_str,
+  slice_from,
+  is_digit,
+  is_oct_digit,
+  is_hex_digit,
+  hex_value,
+  code_point_to_string,
+  parse_unsigned_radix,
+  is_space_or_tab,
+  trim_ws,
+};
+
+pub fn is_null_literal(s: string) -> boolean {
+  (s == "") or (s == "~") or (s == "null") or (s == "Null") or (s == "NULL")
+}
+
+pub fn is_true_literal(s: string) -> boolean {
+  (s == "true") or (s == "True") or (s == "TRUE")
+}
+
+pub fn is_false_literal(s: string) -> boolean {
+  (s == "false") or (s == "False") or (s == "FALSE")
+}
+
+pub fn is_non_finite_literal(s: string) -> boolean {
+  (s == ".inf")
+    or (s == ".Inf")
+    or (s == ".INF")
+    or (s == "+.inf")
+    or (s == "+.Inf")
+    or (s == "+.INF")
+    or (s == "-.inf")
+    or (s == "-.Inf")
+    or (s == "-.INF")
+    or (s == ".nan")
+    or (s == ".NaN")
+    or (s == ".NAN")
+}
+
+pub fn is_decimal_int_syntax(s: string) -> boolean {
+  let n = s.len();
+  if n == 0 {
+    return false;
+  }
+  let i = 0;
+  let first = char_at(s, 0);
+  if (first == "+") or (first == "-") {
+    i = 1;
+  }
+  if i >= n {
+    return false;
+  }
+  while i < n {
+    if !(is_digit(char_at(s, i))) {
+      return false;
+    }
+    i = i + 1;
+  }
+  true
+}
+
+pub fn is_octal_int_syntax(s: string) -> boolean {
+  if !(s.starts_with("0o")) {
+    return false;
+  }
+  let n = s.len();
+  if n <= 2 {
+    return false;
+  }
+  let i = 2;
+  while i < n {
+    if !(is_oct_digit(char_at(s, i))) {
+      return false;
+    }
+    i = i + 1;
+  }
+  true
+}
+
+pub fn is_hex_int_syntax(s: string) -> boolean {
+  if !(s.starts_with("0x")) {
+    return false;
+  }
+  let n = s.len();
+  if n <= 2 {
+    return false;
+  }
+  let i = 2;
+  while i < n {
+    if !(is_hex_digit(char_at(s, i))) {
+      return false;
+    }
+    i = i + 1;
+  }
+  true
+}
+
+pub fn is_float_syntax(s: string) -> boolean {
+  let n = s.len();
+  if n == 0 {
+    return false;
+  }
+  let i = 0;
+  let first = char_at(s, 0);
+  if (first == "+") or (first == "-") {
+    i = 1;
+  }
+  if i >= n {
+    return false;
+  }
+  let int_digits = 0;
+  let done_int = false;
+  while (i < n) and (!done_int) {
+    if is_digit(char_at(s, i)) {
+      int_digits = int_digits + 1;
+      i = i + 1;
+    } else {
+      done_int = true;
+    }
+  }
+  let has_dot = false;
+  let frac_digits = 0;
+  if (i < n) and (char_at(s, i) == ".") {
+    has_dot = true;
+    i = i + 1;
+    let done_frac = false;
+    while (i < n) and (!done_frac) {
+      if is_digit(char_at(s, i)) {
+        frac_digits = frac_digits + 1;
+        i = i + 1;
+      } else {
+        done_frac = true;
+      }
+    }
+  }
+  if (int_digits == 0) and (frac_digits == 0) {
+    return false;
+  }
+  let has_exp = false;
+  if (i < n) and ((char_at(s, i) == "e") or (char_at(s, i) == "E")) {
+    has_exp = true;
+    i = i + 1;
+    if (i < n) and ((char_at(s, i) == "+") or (char_at(s, i) == "-")) {
+      i = i + 1;
+    }
+    let exp_digits = 0;
+    let done_exp = false;
+    while (i < n) and (!done_exp) {
+      if is_digit(char_at(s, i)) {
+        exp_digits = exp_digits + 1;
+        i = i + 1;
+      } else {
+        done_exp = true;
+      }
+    }
+    if exp_digits == 0 {
+      return false;
+    }
+  };
+  (i == n) and (has_dot or has_exp)
+}
+
+pub fn looks_like_yaml_number(s: string) -> boolean {
+  is_decimal_int_syntax(s) or is_octal_int_syntax(s) or is_hex_int_syntax(s) or is_float_syntax(s)
+}
+
+pub fn resolve_plain_scalar(raw: string, line: number, col: number) -> Result[YamlValue, YamlError] {
+  if is_null_literal(raw) {
+    return Ok(YamlValue::Null);
+  }
+  if is_true_literal(raw) {
+    return Ok(YamlValue::Bool(true));
+  }
+  if is_false_literal(raw) {
+    return Ok(YamlValue::Bool(false));
+  }
+  if is_non_finite_literal(raw) {
+    return Err(parse_error("NonFiniteNumber", `Non-finite YAML float '${raw}' is forbidden in SPL`, line, col));
+  }
+  if is_octal_int_syntax(raw) {
+    return match parse_unsigned_radix(slice_from(raw, 2), 8) {
+      Some(n) => Ok(YamlValue::Num(n)),
+      None => Err(parse_error("NonFiniteNumber", `Octal integer '${raw}' overflows finite number`, line, col)),
+    };
+  }
+  if is_hex_int_syntax(raw) {
+    return match parse_unsigned_radix(slice_from(raw, 2), 16) {
+      Some(n) => Ok(YamlValue::Num(n)),
+      None => Err(parse_error("NonFiniteNumber", `Hex integer '${raw}' overflows finite number`, line, col)),
+    };
+  }
+  if is_decimal_int_syntax(raw) or is_float_syntax(raw) {
+    return match raw.try_to[number]() {
+      Ok(n) => Ok(YamlValue::Num(if n == 0 { 0 } else { n })),
+      Err(_) => Err(parse_error("NonFiniteNumber", `Numeric literal '${raw}' overflows finite number`, line, col)),
+    };
+  }
+  Ok(YamlValue::Str(raw))
+}
+
+pub fn yaml_scalar_to_key(val: YamlValue, line: number, col: number) -> Result[string, YamlError] {
+  match val {
+    YamlValue::Str(s) => Ok(s),
+    YamlValue::Null => Ok("null"),
+    YamlValue::Bool(b) => Ok(if b { "true" } else { "false" }),
+    YamlValue::Num(n) => Ok(n.to[string]()),
+    YamlValue::Seq(_) => Err(parse_error("UnsupportedKey", "Complex sequence mapping keys are not supported", line, col)),
+    YamlValue::Map(_) => Err(parse_error("UnsupportedKey", "Complex mapping keys are not supported", line, col)),
+  }
+}
+
+pub fn parse_hex_escape(src: string, start: number, count: number, line: number, col: number) -> Result[string, YamlError] {
+  if (start + count) > src.len() {
+    return Err(parse_error("InvalidEscape", "Truncated hex/unicode escape sequence", line, col));
+  }
+  let digits = slice_str(src, start, start + count);
+  let cp = match parse_unsigned_radix(digits, 16) {
+    Some(n) => n,
+    None => {
+      return Err(parse_error("InvalidEscape", `Invalid hex escape '${digits}'`, line, col));
+    },
+  };
+  match code_point_to_string(cp) {
+    Some(ch) => Ok(ch),
+    None => Err(parse_error("InvalidEscape", `Invalid Unicode code point in escape '${digits}'`, line, col)),
+  }
+}
+
+pub fn decode_double_quoted_at(src: string, start: number, line: number, col: number) -> Result[(string, number), YamlError] {
+  let n = src.len();
+  if (start >= n) or (char_at(src, start) != "\"") {
+    return Err(parse_error("ParseError", "Expected '\"'", line, col));
+  }
+  let i = start + 1;
+  let out = "";
+  let cur_line = line;
+  while i < n {
+    let ch = char_at(src, i);
+    if ch == "\"" {
+      return Ok((out, i + 1));
+    }
+    if ch == "\\" {
+      i = i + 1;
+      if i >= n {
+        return Err(parse_error("UnterminatedString", "Unterminated escape in double-quoted string", cur_line, col));
+      }
+      let esc = char_at(src, i);
+      if esc == "\n" {
+        // Escaped line break: skip newline and leading horizontal whitespace on next line
+        cur_line = cur_line + 1;
+        i = i + 1;
+        let skip_ws = true;
+        while (i < n) and skip_ws {
+          if is_space_or_tab(char_at(src, i)) {
+            i = i + 1;
+          } else {
+            skip_ws = false;
+          }
+        }
+      } else if esc == "0" {
+        out = out + "\0";
+        i = i + 1;
+      } else if esc == "a" {
+        let c = code_point_to_string(7).unwrap_or("");
+        out = out + c;
+        i = i + 1;
+      } else if esc == "b" {
+        let c = code_point_to_string(8).unwrap_or("");
+        out = out + c;
+        i = i + 1;
+      } else if (esc == "t") or (esc == "\t") {
+        out = out + "\t";
+        i = i + 1;
+      } else if esc == "n" {
+        out = out + "\n";
+        i = i + 1;
+      } else if esc == "v" {
+        let c = code_point_to_string(11).unwrap_or("");
+        out = out + c;
+        i = i + 1;
+      } else if esc == "f" {
+        let c = code_point_to_string(12).unwrap_or("");
+        out = out + c;
+        i = i + 1;
+      } else if esc == "r" {
+        out = out + "\r";
+        i = i + 1;
+      } else if esc == "e" {
+        let c = code_point_to_string(27).unwrap_or("");
+        out = out + c;
+        i = i + 1;
+      } else if esc == " " {
+        out = out + " ";
+        i = i + 1;
+      } else if esc == "\"" {
+        out = out + "\"";
+        i = i + 1;
+      } else if esc == "/" {
+        out = out + "/";
+        i = i + 1;
+      } else if esc == "\\" {
+        out = out + "\\";
+        i = i + 1;
+      } else if esc == "N" {
+        let c = code_point_to_string(133).unwrap_or("");
+        out = out + c;
+        i = i + 1;
+      } else if esc == "_" {
+        let c = code_point_to_string(160).unwrap_or("");
+        out = out + c;
+        i = i + 1;
+      } else if esc == "L" {
+        let c = code_point_to_string(8232).unwrap_or("");
+        out = out + c;
+        i = i + 1;
+      } else if esc == "P" {
+        let c = code_point_to_string(8233).unwrap_or("");
+        out = out + c;
+        i = i + 1;
+      } else if esc == "x" {
+        let decoded = parse_hex_escape(src, i + 1, 2, cur_line, col)?;
+        out = out + decoded;
+        i = i + 3;
+      } else if esc == "u" {
+        let decoded = parse_hex_escape(src, i + 1, 4, cur_line, col)?;
+        out = out + decoded;
+        i = i + 5;
+      } else if esc == "U" {
+        let decoded = parse_hex_escape(src, i + 1, 8, cur_line, col)?;
+        out = out + decoded;
+        i = i + 9;
+      } else {
+        return Err(parse_error("InvalidEscape", `Unknown escape sequence '\\${esc}'`, cur_line, col));
+      }
+    } else if ch == "\n" {
+      // Fold multiline double-quoted line breaks (YAML 1.2 §7.3.1)
+      let trimmed_len = out.len();
+      let trim_done = false;
+      while (trimmed_len > 0) and (!trim_done) {
+        if is_space_or_tab(char_at(out, trimmed_len - 1)) {
+          trimmed_len = trimmed_len - 1;
+        } else {
+          trim_done = true;
+        }
+      }
+      out = slice_str(out, 0, trimmed_len);
+      let nl_count = 0;
+      let scan_nl = true;
+      while (i < n) and scan_nl {
+        let c2 = char_at(src, i);
+        if c2 == "\n" {
+          nl_count = nl_count + 1;
+          cur_line = cur_line + 1;
+          i = i + 1;
+        } else if is_space_or_tab(c2) {
+          i = i + 1;
+        } else {
+          scan_nl = false;
+        }
+      }
+      if nl_count == 1 {
+        out = out + " ";
+      } else {
+        let k = 1;
+        while k < nl_count {
+          out = out + "\n";
+          k = k + 1;
+        }
+      }
+    } else {
+      out = out + ch;
+      i = i + 1;
+    }
+  }
+  Err(parse_error("UnterminatedString", "Unterminated double-quoted string", cur_line, col))
+}
+
+pub fn decode_single_quoted_at(src: string, start: number, line: number, col: number) -> Result[(string, number), YamlError] {
+  let n = src.len();
+  if (start >= n) or (char_at(src, start) != "'") {
+    return Err(parse_error("ParseError", "Expected \"'\"", line, col));
+  }
+  let i = start + 1;
+  let out = "";
+  let cur_line = line;
+  while i < n {
+    let ch = char_at(src, i);
+    if ch == "'" {
+      if ((i + 1) < n) and (char_at(src, i + 1) == "'") {
+        out = out + "'";
+        i = i + 2;
+      } else {
+        return Ok((out, i + 1));
+      }
+    } else if ch == "\n" {
+      let trimmed_len = out.len();
+      let trim_done = false;
+      while (trimmed_len > 0) and (!trim_done) {
+        if is_space_or_tab(char_at(out, trimmed_len - 1)) {
+          trimmed_len = trimmed_len - 1;
+        } else {
+          trim_done = true;
+        }
+      }
+      out = slice_str(out, 0, trimmed_len);
+      let nl_count = 0;
+      let scan_nl = true;
+      while (i < n) and scan_nl {
+        let c2 = char_at(src, i);
+        if c2 == "\n" {
+          nl_count = nl_count + 1;
+          cur_line = cur_line + 1;
+          i = i + 1;
+        } else if is_space_or_tab(c2) {
+          i = i + 1;
+        } else {
+          scan_nl = false;
+        }
+      }
+      if nl_count == 1 {
+        out = out + " ";
+      } else {
+        let k = 1;
+        while k < nl_count {
+          out = out + "\n";
+          k = k + 1;
+        }
+      }
+    } else {
+      out = out + ch;
+      i = i + 1;
+    }
+  }
+  Err(parse_error("UnterminatedString", "Unterminated single-quoted string", cur_line, col))
+}
+
+pub fn is_yaml_indicator_start(ch: string) -> boolean {
+  (ch == "-")
+    or (ch == "?")
+    or (ch == ":")
+    or (ch == ",")
+    or (ch == "[")
+    or (ch == "]")
+    or (ch == "{")
+    or (ch == "}")
+    or (ch == "#")
+    or (ch == "&")
+    or (ch == "*")
+    or (ch == "!")
+    or (ch == "|")
+    or (ch == ">")
+    or (ch == "'")
+    or (ch == "\"")
+    or (ch == "%")
+    or (ch == "@")
+    or (ch == "`")
+}
+
+pub fn needs_quoting(s: string) -> boolean {
+  let n = s.len();
+  if n == 0 {
+    return true;
+  }
+  if is_null_literal(s) or is_true_literal(s) or is_false_literal(s) or is_non_finite_literal(s) {
+    return true;
+  }
+  if looks_like_yaml_number(s) {
+    return true;
+  }
+  if (s == "---") or (s == "...") {
+    return true;
+  }
+  let first = char_at(s, 0);
+  let last = char_at(s, n - 1);
+  if is_space_or_tab(first) or is_space_or_tab(last) {
+    return true;
+  }
+  if is_yaml_indicator_start(first) {
+    return true;
+  }
+  if (last == ":") {
+    return true;
+  }
+  let i = 0;
+  while i < n {
+    let ch = char_at(s, i);
+    // Control chars (including \0, \n, \r, \t) or DEL (0x7f)
+    if (ch < " ") or (ch == "\t") or (ch == "\n") or (ch == "\r") {
+      return true;
+    }
+    // Disallow flow indicators / quotes / backslash / colon-space / space-hash in plain strings
+    if (ch == "[") or (ch == "]") or (ch == "{") or (ch == "}") or (ch == ",") {
+      return true;
+    }
+    if (ch == ":") and ((i + 1) < n) and is_space_or_tab(char_at(s, i + 1)) {
+      return true;
+    }
+    if (ch == "#") and (i > 0) and is_space_or_tab(char_at(s, i - 1)) {
+      return true;
+    }
+    i = i + 1;
+  }
+  false
+}
+
+pub fn format_double_quoted(s: string) -> string {
+  // Use built-in json_stringify for exact UTF-16 control-char escaping (zero effects, JS + WasmGC)
+  match json_stringify(s) {
+    Ok(quoted) => quoted,
+    Err(_) => "\"" + s + "\"",
+  }
+}
+
+pub fn format_scalar_string(s: string) -> string {
+  if needs_quoting(s) {
+    format_double_quoted(s)
+  } else {
+    s
+  }
+}

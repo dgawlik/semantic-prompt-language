@@ -1,0 +1,1126 @@
+module parser;
+
+import self::types::{YamlValue, YamlError, parse_error};
+import self::chars::{
+  char_at,
+  slice_str,
+  slice_from,
+  repeat_str,
+  join_strs,
+  normalize_newlines,
+  is_space_or_tab,
+  is_digit,
+  trim_left_ws,
+  trim_right_ws,
+  trim_ws,
+  count_leading_spaces,
+  is_blank_line,
+};
+import self::scalar::{
+  resolve_plain_scalar,
+  yaml_scalar_to_key,
+  decode_double_quoted_at,
+  decode_single_quoted_at,
+};
+
+struct ParserState {
+  lines: Array[string],
+  idx: number,
+  max_depth: number,
+}
+
+struct FlowCursor {
+  st: ParserState,
+  cur: string,
+  pos: number,
+}
+
+fn line_at(st: ParserState, i: number) -> string {
+  match st.lines[i] {
+    Some(s) => s,
+    None => "",
+  }
+}
+
+fn has_more(st: ParserState) -> boolean {
+  st.idx < st.lines.len()
+}
+
+fn cur_line(st: ParserState) -> string {
+  line_at(st, st.idx)
+}
+
+fn cur_line_no(st: ParserState) -> number {
+  st.idx + 1
+}
+
+fn is_comment_or_blank(line: string) -> boolean {
+  let t = trim_left_ws(line);
+  (t.len() == 0) or t.starts_with("#")
+}
+
+fn is_doc_start_line(line: string) -> boolean {
+  if !(line.starts_with("---")) {
+    return false;
+  }
+  if line.len() == 3 {
+    return true;
+  }
+  let ch = char_at(line, 3);
+  is_space_or_tab(ch)
+}
+
+fn is_doc_end_line(line: string) -> boolean {
+  if !(line.starts_with("...")) {
+    return false;
+  }
+  if line.len() == 3 {
+    return true;
+  }
+  let rest = trim_left_ws(slice_from(line, 3));
+  (rest.len() == 0) or rest.starts_with("#")
+}
+
+fn is_seq_item_prefix(trimmed: string) -> boolean {
+  if !(trimmed.starts_with("-")) {
+    return false;
+  }
+  if trimmed.len() == 1 {
+    return true;
+  }
+  is_space_or_tab(char_at(trimmed, 1))
+}
+
+fn check_indent_tabs(line: string, line_no: number) -> Result[number, YamlError] {
+  let i = 0;
+  let n = line.len();
+  while i < n {
+    let ch = char_at(line, i);
+    if ch == " " {
+      i = i + 1;
+    } else if ch == "\t" {
+      return Err(parse_error("InvalidIndentation", "Tabs are not allowed for YAML block indentation", line_no, i + 1));
+    } else {
+      return Ok(i);
+    }
+  }
+  Ok(i)
+}
+
+fn skip_ignorable(st: ParserState) -> Result[Null, YamlError] {
+  let done = false;
+  while has_more(st) and (!done) {
+    let ln = cur_line(st);
+    if is_comment_or_blank(ln) {
+      st.idx = st.idx + 1;
+    } else {
+      done = true;
+    }
+  }
+  Ok(null)
+}
+
+fn check_unsupported_prefix(s: string, line_no: number, col: number) -> Result[Null, YamlError] {
+  if s.starts_with("&") {
+    return Err(parse_error("UnsupportedFeature", "YAML anchors (&) are not supported", line_no, col));
+  }
+  if s.starts_with("*") {
+    return Err(parse_error("UnsupportedFeature", "YAML aliases (*) are not supported", line_no, col));
+  }
+  if s.starts_with("!") {
+    return Err(parse_error("UnsupportedFeature", "Explicit YAML tags (!) are not supported", line_no, col));
+  }
+  if (s == "?") or (s.starts_with("? ")) or (s.starts_with("?\t")) {
+    return Err(parse_error("UnsupportedFeature", "Explicit complex keys (?) are not supported", line_no, col));
+  }
+  Ok(null)
+}
+
+fn strip_inline_comment(s: string) -> string {
+  let n = s.len();
+  let i = 0;
+  let in_single = false;
+  let in_double = false;
+  let escaped = false;
+  let flow_depth = 0;
+  while i < n {
+    let ch = char_at(s, i);
+    if in_double {
+      if escaped {
+        escaped = false;
+      } else if ch == "\\" {
+        escaped = true;
+      } else if ch == "\"" {
+        in_double = false;
+      }
+    } else if in_single {
+      if ch == "'" {
+        if ((i + 1) < n) and (char_at(s, i + 1) == "'") {
+          i = i + 1;
+        } else {
+          in_single = false;
+        }
+      }
+    } else {
+      if ch == "\"" {
+        in_double = true;
+      } else if ch == "'" {
+        in_single = true;
+      } else if (ch == "[") or (ch == "{") {
+        flow_depth = flow_depth + 1;
+      } else if ((ch == "]") or (ch == "}")) and (flow_depth > 0) {
+        flow_depth = flow_depth - 1;
+      } else if (ch == "#") and (flow_depth == 0) {
+        if (i == 0) or is_space_or_tab(char_at(s, i - 1)) {
+          return trim_right_ws(slice_str(s, 0, i));
+        }
+      }
+    }
+    i = i + 1;
+  }
+  trim_right_ws(s)
+}
+
+fn find_mapping_colon(s: string) -> Option[number] {
+  let n = s.len();
+  let i = 0;
+  let in_single = false;
+  let in_double = false;
+  let escaped = false;
+  let flow_depth = 0;
+  let prev_was_quote_end = false;
+  while i < n {
+    let ch = char_at(s, i);
+    if in_double {
+      if escaped {
+        escaped = false;
+      } else if ch == "\\" {
+        escaped = true;
+      } else if ch == "\"" {
+        in_double = false;
+        prev_was_quote_end = true;
+      }
+    } else if in_single {
+      if ch == "'" {
+        if ((i + 1) < n) and (char_at(s, i + 1) == "'") {
+          i = i + 1;
+        } else {
+          in_single = false;
+          prev_was_quote_end = true;
+        }
+      }
+    } else {
+      if ch == "\"" {
+        in_double = true;
+        prev_was_quote_end = false;
+      } else if ch == "'" {
+        in_single = true;
+        prev_was_quote_end = false;
+      } else if (ch == "[") or (ch == "{") {
+        flow_depth = flow_depth + 1;
+        prev_was_quote_end = false;
+      } else if ((ch == "]") or (ch == "}")) and (flow_depth > 0) {
+        flow_depth = flow_depth - 1;
+        prev_was_quote_end = false;
+      } else if (ch == "#") and (flow_depth == 0) and ((i == 0) or is_space_or_tab(char_at(s, i - 1))) {
+        return None;
+      } else if (ch == ":") and (flow_depth == 0) {
+        let next_is_sep = ((i + 1) == n) or is_space_or_tab(char_at(s, i + 1));
+        if next_is_sep or prev_was_quote_end {
+          return Some(i);
+        }
+        prev_was_quote_end = false;
+      } else if !(is_space_or_tab(ch)) {
+        prev_was_quote_end = false;
+      }
+    }
+    i = i + 1;
+  }
+  None
+}
+
+fn check_trailing_after_quoted(rest: string, line_no: number, col: number) -> Result[Null, YamlError] {
+  let t = trim_left_ws(rest);
+  if (t.len() == 0) or t.starts_with("#") {
+    return Ok(null);
+  }
+  Err(parse_error("TrailingContent", `Unexpected trailing content after quoted scalar: '${t}'`, line_no, col))
+}
+
+fn collect_multiline_quoted(st: ParserState, first_segment: string, quote_ch: string, start_line: number, col: number) -> Result[string, YamlError] {
+  let acc = first_segment;
+  let done = false;
+  while !done {
+    let decoded = if quote_ch == "\"" {
+      decode_double_quoted_at(acc, 0, start_line, col)
+    } else {
+      decode_single_quoted_at(acc, 0, start_line, col)
+    };
+    match decoded {
+      Ok(pair) => {
+        let val = pair.0;
+        let end_pos = pair.1;
+        check_trailing_after_quoted(slice_from(acc, end_pos), cur_line_no(st), col)?;
+        st.idx = st.idx + 1;
+        return Ok(val);
+      },
+      Err(err) => {
+        if err.code == "UnterminatedString" {
+          if (st.idx + 1) < st.lines.len() {
+            st.idx = st.idx + 1;
+            let next_ln = cur_line(st);
+            if is_doc_start_line(next_ln) or is_doc_end_line(next_ln) {
+              return Err(err);
+            }
+            acc = acc + "\n" + next_ln;
+          } else {
+            return Err(err);
+          }
+        } else {
+          return Err(err);
+        }
+      },
+    }
+  }
+  Err(parse_error("UnterminatedString", "Unterminated quoted string", start_line, col))
+}
+
+// ============================================================================
+// Block Scalar Parser (`|` Literal & `>` Folded)
+// ============================================================================
+
+fn parse_block_scalar(st: ParserState, header: string, parent_indent: number, line_no: number, col: number) -> Result[YamlValue, YamlError] {
+  let style = char_at(header, 0);
+  let rest = slice_from(header, 1);
+  let chomp = "clip";
+  let explicit_indent = 0;
+  let i = 0;
+  let n = rest.len();
+  let saw_comment = false;
+  while (i < n) and (!saw_comment) {
+    let ch = char_at(rest, i);
+    if ch == "-" {
+      if chomp != "clip" {
+        return Err(parse_error("InvalidBlockScalar", "Duplicate chomping indicator in block scalar header", line_no, col + i + 1));
+      }
+      chomp = "strip";
+      i = i + 1;
+    } else if ch == "+" {
+      if chomp != "clip" {
+        return Err(parse_error("InvalidBlockScalar", "Duplicate chomping indicator in block scalar header", line_no, col + i + 1));
+      }
+      chomp = "keep";
+      i = i + 1;
+    } else if (ch >= "1") and (ch <= "9") {
+      if explicit_indent != 0 {
+        return Err(parse_error("InvalidBlockScalar", "Duplicate indentation indicator in block scalar header", line_no, col + i + 1));
+      }
+      explicit_indent = match ch.try_to[number]() {
+        Ok(d) => d,
+        Err(_) => 0,
+      };
+      i = i + 1;
+    } else if is_space_or_tab(ch) {
+      let after_ws = trim_left_ws(slice_from(rest, i));
+      if (after_ws.len() == 0) or after_ws.starts_with("#") {
+        saw_comment = true;
+      } else {
+        return Err(parse_error("InvalidBlockScalar", `Unexpected characters in block scalar header: '${after_ws}'`, line_no, col + i + 1));
+      }
+    } else {
+      return Err(parse_error("InvalidBlockScalar", `Invalid block scalar header character '${ch}'`, line_no, col + i + 1));
+    }
+  }
+
+  // Consume header line
+  st.idx = st.idx + 1;
+
+  let block_indent = if explicit_indent > 0 {
+    let base = if parent_indent < 0 { 0 } else { parent_indent };
+    base + explicit_indent
+  } else {
+    -1
+  };
+
+  let raw_lines: Array[string] = [];
+  let max_leading_blank_spaces = 0;
+  let scanning = true;
+  while has_more(st) and scanning {
+    let ln = cur_line(st);
+    if is_doc_start_line(ln) or is_doc_end_line(ln) {
+      scanning = false;
+    } else if is_blank_line(ln) {
+      let sp = count_leading_spaces(ln);
+      if (block_indent < 0) and (sp > max_leading_blank_spaces) {
+        max_leading_blank_spaces = sp;
+      }
+      raw_lines.push(ln);
+      st.idx = st.idx + 1;
+    } else {
+      let sp = count_leading_spaces(ln);
+      if block_indent < 0 {
+        let min_ind = if parent_indent < 0 { 0 } else { parent_indent + 1 };
+        if sp < min_ind {
+          scanning = false;
+        } else {
+          if sp < max_leading_blank_spaces {
+            return Err(parse_error("InvalidIndentation", "Leading empty line in block scalar is more indented than content", cur_line_no(st), 1));
+          }
+          block_indent = sp;
+          raw_lines.push(ln);
+          st.idx = st.idx + 1;
+        }
+      } else if sp < block_indent {
+        scanning = false;
+      } else {
+        raw_lines.push(ln);
+        st.idx = st.idx + 1;
+      }
+    }
+  }
+
+  if block_indent < 0 {
+    block_indent = 0;
+  }
+
+  // Strip block_indent spaces from each collected line
+  let content_lines: Array[string] = [];
+  for rl in raw_lines {
+    if is_blank_line(rl) {
+      if rl.len() > block_indent {
+        content_lines.push(slice_from(rl, block_indent));
+      } else {
+        content_lines.push("");
+      }
+    } else {
+      content_lines.push(slice_from(rl, block_indent));
+    }
+  }
+
+  // Separate trailing blank lines for chomping
+  let last_non_empty = content_lines.len() - 1;
+  let find_done = false;
+  while (last_non_empty >= 0) and (!find_done) {
+    let s = match content_lines[last_non_empty] {
+      Some(v) => v,
+      None => "",
+    };
+    if s.len() == 0 {
+      last_non_empty = last_non_empty - 1;
+    } else {
+      find_done = true;
+    }
+  }
+
+  let body_count = last_non_empty + 1;
+  let trailing_blanks = content_lines.len() - body_count;
+
+  let body_str = "";
+  if body_count > 0 {
+    if style == "|" {
+      let parts: Array[string] = [];
+      let k = 0;
+      while k < body_count {
+        match content_lines[k] {
+          Some(v) => parts.push(v),
+          None => {},
+        }
+        k = k + 1;
+      }
+      body_str = join_strs(parts, "\n");
+    } else {
+      // Folded style (`>`): fold single newline between normal lines into space;
+      // preserve blank lines and more-indented lines verbatim.
+      let k = 0;
+      let prev_was_more_indented = false;
+      let prev_was_blank = false;
+      while k < body_count {
+        let cur = match content_lines[k] {
+          Some(v) => v,
+          None => "",
+        };
+        let is_blank = cur.len() == 0;
+        let is_more_ind = (!is_blank) and is_space_or_tab(char_at(cur, 0));
+        if k == 0 {
+          body_str = cur;
+        } else if is_blank {
+          body_str = body_str + "\n";
+        } else if prev_was_blank {
+          if prev_was_more_indented {
+            body_str = body_str + "\n" + cur;
+          } else if is_more_ind {
+            body_str = body_str + "\n" + cur;
+          } else {
+            body_str = body_str + cur;
+          }
+        } else if prev_was_more_indented or is_more_ind {
+          body_str = body_str + "\n" + cur;
+        } else {
+          body_str = body_str + " " + cur;
+        }
+        if !is_blank {
+          prev_was_more_indented = is_more_ind;
+        }
+        prev_was_blank = is_blank;
+        k = k + 1;
+      }
+    }
+  }
+
+  let result = if chomp == "strip" {
+    body_str
+  } else if chomp == "keep" {
+    if body_count == 0 {
+      repeat_str("\n", trailing_blanks)
+    } else {
+      body_str + "\n" + repeat_str("\n", trailing_blanks)
+    }
+  } else {
+    // clip (default)
+    if body_count == 0 {
+      ""
+    } else {
+      body_str + "\n"
+    }
+  };
+  Ok(YamlValue::Str(result))
+}
+
+// ============================================================================
+// Flow Collection Parser (`[...]` and `{...}`)
+// ============================================================================
+
+fn fc_eof(fc: FlowCursor) -> boolean {
+  (fc.pos >= fc.cur.len()) and ((fc.st.idx + 1) >= fc.st.lines.len())
+}
+
+fn fc_advance_line(fc: FlowCursor) -> boolean {
+  if (fc.st.idx + 1) < fc.st.lines.len() {
+    fc.st.idx = fc.st.idx + 1;
+    fc.cur = cur_line(fc.st);
+    fc.pos = 0;
+    true
+  } else {
+    false
+  }
+}
+
+fn fc_skip_ws_and_comments(fc: FlowCursor) -> Result[Null, YamlError] {
+  let looping = true;
+  while looping {
+    let n = fc.cur.len();
+    while (fc.pos < n) and is_space_or_tab(char_at(fc.cur, fc.pos)) {
+      fc.pos = fc.pos + 1;
+    }
+    if (fc.pos < n) and (char_at(fc.cur, fc.pos) == "#") {
+      // Comment to end of line
+      fc.pos = n;
+    }
+    if fc.pos >= n {
+      if fc_advance_line(fc) {
+        if is_doc_start_line(fc.cur) or is_doc_end_line(fc.cur) {
+          return Err(parse_error("UnterminatedFlow", "Unexpected document marker inside flow collection", cur_line_no(fc.st), 1));
+        }
+      } else {
+        looping = false;
+      }
+    } else {
+      looping = false;
+    }
+  }
+  Ok(null)
+}
+
+fn fc_parse_quoted(fc: FlowCursor, quote_ch: string) -> Result[string, YamlError] {
+  let start_line = cur_line_no(fc.st);
+  let start_col = fc.pos + 1;
+  let acc = slice_from(fc.cur, fc.pos);
+  let line_start_offset = fc.pos;
+  let extra_lines = 0;
+  let done = false;
+  while !done {
+    let decoded = if quote_ch == "\"" {
+      decode_double_quoted_at(acc, 0, start_line, start_col)
+    } else {
+      decode_single_quoted_at(acc, 0, start_line, start_col)
+    };
+    match decoded {
+      Ok(pair) => {
+        let val = pair.0;
+        let end_pos = pair.1;
+        // Compute fc.pos within the current line
+        if extra_lines == 0 {
+          fc.pos = line_start_offset + end_pos;
+        } else {
+          // Find last '\n' inside acc[0..end_pos]
+          let last_nl = -1;
+          let k = 0;
+          while k < end_pos {
+            if char_at(acc, k) == "\n" {
+              last_nl = k;
+            }
+            k = k + 1;
+          }
+          fc.pos = (end_pos - last_nl) - 1;
+        }
+        return Ok(val);
+      },
+      Err(err) => {
+        if err.code == "UnterminatedString" {
+          if fc_advance_line(fc) {
+            if is_doc_start_line(fc.cur) or is_doc_end_line(fc.cur) {
+              return Err(err);
+            }
+            extra_lines = extra_lines + 1;
+            acc = acc + "\n" + fc.cur;
+          } else {
+            return Err(err);
+          }
+        } else {
+          return Err(err);
+        }
+      },
+    }
+  }
+  Err(parse_error("UnterminatedString", "Unterminated quoted string in flow collection", start_line, start_col))
+}
+
+fn is_flow_stop(ch: string) -> boolean {
+  (ch == ",") or (ch == "]") or (ch == "}") or (ch == "[") or (ch == "{")
+}
+
+fn fc_parse_plain_scalar(fc: FlowCursor, stop_on_colon: boolean) -> Result[YamlValue, YamlError] {
+  let start_line = cur_line_no(fc.st);
+  let start_col = fc.pos + 1;
+  let n = fc.cur.len();
+  let start = fc.pos;
+  let done = false;
+  while (fc.pos < n) and (!done) {
+    let ch = char_at(fc.cur, fc.pos);
+    if is_flow_stop(ch) {
+      done = true;
+    } else if (ch == "#") and ((fc.pos == start) or is_space_or_tab(char_at(fc.cur, fc.pos - 1))) {
+      done = true;
+    } else if stop_on_colon and (ch == ":") {
+      let next_ch = char_at(fc.cur, fc.pos + 1);
+      if ((fc.pos + 1) == n) or is_space_or_tab(next_ch) or is_flow_stop(next_ch) {
+        done = true;
+      } else {
+        fc.pos = fc.pos + 1;
+      }
+    } else {
+      fc.pos = fc.pos + 1;
+    }
+  }
+  let raw = trim_right_ws(slice_str(fc.cur, start, fc.pos));
+  check_unsupported_prefix(raw, start_line, start_col)?;
+  resolve_plain_scalar(raw, start_line, start_col)
+}
+
+fn fc_parse_flow_seq(fc: FlowCursor, depth: number) -> Result[YamlValue, YamlError] {
+  if depth > fc.st.max_depth {
+    return Err(parse_error("MaxDepthExceeded", `YAML nesting exceeded max depth (${fc.st.max_depth.to[string]()})`, cur_line_no(fc.st), fc.pos + 1));
+  }
+  // Consume '['
+  fc.pos = fc.pos + 1;
+  let items: Array[YamlValue] = [];
+  fc_skip_ws_and_comments(fc)?;
+  if (fc.pos < fc.cur.len()) and (char_at(fc.cur, fc.pos) == "]") {
+    fc.pos = fc.pos + 1;
+    return Ok(YamlValue::Seq(items));
+  }
+  let looping = true;
+  while looping {
+    fc_skip_ws_and_comments(fc)?;
+    if fc.pos >= fc.cur.len() {
+      return Err(parse_error("UnterminatedFlow", "Unterminated flow sequence '['", cur_line_no(fc.st), fc.pos + 1));
+    }
+    let ch = char_at(fc.cur, fc.pos);
+    if ch == "]" {
+      fc.pos = fc.pos + 1;
+      looping = false;
+    } else {
+      let elem = fc_parse_flow_node(fc, depth + 1)?;
+      items.push(elem);
+      fc_skip_ws_and_comments(fc)?;
+      if fc.pos >= fc.cur.len() {
+        return Err(parse_error("UnterminatedFlow", "Unterminated flow sequence '['", cur_line_no(fc.st), fc.pos + 1));
+      }
+      let sep = char_at(fc.cur, fc.pos);
+      if sep == "," {
+        fc.pos = fc.pos + 1;
+      } else if sep == "]" {
+        fc.pos = fc.pos + 1;
+        looping = false;
+      } else {
+        return Err(parse_error("ParseError", `Expected ',' or ']' in flow sequence, got '${sep}'`, cur_line_no(fc.st), fc.pos + 1));
+      }
+    }
+  }
+  Ok(YamlValue::Seq(items))
+}
+
+fn fc_parse_flow_map(fc: FlowCursor, depth: number) -> Result[YamlValue, YamlError] {
+  if depth > fc.st.max_depth {
+    return Err(parse_error("MaxDepthExceeded", `YAML nesting exceeded max depth (${fc.st.max_depth.to[string]()})`, cur_line_no(fc.st), fc.pos + 1));
+  }
+  // Consume '{'
+  fc.pos = fc.pos + 1;
+  let m = Map[string, YamlValue]();
+  fc_skip_ws_and_comments(fc)?;
+  if (fc.pos < fc.cur.len()) and (char_at(fc.cur, fc.pos) == "}") {
+    fc.pos = fc.pos + 1;
+    return Ok(YamlValue::Map(m));
+  }
+  let looping = true;
+  while looping {
+    fc_skip_ws_and_comments(fc)?;
+    if fc.pos >= fc.cur.len() {
+      return Err(parse_error("UnterminatedFlow", "Unterminated flow mapping '{'", cur_line_no(fc.st), fc.pos + 1));
+    }
+    let ch = char_at(fc.cur, fc.pos);
+    if ch == "}" {
+      fc.pos = fc.pos + 1;
+      looping = false;
+    } else {
+      let key_line = cur_line_no(fc.st);
+      let key_col = fc.pos + 1;
+      let key_str = if (ch == "\"") or (ch == "'") {
+        fc_parse_quoted(fc, ch)?
+      } else if (ch == "[") or (ch == "{") {
+        return Err(parse_error("UnsupportedKey", "Complex collection mapping keys are not supported", key_line, key_col));
+      } else {
+        let kv = fc_parse_plain_scalar(fc, true)?;
+        yaml_scalar_to_key(kv, key_line, key_col)?
+      };
+      if m.has(key_str) {
+        return Err(parse_error("DuplicateKey", `Duplicate mapping key '${key_str}'`, key_line, key_col));
+      }
+      fc_skip_ws_and_comments(fc)?;
+      if (fc.pos >= fc.cur.len()) or (char_at(fc.cur, fc.pos) != ":") {
+        return Err(parse_error("ParseError", `Expected ':' after flow mapping key '${key_str}'`, cur_line_no(fc.st), fc.pos + 1));
+      }
+      fc.pos = fc.pos + 1;
+      fc_skip_ws_and_comments(fc)?;
+      let val = if (fc.pos < fc.cur.len()) and ((char_at(fc.cur, fc.pos) == ",") or (char_at(fc.cur, fc.pos) == "}")) {
+        YamlValue::Null
+      } else {
+        fc_parse_flow_node(fc, depth + 1)?
+      };
+      m.set(key_str, val);
+      fc_skip_ws_and_comments(fc)?;
+      if fc.pos >= fc.cur.len() {
+        return Err(parse_error("UnterminatedFlow", "Unterminated flow mapping '{'", cur_line_no(fc.st), fc.pos + 1));
+      }
+      let sep = char_at(fc.cur, fc.pos);
+      if sep == "," {
+        fc.pos = fc.pos + 1;
+      } else if sep == "}" {
+        fc.pos = fc.pos + 1;
+        looping = false;
+      } else {
+        return Err(parse_error("ParseError", `Expected ',' or '}' in flow mapping, got '${sep}'`, cur_line_no(fc.st), fc.pos + 1));
+      }
+    }
+  }
+  Ok(YamlValue::Map(m))
+}
+
+fn fc_parse_flow_node(fc: FlowCursor, depth: number) -> Result[YamlValue, YamlError] {
+  fc_skip_ws_and_comments(fc)?;
+  if fc.pos >= fc.cur.len() {
+    return Err(parse_error("UnexpectedEOF", "Unexpected end of input in flow collection", cur_line_no(fc.st), fc.pos + 1));
+  }
+  let ch = char_at(fc.cur, fc.pos);
+  let rest = slice_from(fc.cur, fc.pos);
+  check_unsupported_prefix(rest, cur_line_no(fc.st), fc.pos + 1)?;
+  if ch == "[" {
+    fc_parse_flow_seq(fc, depth)
+  } else if ch == "{" {
+    fc_parse_flow_map(fc, depth)
+  } else if (ch == "\"") or (ch == "'") {
+    let s = fc_parse_quoted(fc, ch)?;
+    Ok(YamlValue::Str(s))
+  } else {
+    fc_parse_plain_scalar(fc, false)
+  }
+}
+
+fn parse_flow_entry(st: ParserState, segment: string, depth: number) -> Result[YamlValue, YamlError] {
+  let fc = FlowCursor {
+    st: st,
+    cur: segment,
+    pos: 0,
+  };
+  let val = fc_parse_flow_node(fc, depth)?;
+  let tail = trim_left_ws(slice_from(fc.cur, fc.pos));
+  if (tail.len() > 0) and (!(tail.starts_with("#"))) {
+    return Err(parse_error("TrailingContent", `Unexpected trailing content after flow collection: '${tail}'`, cur_line_no(fc.st), fc.pos + 1));
+  }
+  st.idx = st.idx + 1;
+  Ok(val)
+}
+
+// ============================================================================
+// Block Parser (Mappings, Sequences, Inline Values, Multiline Plain Scalars)
+// ============================================================================
+
+fn parse_inline_value(st: ParserState, raw_val: string, parent_indent: number, line_no: number, col: number, depth: number) -> Result[YamlValue, YamlError] {
+  let trimmed = trim_left_ws(raw_val);
+  check_unsupported_prefix(trimmed, line_no, col)?;
+
+  if trimmed.starts_with("|") or trimmed.starts_with(">") {
+    return parse_block_scalar(st, trimmed, parent_indent, line_no, col);
+  }
+  if trimmed.starts_with("[") or trimmed.starts_with("{") {
+    return parse_flow_entry(st, trimmed, depth);
+  }
+  if trimmed.starts_with("\"") {
+    let s = collect_multiline_quoted(st, trimmed, "\"", line_no, col)?;
+    return Ok(YamlValue::Str(s));
+  }
+  if trimmed.starts_with("'") {
+    let s = collect_multiline_quoted(st, trimmed, "'", line_no, col)?;
+    return Ok(YamlValue::Str(s));
+  }
+
+  // Plain scalar (with optional YAML 1.2 multiline continuation lines indented > parent_indent)
+  let first = strip_inline_comment(trimmed);
+  st.idx = st.idx + 1;
+
+  // Check for multiline plain scalar continuation (only if no inline comment on first line)
+  let had_comment = first.len() < trim_right_ws(trimmed).len();
+  let acc = first;
+  if !had_comment {
+    let pending_blanks = 0;
+    let scanning = true;
+    while has_more(st) and scanning {
+      let ln = cur_line(st);
+      if is_doc_start_line(ln) or is_doc_end_line(ln) {
+        scanning = false;
+      } else if is_blank_line(ln) {
+        pending_blanks = pending_blanks + 1;
+        st.idx = st.idx + 1;
+      } else if trim_left_ws(ln).starts_with("#") {
+        scanning = false;
+      } else {
+        let ind = check_indent_tabs(ln, cur_line_no(st))?;
+        let min_ind = if parent_indent < 0 { 1 } else { parent_indent + 1 };
+        let content = trim_left_ws(ln);
+        let looks_like_struct = is_seq_item_prefix(content) or find_mapping_colon(content).is_some();
+        if (ind >= min_ind) and (!looks_like_struct) {
+          let piece = strip_inline_comment(content);
+          if pending_blanks == 0 {
+            acc = acc + " " + piece;
+          } else {
+            acc = acc + repeat_str("\n", pending_blanks) + piece;
+          }
+          pending_blanks = 0;
+          st.idx = st.idx + 1;
+          if piece.len() < trim_right_ws(content).len() {
+            scanning = false;
+          }
+        } else {
+          // Rewind pending blanks so outer parser sees normal state
+          st.idx = st.idx - pending_blanks;
+          scanning = false;
+        }
+      }
+    }
+    if pending_blanks > 0 {
+      st.idx = st.idx - pending_blanks;
+    }
+  }
+  resolve_plain_scalar(acc, line_no, col)
+}
+
+fn parse_map_key(key_raw: string, line_no: number, col: number) -> Result[string, YamlError] {
+  let k = trim_ws(key_raw);
+  check_unsupported_prefix(k, line_no, col)?;
+  if k.starts_with("[") or k.starts_with("{") {
+    return Err(parse_error("UnsupportedKey", "Complex collection mapping keys are not supported", line_no, col));
+  }
+  if k.starts_with("\"") {
+    let pair = decode_double_quoted_at(k, 0, line_no, col)?;
+    let tail = trim_ws(slice_from(k, pair.1));
+    if tail.len() > 0 {
+      return Err(parse_error("ParseError", `Unexpected trailing tokens in quoted key: '${tail}'`, line_no, col));
+    }
+    return Ok(pair.0);
+  }
+  if k.starts_with("'") {
+    let pair = decode_single_quoted_at(k, 0, line_no, col)?;
+    let tail = trim_ws(slice_from(k, pair.1));
+    if tail.len() > 0 {
+      return Err(parse_error("ParseError", `Unexpected trailing tokens in quoted key: '${tail}'`, line_no, col));
+    }
+    return Ok(pair.0);
+  }
+  let kv = resolve_plain_scalar(k, line_no, col)?;
+  yaml_scalar_to_key(kv, line_no, col)
+}
+
+fn parse_block_seq(st: ParserState, seq_indent: number, depth: number) -> Result[YamlValue, YamlError] {
+  if depth > st.max_depth {
+    return Err(parse_error("MaxDepthExceeded", `YAML nesting exceeded max depth (${st.max_depth.to[string]()})`, cur_line_no(st), seq_indent + 1));
+  }
+  let items: Array[YamlValue] = [];
+  let looping = true;
+  while looping {
+    skip_ignorable(st)?;
+    if !(has_more(st)) {
+      looping = false;
+    } else {
+      let ln = cur_line(st);
+      if is_doc_start_line(ln) or is_doc_end_line(ln) {
+        looping = false;
+      } else {
+        let ind = check_indent_tabs(ln, cur_line_no(st))?;
+        if ind < seq_indent {
+          looping = false;
+        } else if ind > seq_indent {
+          return Err(parse_error("InvalidIndentation", "Unexpected extra indentation in block sequence", cur_line_no(st), ind + 1));
+        } else {
+          let content = slice_from(ln, seq_indent);
+          if !(is_seq_item_prefix(content)) {
+            looping = false;
+          } else {
+            let item_line = cur_line_no(st);
+            let after_dash = slice_from(content, 1);
+            let trimmed_after = trim_left_ws(after_dash);
+            if (trimmed_after.len() == 0) or trimmed_after.starts_with("#") {
+              st.idx = st.idx + 1;
+              skip_ignorable(st)?;
+              if !(has_more(st)) {
+                items.push(YamlValue::Null);
+              } else {
+                let next_ln = cur_line(st);
+                if is_doc_start_line(next_ln) or is_doc_end_line(next_ln) {
+                  items.push(YamlValue::Null);
+                } else {
+                  let next_ind = check_indent_tabs(next_ln, cur_line_no(st))?;
+                  if next_ind > seq_indent {
+                    let v = parse_block_node(st, next_ind, depth + 1)?;
+                    items.push(v);
+                  } else {
+                    items.push(YamlValue::Null);
+                  }
+                }
+              }
+            } else {
+              // Compact inline item: virtualize `- ` into spaces so nested seqs (`- - a`)
+              // and nested mappings (`- a: 1\n  b: 2`) share the exact block parser!
+              let lead_ws = after_dash.len() - trimmed_after.len();
+              let virtual_indent = seq_indent + 1 + lead_ws;
+              let saved_line = ln;
+              st.lines[st.idx] = repeat_str(" ", virtual_indent) + trimmed_after;
+              let item_res = parse_block_node(st, virtual_indent, depth + 1);
+              // Restore line if parser failed cleanly (not required on success, kept tidy)
+              match item_res {
+                Ok(v) => items.push(v),
+                Err(e) => {
+                  let _ = saved_line;
+                  return Err(e);
+                },
+              }
+            }
+            let _ = item_line;
+          }
+        }
+      }
+    }
+  }
+  Ok(YamlValue::Seq(items))
+}
+
+fn parse_block_map(st: ParserState, map_indent: number, depth: number) -> Result[YamlValue, YamlError] {
+  if depth > st.max_depth {
+    return Err(parse_error("MaxDepthExceeded", `YAML nesting exceeded max depth (${st.max_depth.to[string]()})`, cur_line_no(st), map_indent + 1));
+  }
+  let m = Map[string, YamlValue]();
+  let looping = true;
+  while looping {
+    skip_ignorable(st)?;
+    if !(has_more(st)) {
+      looping = false;
+    } else {
+      let ln = cur_line(st);
+      if is_doc_start_line(ln) or is_doc_end_line(ln) {
+        looping = false;
+      } else {
+        let ind = check_indent_tabs(ln, cur_line_no(st))?;
+        if ind < map_indent {
+          looping = false;
+        } else if ind > map_indent {
+          return Err(parse_error("InvalidIndentation", "Unexpected extra indentation in block mapping", cur_line_no(st), ind + 1));
+        } else {
+          let content = slice_from(ln, map_indent);
+          let line_no = cur_line_no(st);
+          if is_seq_item_prefix(content) {
+            return Err(parse_error("ParseError", "Unexpected sequence item '-' at mapping indentation", line_no, map_indent + 1));
+          }
+          check_unsupported_prefix(content, line_no, map_indent + 1)?;
+          let colon_opt = find_mapping_colon(content);
+          let colon_idx = match colon_opt {
+            Some(ci) => ci,
+            None => {
+              return Err(parse_error("ParseError", "Expected mapping entry 'key: value'", line_no, map_indent + 1));
+            },
+          };
+          let key_raw = slice_str(content, 0, colon_idx);
+          let key = parse_map_key(key_raw, line_no, map_indent + 1)?;
+          if m.has(key) {
+            return Err(parse_error("DuplicateKey", `Duplicate mapping key '${key}'`, line_no, map_indent + 1));
+          }
+          let after_colon = slice_from(content, colon_idx + 1);
+          let trimmed_val = trim_left_ws(after_colon);
+          if (trimmed_val.len() == 0) or trimmed_val.starts_with("#") {
+            st.idx = st.idx + 1;
+            skip_ignorable(st)?;
+            if !(has_more(st)) {
+              m.set(key, YamlValue::Null);
+            } else {
+              let next_ln = cur_line(st);
+              if is_doc_start_line(next_ln) or is_doc_end_line(next_ln) {
+                m.set(key, YamlValue::Null);
+              } else {
+                let next_ind = check_indent_tabs(next_ln, cur_line_no(st))?;
+                let next_content = slice_from(next_ln, next_ind);
+                if next_ind > map_indent {
+                  let v = parse_block_node(st, next_ind, depth + 1)?;
+                  m.set(key, v);
+                } else if (next_ind == map_indent) and is_seq_item_prefix(next_content) {
+                  // YAML 1.2 compact sequence under mapping key (`items:\n- a\n- b`)
+                  let v = parse_block_seq(st, map_indent, depth + 1)?;
+                  m.set(key, v);
+                } else {
+                  m.set(key, YamlValue::Null);
+                }
+              }
+            }
+          } else {
+            let val_col = map_indent + colon_idx + 2;
+            let v = parse_inline_value(st, trimmed_val, map_indent, line_no, val_col, depth + 1)?;
+            m.set(key, v);
+          }
+        }
+      }
+    }
+  }
+  Ok(YamlValue::Map(m))
+}
+
+fn parse_block_node(st: ParserState, indent: number, depth: number) -> Result[YamlValue, YamlError] {
+  if depth > st.max_depth {
+    return Err(parse_error("MaxDepthExceeded", `YAML nesting exceeded max depth (${st.max_depth.to[string]()})`, cur_line_no(st), indent + 1));
+  }
+  let ln = cur_line(st);
+  let line_no = cur_line_no(st);
+  let content = slice_from(ln, indent);
+  check_unsupported_prefix(content, line_no, indent + 1)?;
+
+  if is_seq_item_prefix(content) {
+    return parse_block_seq(st, indent, depth);
+  }
+  if content.starts_with("|") or content.starts_with(">") {
+    return parse_block_scalar(st, content, indent - 1, line_no, indent + 1);
+  }
+  if content.starts_with("[") or content.starts_with("{") {
+    // Only treat as flow collection if NOT a mapping key (complex keys rejected cleanly)
+    if find_mapping_colon(content).is_some() {
+      return Err(parse_error("UnsupportedKey", "Complex collection mapping keys are not supported", line_no, indent + 1));
+    }
+    return parse_flow_entry(st, content, depth);
+  }
+  if find_mapping_colon(content).is_some() {
+    return parse_block_map(st, indent, depth);
+  }
+  parse_inline_value(st, content, indent - 1, line_no, indent + 1, depth)
+}
+
+pub fn parse_yaml_with_depth(src: string, max_depth: number) -> Result[YamlValue, YamlError] {
+  let normalized = normalize_newlines(src);
+  let lines = normalized.split("\n");
+  let st = ParserState {
+    lines: lines,
+    idx: 0,
+    max_depth: max_depth,
+  };
+
+  skip_ignorable(st)?;
+  if !(has_more(st)) {
+    return Ok(YamlValue::Null);
+  }
+
+  // Optional directives before `---`
+  let seen_directive = false;
+  let scanning_dir = true;
+  while has_more(st) and scanning_dir {
+    let ln = cur_line(st);
+    if is_comment_or_blank(ln) {
+      st.idx = st.idx + 1;
+    } else if ln.starts_with("%") {
+      let dir = strip_inline_comment(ln);
+      if (dir == "%YAML 1.2") or (dir == "%YAML 1.2.2") {
+        seen_directive = true;
+        st.idx = st.idx + 1;
+      } else {
+        return Err(parse_error("UnsupportedFeature", `Unsupported YAML directive '${dir}'`, cur_line_no(st), 1));
+      }
+    } else {
+      scanning_dir = false;
+    }
+  }
+
+  if !(has_more(st)) {
+    return Ok(YamlValue::Null);
+  }
+
+  // Optional leading `---` document start marker
+  let root_val = YamlValue::Null;
+  let parsed_inline_doc = false;
+  if is_doc_start_line(cur_line(st)) {
+    let doc_ln = cur_line(st);
+    let doc_line_no = cur_line_no(st);
+    let after_marker = trim_left_ws(slice_from(doc_ln, 3));
+    if (after_marker.len() > 0) and (!(after_marker.starts_with("#"))) {
+      root_val = parse_inline_value(st, after_marker, -1, doc_line_no, 5, 0)?;
+      parsed_inline_doc = true;
+    } else {
+      st.idx = st.idx + 1;
+    }
+  } else if seen_directive {
+    return Err(parse_error("ParseError", "Expected '---' document start marker after %YAML directive", cur_line_no(st), 1));
+  }
+
+  if !parsed_inline_doc {
+    skip_ignorable(st)?;
+    if !(has_more(st)) or is_doc_end_line(cur_line(st)) {
+      root_val = YamlValue::Null;
+    } else if is_doc_start_line(cur_line(st)) {
+      return Err(parse_error("MultipleDocuments", "Multiple YAML documents are not supported", cur_line_no(st), 1));
+    } else {
+      let root_indent = check_indent_tabs(cur_line(st), cur_line_no(st))?;
+      root_val = parse_block_node(st, root_indent, 0)?;
+    }
+  }
+
+  // Trailing blanks, comments, optional `...` end marker
+  skip_ignorable(st)?;
+  if has_more(st) and is_doc_end_line(cur_line(st)) {
+    st.idx = st.idx + 1;
+    skip_ignorable(st)?;
+  }
+  if has_more(st) {
+    if is_doc_start_line(cur_line(st)) {
+      return Err(parse_error("MultipleDocuments", "Multiple YAML documents are not supported", cur_line_no(st), 1));
+    }
+    return Err(parse_error("TrailingContent", `Unexpected trailing content: '${trim_ws(cur_line(st))}'`, cur_line_no(st), 1));
+  }
+
+  Ok(root_val)
+}
+
+pub fn parse_yaml(src: string) -> Result[YamlValue, YamlError] {
+  parse_yaml_with_depth(src, 64)
+}

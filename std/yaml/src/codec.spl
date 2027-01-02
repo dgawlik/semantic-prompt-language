@@ -1,0 +1,274 @@
+module codec;
+
+import self::types::{YamlValue, YamlError, StringifyOptions, default_options, codec_error};
+import self::parser::{parse_yaml};
+import self::emitter::{stringify_yaml_with};
+
+fn has_ancestor(stack: Array[Object], node: Object) -> boolean {
+  let i = 0;
+  let found = false;
+  while (i < stack.len()) and (!found) {
+    match stack[i] {
+      Some(item) => {
+        if ref_eq(item, node) {
+          found = true;
+        }
+      },
+      None => {},
+    }
+    i = i + 1;
+  }
+  found
+}
+
+fn scalar_object_to_key(k: Object, path: string) -> Result[string, YamlError] {
+  match k {
+    s: string => Ok(s),
+    null => Ok("null"),
+    b: boolean => Ok(if b { "true" } else { "false" }),
+    n: number => Ok((if n == 0 { 0 } else { n }).to[string]()),
+    bi: bigint => Ok(bi.to[string]()),
+    _ => Err(codec_error("UnsupportedKey", `Cannot serialize non-scalar Map key of type '${k.type_name()}'`, path)),
+  }
+}
+
+fn object_to_yaml_rec(val: Object, ancestors: Array[Object], depth: number, max_depth: number, path: string) -> Result[YamlValue, YamlError] {
+  if depth > max_depth {
+    return Err(codec_error("MaxDepthExceeded", `YAML serialization exceeded max depth (${max_depth.to[string]()})`, path));
+  }
+
+  // Fast primitive dispatch
+  match val {
+    null => {
+      return Ok(YamlValue::Null);
+    },
+    b: boolean => {
+      return Ok(YamlValue::Bool(b));
+    },
+    n: number => {
+      return Ok(YamlValue::Num(if n == 0 { 0 } else { n }));
+    },
+    s: string => {
+      return Ok(YamlValue::Str(s));
+    },
+    bi: bigint => {
+      if (bi < -9007199254740991n) or (bi > 9007199254740991n) {
+        return Err(codec_error("BigIntOutOfRange", `BigInt ${bi.to[string]()}n exceeds safe finite IEEE-754 integer range`, path));
+      }
+      return match bi.try_to[number]() {
+        Ok(num) => Ok(YamlValue::Num(if num == 0 { 0 } else { num })),
+        Err(e) => Err(codec_error("BigIntOutOfRange", e.message, path)),
+      };
+    },
+    yv: YamlValue => {
+      return Ok(yv);
+    },
+    _ => {},
+  }
+
+  // Cycle check for composite objects (DAGs allowed, true ancestor cycles rejected)
+  if has_ancestor(ancestors, val) {
+    return Err(codec_error("CyclicReference", "Cyclic object reference cannot be serialized to YAML", path));
+  }
+
+  // Enum reflection (`Option` unwrapped; other enums externally tagged)
+  match val.enum_info() {
+    Some(info) => {
+      ancestors.push(val);
+      let res = if val.type_name().starts_with("Option") {
+        if info.tag == "None" {
+          Ok(YamlValue::Null)
+        } else {
+          let inner = match info.values[0] {
+            Some(v) => v,
+            None => null,
+          };
+          object_to_yaml_rec(inner, ancestors, depth + 1, max_depth, path)
+        }
+      } else if info.payload_kind == "unit" {
+        Ok(YamlValue::Str(info.tag))
+      } else if info.payload_kind == "tuple" {
+        let m = Map[string, YamlValue]();
+        let tag_path = `${path}.${info.tag}`;
+        if info.values.len() == 1 {
+          let v0 = match info.values[0] {
+            Some(v) => v,
+            None => null,
+          };
+          let yv = object_to_yaml_rec(v0, ancestors, depth + 1, max_depth, tag_path)?;
+          m.set(info.tag, yv);
+          Ok(YamlValue::Map(m))
+        } else {
+          let seq: Array[YamlValue] = [];
+          let i = 0;
+          while i < info.values.len() {
+            let vi = match info.values[i] {
+              Some(v) => v,
+              None => null,
+            };
+            let yv = object_to_yaml_rec(vi, ancestors, depth + 1, max_depth, `${tag_path}[${i.to[string]()}]`)?;
+            seq.push(yv);
+            i = i + 1;
+          }
+          m.set(info.tag, YamlValue::Seq(seq));
+          Ok(YamlValue::Map(m))
+        }
+      } else {
+        // Struct-payload variant
+        let inner_map = Map[string, YamlValue]();
+        let tag_path = `${path}.${info.tag}`;
+        for entry in info.fields {
+          let yv = object_to_yaml_rec(entry.1, ancestors, depth + 1, max_depth, `${tag_path}.${entry.0}`)?;
+          inner_map.set(entry.0, yv);
+        }
+        let outer = Map[string, YamlValue]();
+        outer.set(info.tag, YamlValue::Map(inner_map));
+        Ok(YamlValue::Map(outer))
+      };
+      let _popped = ancestors.pop();
+      return res;
+    },
+    None => {},
+  }
+
+  // Map[K, V] reflection
+  match val.map_entries() {
+    Some(entries) => {
+      ancestors.push(val);
+      let m = Map[string, YamlValue]();
+      for pair in entries {
+        let key_res = scalar_object_to_key(pair.0, path);
+        match key_res {
+          Ok(k) => {
+            if m.has(k) {
+              let _popped = ancestors.pop();
+              return Err(codec_error("DuplicateKey", `Duplicate coerced Map key '${k}'`, `${path}.${k}`));
+            }
+            let val_res = object_to_yaml_rec(pair.1, ancestors, depth + 1, max_depth, `${path}.${k}`);
+            match val_res {
+              Ok(yv) => {
+                m.set(k, yv);
+              },
+              Err(e) => {
+                let _popped = ancestors.pop();
+                return Err(e);
+              },
+            }
+          },
+          Err(e) => {
+            let _popped = ancestors.pop();
+            return Err(e);
+          },
+        }
+      }
+      let _popped = ancestors.pop();
+      return Ok(YamlValue::Map(m));
+    },
+    None => {},
+  }
+
+  // Sequence-like reflection (Array, Tuple, Set, Range)
+  match val.elements() {
+    Some(elems) => {
+      ancestors.push(val);
+      let seq: Array[YamlValue] = [];
+      let i = 0;
+      while i < elems.len() {
+        let el = match elems[i] {
+          Some(v) => v,
+          None => null,
+        };
+        let sub = object_to_yaml_rec(el, ancestors, depth + 1, max_depth, `${path}[${i.to[string]()}]`);
+        match sub {
+          Ok(yv) => seq.push(yv),
+          Err(e) => {
+            let _popped = ancestors.pop();
+            return Err(e);
+          },
+        }
+        i = i + 1;
+      }
+      let _popped = ancestors.pop();
+      return Ok(YamlValue::Seq(seq));
+    },
+    None => {},
+  }
+
+  // Nominal Struct & Structural Record reflection
+  let kind = val.meta().kind;
+  if (kind == "Struct") or (kind == "Record") {
+    ancestors.push(val);
+    let m = Map[string, YamlValue]();
+    let entries = val.field_entries();
+    for pair in entries {
+      let sub = object_to_yaml_rec(pair.1, ancestors, depth + 1, max_depth, `${path}.${pair.0}`);
+      match sub {
+        Ok(yv) => {
+          m.set(pair.0, yv);
+        },
+        Err(e) => {
+          let _popped = ancestors.pop();
+          return Err(e);
+        },
+      }
+    }
+    let _popped = ancestors.pop();
+    return Ok(YamlValue::Map(m));
+  }
+
+  Err(codec_error("UnsupportedType", `Cannot serialize value of type '${val.type_name()}' to YAML`, path))
+}
+
+pub fn to_yaml_value_with_depth(val: Object, max_depth: number) -> Result[YamlValue, YamlError] {
+  let ancestors: Array[Object] = [];
+  object_to_yaml_rec(val, ancestors, 0, max_depth, "$")
+}
+
+pub fn to_yaml_value(val: Object) -> Result[YamlValue, YamlError] {
+  to_yaml_value_with_depth(val, 64)
+}
+
+pub fn yaml_to_dynamic(val: YamlValue) -> Object {
+  match val {
+    YamlValue::Null => null,
+    YamlValue::Bool(b) => b,
+    YamlValue::Num(n) => n,
+    YamlValue::Str(s) => s,
+    YamlValue::Seq(items) => {
+      let out: Array[Object] = [];
+      for it in items {
+        out.push(yaml_to_dynamic(it));
+      }
+      out
+    },
+    YamlValue::Map(m) => {
+      let out = Map[string, Object]();
+      for entry in m {
+        out.set(entry.0, yaml_to_dynamic(entry.1));
+      }
+      out
+    },
+  }
+}
+
+pub fn from_yaml_value[T](val: YamlValue) -> Result[T, YamlError] {
+  let dyn_val = yaml_to_dynamic(val);
+  match materialize[T](dyn_val) {
+    Ok(v) => Ok(v),
+    Err(e) => Err(codec_error(e.code, e.message, e.path)),
+  }
+}
+
+pub fn stringify_value_with(val: Object, opts: StringifyOptions) -> Result[string, YamlError] {
+  let yv = to_yaml_value_with_depth(val, opts.max_depth)?;
+  stringify_yaml_with(yv, opts)
+}
+
+pub fn stringify_value(val: Object) -> Result[string, YamlError] {
+  stringify_value_with(val, default_options())
+}
+
+pub fn parse_as[T](src: string) -> Result[T, YamlError] {
+  let yv = parse_yaml(src)?;
+  from_yaml_value[T](yv)
+}

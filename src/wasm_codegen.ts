@@ -10,6 +10,7 @@ import {
   MatchArm,
   Pattern,
   Stmt,
+  TypeAst,
 } from "./ast.js";
 import { CheckedProgram } from "./checker.js";
 import { CompileOptions, EffectManifestEntry, compileProgram } from "./codegen.js";
@@ -117,6 +118,13 @@ interface HostImports {
   typeInfoGetField: number;
   typeInfoConstruct: number;
   fromJs: number;
+  materialize: number;
+  refEq: number;
+  reflectGetField: number;
+  reflectFieldEntries: number;
+  reflectElements: number;
+  reflectMapEntries: number;
+  reflectEnumInfo: number;
   toJs: number;
   jsRefNew: number;
   jsRefRaw: number;
@@ -184,6 +192,7 @@ interface FnEmitCtx {
   tmpAny2: number;
   tmpI32_2: number;
   typeParamNames: Set<string>;
+  typeParamLocals: Map<string, number>;
   selfStructName?: string;
 }
 
@@ -386,6 +395,13 @@ export function compileWasmProgram(
     typeInfoGetField: mod.addImportFunc("env", "typeinfo_get_field", [VT_EXTERN, VT_I32], [VT_ANY]),
     typeInfoConstruct: mod.addImportFunc("env", "typeinfo_construct", [VT_EXTERN, VT_ANY], [VT_ANY]),
     fromJs: mod.addImportFunc("env", "from_js", [VT_I32, VT_ANY], [VT_ANY]),
+    materialize: mod.addImportFunc("env", "materialize", [VT_I32, VT_ANY], [VT_ANY]),
+    refEq: mod.addImportFunc("env", "ref_eq", [VT_ANY, VT_ANY], [VT_I32]),
+    reflectGetField: mod.addImportFunc("env", "reflect_get_field", [VT_ANY, VT_EXTERN], [VT_ANY]),
+    reflectFieldEntries: mod.addImportFunc("env", "reflect_field_entries", [VT_ANY], [VT_ANY]),
+    reflectElements: mod.addImportFunc("env", "reflect_elements", [VT_ANY], [VT_ANY]),
+    reflectMapEntries: mod.addImportFunc("env", "reflect_map_entries", [VT_ANY], [VT_ANY]),
+    reflectEnumInfo: mod.addImportFunc("env", "reflect_enum_info", [VT_ANY], [VT_ANY]),
     toJs: mod.addImportFunc("env", "to_js", [VT_ANY], [VT_ANY]),
     jsRefNew: mod.addImportFunc("env", "jsref_new", [VT_ANY], [VT_ANY]),
     jsRefRaw: mod.addImportFunc("env", "jsref_raw", [VT_ANY], [VT_ANY]),
@@ -447,6 +463,9 @@ export function compileWasmProgram(
   for (const [name, fp] of plan.fnPlans) {
     const params: ValType[] = fp.paramKinds.map(scalarToValType);
     if (!fp.isPure) params.push(VT_EXTERN);
+    for (let i = 0; i < fp.reifiedTypeParams.length; i++) {
+      params.push(VT_I32);
+    }
     const res: ValType[] = [scalarToValType(fp.retKind)];
     const { fnIdx, body } = mod.addFunc(params, res);
     fnIdxByName.set(name, fnIdx);
@@ -536,6 +555,9 @@ export function compileWasmProgram(
     if (!fp.isPure) {
       body.localGet(2); // fx
     }
+    for (let i = 0; i < fp.reifiedTypeParams.length; i++) {
+      body.i32Const(DESC_ID_OBJECT);
+    }
     body.call(fnIdxByName.get(fnName)!);
     emitCoerce(body, T, fp.retKind, "any");
     return { fnIdx, isAsync: fp.isAsync };
@@ -568,7 +590,21 @@ export function compileWasmProgram(
     if (!fp.decl) continue;
     const b = fnBodyByName.get(name)!;
     const fxLocalIdx = fp.isPure ? null : fp.paramNames.length;
-    const fctx = createFnEmitCtx(b, fxLocalIdx, fp.retKind, fp.isAsync, fp.capturedMutableVars, new Set(fp.decl.typeParams.map((tp) => tp.name)));
+    const typeParamLocals = new Map<string, number>();
+    const tpBase = fp.paramNames.length + (fp.isPure ? 0 : 1);
+    fp.reifiedTypeParams.forEach((tp, idx) => {
+      typeParamLocals.set(tp, tpBase + idx);
+    });
+    const fctx = createFnEmitCtx(
+      b,
+      fxLocalIdx,
+      fp.retKind,
+      fp.isAsync,
+      fp.capturedMutableVars,
+      new Set(fp.decl.typeParams.map((tp) => tp.name)),
+      undefined,
+      typeParamLocals
+    );
 
     // Bind parameters (box into `$Cell` if captured & mutated!)
     fp.paramNames.forEach((pName, i) => {
@@ -672,6 +708,7 @@ export function compileWasmProgram(
       retDesc: fp.retDesc,
       paramKinds: fp.paramKinds,
       retKind: fp.retKind,
+      reifiedTypeParamCount: fp.reifiedTypeParams.length,
     };
     internalSpecs.push(spec);
     if (fp.isPub) exportSpecs.push(spec);
@@ -1930,7 +1967,8 @@ function createFnEmitCtx(
   isAsync: boolean,
   capturedMutableVars: Set<string>,
   typeParamNames: Set<string>,
-  selfStructName?: string
+  selfStructName?: string,
+  typeParamLocals: Map<string, number> = new Map()
 ): FnEmitCtx {
   return {
     b,
@@ -1947,8 +1985,18 @@ function createFnEmitCtx(
     tmpAny2: b.addLocal(VT_ANY),
     tmpI32_2: b.addLocal(VT_I32),
     typeParamNames,
+    typeParamLocals,
     selfStructName,
   };
+}
+
+function emitDescId(S: EmitterShared, ctx: FnEmitCtx, typeAst: TypeAst | undefined): void {
+  if (typeAst && typeAst.kind === "t_named" && ctx.typeParamLocals.has(typeAst.name)) {
+    ctx.b.localGet(ctx.typeParamLocals.get(typeAst.name)!);
+    return;
+  }
+  const descId = typeAst ? S.plan.descIdForTypeAst(typeAst, ctx.typeParamNames) : DESC_ID_OBJECT;
+  ctx.b.i32Const(descId);
 }
 
 function lookupLocal(ctx: FnEmitCtx, name: string): LocalBinding | undefined {
@@ -2572,6 +2620,26 @@ function emitExpr(S: EmitterShared, ctx: FnEmitCtx, expr: Expr, want: WasmScalar
       return;
     }
     case "index": {
+      const objTy = S.plan.resolveTy(S.checked.exprInfo.get(expr.object)?.type);
+      if (objTy?.kind === "prim" && objTy.name === "string") {
+        b.i32Const(7);
+        emitExpr(S, ctx, expr.object, "any");
+        b.refCast(S.T.boxHost).structGet(S.T.boxHost, 1);
+        emitExpr(S, ctx, expr.index, "any");
+        b.call(S.H.strMethod);
+        emitCoerce(b, S.T, "any", want);
+        return;
+      }
+      if (objTy?.kind === "struct" && objTy.name === "Map") {
+        b.i32Const(0);
+        emitExpr(S, ctx, expr.object, "any");
+        b.refCast(S.T.boxHost).structGet(S.T.boxHost, 1);
+        emitExpr(S, ctx, expr.index, "any");
+        b.globalGet(S.gNull);
+        b.call(S.H.mapOp);
+        emitCoerce(b, S.T, "any", want);
+        return;
+      }
       emitExpr(S, ctx, expr.object, "any");
       b.refCast(S.T.splArray);
       emitExpr(S, ctx, expr.index, "f64");
@@ -2580,9 +2648,9 @@ function emitExpr(S: EmitterShared, ctx: FnEmitCtx, expr: Expr, want: WasmScalar
       return;
     }
     case "is_expr": {
-      const descId = S.plan.descIdForTypeAst(expr.type, ctx.typeParamNames);
       emitExpr(S, ctx, expr.expr, "any");
-      b.i32Const(descId).call(S.H.runtimeMatches);
+      emitDescId(S, ctx, expr.type);
+      b.call(S.H.runtimeMatches);
       emitCoerce(b, S.T, "i32", want);
       return;
     }
@@ -3004,17 +3072,30 @@ function emitCallExpr(
       return;
     }
     if (name === "meta" && expr.typeArgs?.[0]) {
-      const descId = S.plan.descIdForTypeAst(expr.typeArgs[0], ctx.typeParamNames);
-      b.i32Const(descId).call(S.H.metaById);
+      emitDescId(S, ctx, expr.typeArgs[0]);
+      b.call(S.H.metaById);
       emitCoerce(b, S.T, "any", want);
       return;
     }
     if (name === "from_js" && expr.typeArgs?.[0]) {
-      const descId = S.plan.descIdForTypeAst(expr.typeArgs[0], ctx.typeParamNames);
-      b.i32Const(descId);
+      emitDescId(S, ctx, expr.typeArgs[0]);
       emitExpr(S, ctx, expr.args[0], "any");
       b.call(S.H.fromJs);
       emitCoerce(b, S.T, "any", want);
+      return;
+    }
+    if (name === "materialize") {
+      emitDescId(S, ctx, expr.typeArgs?.[0]);
+      emitExpr(S, ctx, expr.args[0], "any");
+      b.call(S.H.materialize);
+      emitCoerce(b, S.T, "any", want);
+      return;
+    }
+    if (name === "ref_eq") {
+      emitExpr(S, ctx, expr.args[0], "any");
+      emitExpr(S, ctx, expr.args[1], "any");
+      b.call(S.H.refEq);
+      emitCoerce(b, S.T, "i32", want);
       return;
     }
     if (name === "to_js") {
@@ -3143,6 +3224,9 @@ function emitCallExpr(
         emitExpr(S, ctx, expr.args[i], fp.paramKinds[i]);
       }
       if (!fp.isPure) emitPushFx(ctx, S);
+      for (let i = 0; i < fp.reifiedTypeParams.length; i++) {
+        emitDescId(S, ctx, expr.typeArgs?.[i]);
+      }
       b.call(fnIdx);
       emitCoerce(b, S.T, fp.retKind, want);
       return;
@@ -3224,6 +3308,9 @@ function emitMethodCallExpr(
         emitExpr(S, ctx, allArgs[i], fp.paramKinds[i]);
       }
       if (!fp.isPure) emitPushFx(ctx, S);
+      for (let i = 0; i < fp.reifiedTypeParams.length; i++) {
+        emitDescId(S, ctx, expr.typeArgs?.[i]);
+      }
       b.call(fnIdx);
       emitCoerce(b, S.T, fp.retKind, want);
       return;
@@ -3379,26 +3466,49 @@ function emitBuiltinMethod(
       return;
     }
     case "conv.to": {
-      const targetDescId = expr.typeArgs?.[0]
-        ? S.plan.descIdForTypeAst(expr.typeArgs[0], ctx.typeParamNames)
-        : DESC_ID_OBJECT;
       emitExpr(S, ctx, expr.object, "any");
-      b.i32Const(targetDescId).call(S.H.convTo);
+      emitDescId(S, ctx, expr.typeArgs?.[0]);
+      b.call(S.H.convTo);
       emitCoerce(b, S.T, "any", want);
       return;
     }
     case "conv.try_to": {
-      const targetDescId = expr.typeArgs?.[0]
-        ? S.plan.descIdForTypeAst(expr.typeArgs[0], ctx.typeParamNames)
-        : DESC_ID_OBJECT;
       emitExpr(S, ctx, expr.object, "any");
-      b.i32Const(targetDescId).call(S.H.convTryTo);
+      emitDescId(S, ctx, expr.typeArgs?.[0]);
+      b.call(S.H.convTryTo);
       emitCoerce(b, S.T, "any", want);
       return;
     }
     case "ffi.to_js":
       emitExpr(S, ctx, expr.object, "any");
       b.call(S.H.toJs);
+      emitCoerce(b, S.T, "any", want);
+      return;
+    case "reflect.get_field":
+      emitExpr(S, ctx, expr.object, "any");
+      emitExpr(S, ctx, expr.args[0], "any");
+      b.refCast(S.T.boxHost).structGet(S.T.boxHost, 1);
+      b.call(S.H.reflectGetField);
+      emitCoerce(b, S.T, "any", want);
+      return;
+    case "reflect.field_entries":
+      emitExpr(S, ctx, expr.object, "any");
+      b.call(S.H.reflectFieldEntries);
+      emitCoerce(b, S.T, "any", want);
+      return;
+    case "reflect.elements":
+      emitExpr(S, ctx, expr.object, "any");
+      b.call(S.H.reflectElements);
+      emitCoerce(b, S.T, "any", want);
+      return;
+    case "reflect.map_entries":
+      emitExpr(S, ctx, expr.object, "any");
+      b.call(S.H.reflectMapEntries);
+      emitCoerce(b, S.T, "any", want);
+      return;
+    case "reflect.enum_info":
+      emitExpr(S, ctx, expr.object, "any");
+      b.call(S.H.reflectEnumInfo);
       emitCoerce(b, S.T, "any", want);
       return;
     case "opt.is_some":

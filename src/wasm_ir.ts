@@ -15,7 +15,7 @@ import {
   Stmt,
   TypeAst,
 } from "./ast.js";
-import { CheckedFnInfo, CheckedProgram } from "./checker.js";
+import { CheckedFnInfo, CheckedProgram, collectReifiedGenericFns } from "./checker.js";
 import { Ty } from "./types.js";
 import {
   DESC_ID_BIGINT,
@@ -63,6 +63,7 @@ export interface FnWasmPlan {
   paramNames: string[];
   paramKinds: WasmScalarKind[];
   paramDescs: number[];
+  reifiedTypeParams: string[];
   retKind: WasmScalarKind;
   retDesc: number;
   capturedMutableVars: Set<string>;
@@ -86,10 +87,12 @@ export class WasmProgramPlan {
   readonly structLayoutList: StructLayout[] = [];
   readonly enumDescIds = new Map<string, number>();
   readonly fnPlans = new Map<string, FnWasmPlan>();
+  readonly reifiedGenericFns: Map<string, string[]>;
   readonly externSpecs: Array<{ name: string; jsName: string; isAsync: boolean; retDescId: number }> = [];
   readonly externIndexByName = new Map<string, number>();
 
   constructor(public readonly checked: CheckedProgram) {
+    this.reifiedGenericFns = collectReifiedGenericFns(checked);
     // Seed built-in enum tags at deterministic indices
     this.internTag("Some"); // 0
     this.internTag("None"); // 1
@@ -100,7 +103,7 @@ export class WasmProgramPlan {
     this.internTag("Greater"); // 6
 
     // Seed common reflection/error/range field names
-    for (const f of ["code", "message", "name", "module", "kind", "fields", "variants", "start", "end", "step"]) {
+    for (const f of ["code", "message", "path", "name", "module", "kind", "fields", "variants", "tag", "payload_kind", "values", "start", "end", "step"]) {
       this.internField(f);
     }
 
@@ -230,6 +233,45 @@ export class WasmProgramPlan {
           descId,
         });
         spec.fields!.push({ name: f.name, fieldId, descId, mutable: true });
+      });
+    }
+
+    // Finalize enum variant payload type descriptors now that all struct/enum descriptor IDs exist
+    for (const [name, e] of checked.enums) {
+      const id = this.enumDescIds.get(name);
+      if (id === undefined) continue;
+      const spec = this.descriptors[id];
+      const tpSet = new Set(e.typeParams.map((tp) => tp.name));
+      spec.variants = e.variants.map((v) => {
+        const tagId = this.internTag(v.name);
+        if (v.payload.kind === "struct") {
+          const fields = v.payload.fields.map((f) => ({
+            name: f.name,
+            fieldId: this.internField(f.name),
+            descId: this.descIdForTypeAst(f.type, tpSet),
+            mutable: false,
+          }));
+          return {
+            name: v.name,
+            tagId,
+            payloadKind: "struct" as const,
+            fieldNames: fields.map((f) => f.name),
+            fields,
+          };
+        }
+        if (v.payload.kind === "tuple") {
+          return {
+            name: v.name,
+            tagId,
+            payloadKind: "tuple" as const,
+            tupleTypeDescIds: v.payload.types.map((t) => this.descIdForTypeAst(t, tpSet)),
+          };
+        }
+        return {
+          name: v.name,
+          tagId,
+          payloadKind: "unit" as const,
+        };
       });
     }
 
@@ -377,11 +419,47 @@ export class WasmProgramPlan {
         }));
       }
       case "struct":
-        if (r.name === "Map") return DESC_ID_MAP;
-        if (r.name === "Set") return DESC_ID_SET;
+        if (r.name === "Map") {
+          const kId = r.typeArgs[0] ? this.descIdForTy(r.typeArgs[0], typeParams) : DESC_ID_OBJECT;
+          const vId = r.typeArgs[1] ? this.descIdForTy(r.typeArgs[1], typeParams) : DESC_ID_OBJECT;
+          if (kId === DESC_ID_OBJECT && vId === DESC_ID_OBJECT) return DESC_ID_MAP;
+          return this.getOrCreateDesc(`map:${kId}:${vId}`, () => ({
+            kind: "map",
+            name: `Map[${this.descriptors[kId]?.name ?? "Object"}, ${this.descriptors[vId]?.name ?? "Object"}]`,
+            typeArgDescIds: [kId, vId],
+          }));
+        }
+        if (r.name === "Set") {
+          const eId = r.typeArgs[0] ? this.descIdForTy(r.typeArgs[0], typeParams) : DESC_ID_OBJECT;
+          if (eId === DESC_ID_OBJECT) return DESC_ID_SET;
+          return this.getOrCreateDesc(`set:${eId}`, () => ({
+            kind: "set",
+            name: `Set[${this.descriptors[eId]?.name ?? "Object"}]`,
+            typeArgDescIds: [eId],
+          }));
+        }
         if (r.name === "Range") return DESC_ID_RANGE;
         return this.structLayouts.get(r.name)?.descId ?? DESC_ID_OBJECT;
       case "enum":
+        if (r.name === "Option") {
+          const innerId = r.typeArgs[0] ? this.descIdForTy(r.typeArgs[0], typeParams) : DESC_ID_OBJECT;
+          if (innerId === DESC_ID_OBJECT) return DESC_ID_OPTION;
+          return this.getOrCreateDesc(`opt:${innerId}`, () => ({
+            kind: "option",
+            name: `Option[${this.descriptors[innerId]?.name ?? "Object"}]`,
+            typeArgDescIds: [innerId],
+          }));
+        }
+        if (r.name === "Result") {
+          const okId = r.typeArgs[0] ? this.descIdForTy(r.typeArgs[0], typeParams) : DESC_ID_OBJECT;
+          const errId = r.typeArgs[1] ? this.descIdForTy(r.typeArgs[1], typeParams) : DESC_ID_OBJECT;
+          if (okId === DESC_ID_OBJECT && errId === DESC_ID_OBJECT) return DESC_ID_RESULT;
+          return this.getOrCreateDesc(`res:${okId}:${errId}`, () => ({
+            kind: "result",
+            name: `Result[${this.descriptors[okId]?.name ?? "Object"}, ${this.descriptors[errId]?.name ?? "Object"}]`,
+            typeArgDescIds: [okId, errId],
+          }));
+        }
         return this.enumDescIds.get(r.name) ?? DESC_ID_OBJECT;
       case "fn":
         return DESC_ID_CALLABLE;
@@ -467,12 +545,46 @@ export class WasmProgramPlan {
         return DESC_ID_OBJECT;
       case "t_named": {
         if (typeParams.has(t.name)) return DESC_ID_OBJECT;
-        if (t.name === "Map") return DESC_ID_MAP;
-        if (t.name === "Set") return DESC_ID_SET;
+        if (t.name === "Map") {
+          const kId = t.typeArgs[0] ? this.descIdForTypeAst(t.typeArgs[0], typeParams) : DESC_ID_OBJECT;
+          const vId = t.typeArgs[1] ? this.descIdForTypeAst(t.typeArgs[1], typeParams) : DESC_ID_OBJECT;
+          if (kId === DESC_ID_OBJECT && vId === DESC_ID_OBJECT) return DESC_ID_MAP;
+          return this.getOrCreateDesc(`map:${kId}:${vId}`, () => ({
+            kind: "map",
+            name: `Map[${this.descriptors[kId]?.name ?? "Object"}, ${this.descriptors[vId]?.name ?? "Object"}]`,
+            typeArgDescIds: [kId, vId],
+          }));
+        }
+        if (t.name === "Set") {
+          const eId = t.typeArgs[0] ? this.descIdForTypeAst(t.typeArgs[0], typeParams) : DESC_ID_OBJECT;
+          if (eId === DESC_ID_OBJECT) return DESC_ID_SET;
+          return this.getOrCreateDesc(`set:${eId}`, () => ({
+            kind: "set",
+            name: `Set[${this.descriptors[eId]?.name ?? "Object"}]`,
+            typeArgDescIds: [eId],
+          }));
+        }
         if (t.name === "Range") return DESC_ID_RANGE;
         if (t.name === "JsRef") return this.getOrCreateDesc("jsref", () => ({ kind: "jsref", name: "JsRef" }));
-        if (t.name === "Option") return DESC_ID_OPTION;
-        if (t.name === "Result") return DESC_ID_RESULT;
+        if (t.name === "Option") {
+          const innerId = t.typeArgs[0] ? this.descIdForTypeAst(t.typeArgs[0], typeParams) : DESC_ID_OBJECT;
+          if (innerId === DESC_ID_OBJECT) return DESC_ID_OPTION;
+          return this.getOrCreateDesc(`opt:${innerId}`, () => ({
+            kind: "option",
+            name: `Option[${this.descriptors[innerId]?.name ?? "Object"}]`,
+            typeArgDescIds: [innerId],
+          }));
+        }
+        if (t.name === "Result") {
+          const okId = t.typeArgs[0] ? this.descIdForTypeAst(t.typeArgs[0], typeParams) : DESC_ID_OBJECT;
+          const errId = t.typeArgs[1] ? this.descIdForTypeAst(t.typeArgs[1], typeParams) : DESC_ID_OBJECT;
+          if (okId === DESC_ID_OBJECT && errId === DESC_ID_OBJECT) return DESC_ID_RESULT;
+          return this.getOrCreateDesc(`res:${okId}:${errId}`, () => ({
+            kind: "result",
+            name: `Result[${this.descriptors[okId]?.name ?? "Object"}, ${this.descriptors[errId]?.name ?? "Object"}]`,
+            typeArgDescIds: [okId, errId],
+          }));
+        }
         if (t.name === "Ordering") return DESC_ID_ORDERING;
         if (this.structLayouts.has(t.name)) return this.structLayouts.get(t.name)!.descId;
         if (this.enumDescIds.has(t.name)) return this.enumDescIds.get(t.name)!;
@@ -542,6 +654,7 @@ export class WasmProgramPlan {
       paramNames: fnInfo.params.map((p) => p.name),
       paramKinds,
       paramDescs,
+      reifiedTypeParams: this.reifiedGenericFns.get(fnInfo.name) ?? [],
       retKind,
       retDesc,
       capturedMutableVars,

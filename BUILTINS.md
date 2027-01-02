@@ -121,6 +121,8 @@ Non-trapping arithmetic returning `Option[number]` (`None` on division by zero, 
 | `json_parse` | `(s: string) -> Result[Object, Error]` | Parses strict finite JSON into validated SPL values. |
 | `json_stringify` | `(v: Object) -> Result[string, Error]` | Serializes an SPL value to a JSON string. |
 | `meta[T]()` | `() -> TypeInfo` | Returns the reified runtime `TypeInfo` descriptor for static type `T`. |
+| `materialize[T](val)` | `(val: Object) -> Result[T, Error]` | Zero-effect sound type-directed validation & instantiation of `T` from dynamic SPL values (`Map`/`Array`/primitives). |
+| `ref_eq(a, b)` | `(a: Object, b: Object) -> boolean` | Exact reference identity check (cycle-safe, non-recursive). |
 | `from_js[T](raw)` | `(raw: JsValue) -> Result[T, FfiError]` | Validates and cycle-safely deep-clones an untyped JS value into SPL type `T`. |
 | `to_js(v)` | `(v: Object) -> JsValue` | Cycle-safely deep-clones an SPL value into a plain JS value. |
 
@@ -144,6 +146,11 @@ Non-trapping arithmetic returning `Option[number]` (`None` on division by zero, 
 - `.to[U]() -> U` — Infallible conversion (`.to[string]()`, identity).
 - `.try_to[U]() -> Result[U, Error]` — Fallible conversion (`.try_to[number]()`, `.try_to[bigint]()`).
 - `.to_js() -> JsValue` — Convert to plain JS value.
+- `.get_field(name: string) -> Option[Object]` — Sound read-only declared field lookup on `Struct` / `Record` (never leaks JS prototypes).
+- `.field_entries() -> Array[(string, Object)]` — Declared `(name, value)` pairs in declaration order for `Struct` / `Record`.
+- `.elements() -> Option[Array[Object]]` — Fresh shallow snapshot of elements for `Array`, `Tuple`, `Set`, or `Range` (preserves invariance).
+- `.map_entries() -> Option[Array[(Object, Object)]]` — Fresh shallow snapshot of `(key, value)` pairs for `Map`.
+- `.enum_info() -> Option[{ tag: string, payload_kind: string, values: Array[Object], fields: Array[(string, Object)] }]` — Read-only `Enum` tag and payload reflection.
 
 ### 4.2 `Numeric` (`number`, `bigint`) & `number`
 

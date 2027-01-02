@@ -1,0 +1,136 @@
+module types;
+
+pub enum YamlValue {
+  Null,
+  Bool(boolean),
+  Num(number),
+  Str(string),
+  Seq(Array[YamlValue]),
+  Map(Map[string, YamlValue]),
+}
+
+pub struct YamlError {
+  code: string,
+  message: string,
+  line: number,
+  col: number,
+  path: string,
+}
+
+pub struct StringifyOptions {
+  indent: number,
+  sort_keys: boolean,
+  trailing_newline: boolean,
+  max_depth: number,
+}
+
+pub fn default_options() -> StringifyOptions {
+  StringifyOptions {
+    indent: 2,
+    sort_keys: false,
+    trailing_newline: false,
+    max_depth: 64,
+  }
+}
+
+pub fn make_error(code: string, message: string, line: number, col: number, path: string) -> YamlError {
+  YamlError {
+    code: code,
+    message: message,
+    line: line,
+    col: col,
+    path: path,
+  }
+}
+
+pub fn parse_error(code: string, message: string, line: number, col: number) -> YamlError {
+  make_error(code, message, line, col, "$")
+}
+
+pub fn codec_error(code: string, message: string, path: string) -> YamlError {
+  make_error(code, message, 0, 0, path)
+}
+
+pub fn yaml_seq_eq(a: Array[YamlValue], b: Array[YamlValue]) -> boolean {
+  if a.len() != b.len() {
+    return false;
+  }
+  let i = 0;
+  while i < a.len() {
+    let av = a[i];
+    let bv = b[i];
+    match av {
+      Some(x) => match bv {
+        Some(y) => {
+          if !(yaml_eq(x, y)) {
+            return false;
+          }
+        },
+        None => {
+          return false;
+        },
+      },
+      None => {
+        return false;
+      },
+    }
+    i = i + 1;
+  }
+  true
+}
+
+pub fn yaml_map_eq(a: Map[string, YamlValue], b: Map[string, YamlValue]) -> boolean {
+  if a.len() != b.len() {
+    return false;
+  }
+  for entry in a {
+    let k = entry.0;
+    let v = entry.1;
+    match b.get(k) {
+      Some(other_v) => {
+        if !(yaml_eq(v, other_v)) {
+          return false;
+        }
+      },
+      None => {
+        return false;
+      },
+    }
+  }
+  true
+}
+
+pub fn yaml_eq(a: YamlValue, b: YamlValue) -> boolean {
+  match a {
+    YamlValue::Null => match b {
+      YamlValue::Null => true,
+      _ => false,
+    },
+    YamlValue::Bool(x) => match b {
+      YamlValue::Bool(y) => x == y,
+      _ => false,
+    },
+    YamlValue::Num(x) => match b {
+      YamlValue::Num(y) => x == y,
+      _ => false,
+    },
+    YamlValue::Str(x) => match b {
+      YamlValue::Str(y) => x == y,
+      _ => false,
+    },
+    YamlValue::Seq(xs) => match b {
+      YamlValue::Seq(ys) => yaml_seq_eq(xs, ys),
+      _ => false,
+    },
+    YamlValue::Map(xm) => match b {
+      YamlValue::Map(ym) => yaml_map_eq(xm, ym),
+      _ => false,
+    },
+  }
+}
+
+impl Eq for YamlValue {
+  fn eq(self, other: YamlValue) -> boolean {
+    yaml_eq(self, other)
+  }
+}

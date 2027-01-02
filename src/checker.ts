@@ -1717,7 +1717,9 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
             return recordInfo(TY_TOP);
           }
           const instMap = new Map<string, Ty>();
-          for (const tp of fnInfo.typeParams) instMap.set(tp, solver.freshVar());
+          fnInfo.typeParams.forEach((tp, idx) => {
+            instMap.set(tp, expr.typeArgs?.[idx] ? resolveType(expr.typeArgs[idx], ctx.typeParamMap) : solver.freshVar());
+          });
           fnInfo.params.forEach((p, i) => solver.constrain(allArgs[i], substituteParams(p.type, instMap), expr.span));
           for (const eff of fnInfo.inferredEffects) ctx.effects.add(eff);
           return recordInfo(substituteParams(fnInfo.retType, instMap), {
@@ -1918,6 +1920,16 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
         const targetTy = expr.typeArgs?.[0] ? resolveType(expr.typeArgs[0], ctx.typeParamMap) : solver.freshVar();
         return makeResultTy(targetTy, makeMutRecordTy({ code: TY_STRING, message: TY_STRING, path: TY_STRING }, true));
       }
+      if (name === "materialize") {
+        const targetTy = expr.typeArgs?.[0] ? resolveType(expr.typeArgs[0], ctx.typeParamMap) : solver.freshVar();
+        if (argTys[0]) solver.constrain(argTys[0], TY_TOP, expr.args[0].span);
+        return makeResultTy(targetTy, makeMutRecordTy({ code: TY_STRING, message: TY_STRING, path: TY_STRING }, true));
+      }
+      if (name === "ref_eq") {
+        if (argTys[0]) solver.constrain(argTys[0], TY_TOP, expr.args[0].span);
+        if (argTys[1]) solver.constrain(argTys[1], TY_TOP, expr.args[1].span);
+        return TY_BOOLEAN;
+      }
       if (name === "to_js") {
         return TY_JS_VALUE;
       }
@@ -2037,6 +2049,41 @@ export function checkProgram(program: ProgramAst, options: CheckOptions = {}): C
           checkExpr(expr.callee, scope, ctx);
           return resolveType(sig.retType, new Map());
         }
+      }
+    }
+
+    // Direct call to a known top-level function with explicit type arguments (`foo[T](args...)`)
+    if (expr.callee.kind === "ident" && expr.typeArgs && expr.typeArgs.length > 0 && !scope.get(expr.callee.name)) {
+      const fnInfo = functions.get(expr.callee.name);
+      if (fnInfo) {
+        if (argTys.length !== fnInfo.params.length) {
+          report("E_ARITY", `Expected ${fnInfo.params.length} argument(s), got ${argTys.length}`, expr.span);
+          return fnInfo.retType;
+        }
+        const instMap = new Map<string, Ty>();
+        fnInfo.typeParams.forEach((tp, idx) => {
+          instMap.set(tp, expr.typeArgs?.[idx] ? resolveType(expr.typeArgs[idx], ctx.typeParamMap) : solver.freshVar());
+        });
+        fnInfo.params.forEach((p, i) => {
+          solver.constrain(argTys[i], substituteParams(p.type, instMap), expr.args[i].span);
+        });
+        for (const eff of fnInfo.inferredEffects) {
+          ctx.effects.add(eff);
+          if (ctx.inTest && !ctx.mockedEffects.has(eff)) {
+            report(
+              "E_UNMOCKED_TEST_EFFECT",
+              `Called function performs effect '${eff}' which is not mocked via 'with_effects' in this test (§5.3)`,
+              expr.span
+            );
+          }
+        }
+        for (const a of argTys) {
+          const ar = solver.resolvePositive(a);
+          if (ar.kind === "fn") {
+            for (const eff of ar.effects.fixed) ctx.effects.add(eff);
+          }
+        }
+        return substituteParams(fnInfo.retType, instMap);
       }
     }
 
@@ -2429,6 +2476,22 @@ function checkBuiltinMethod(
   if (method === "type_name") return { id: "object.type_name", ret: TY_STRING };
   if (method === "to_string") return { id: "object.to_string", ret: TY_STRING };
   if (method === "to_js") return { id: "ffi.to_js", ret: TY_JS_VALUE };
+  if (method === "get_field") {
+    if (argTys[0]) solver.constrain(argTys[0], TY_STRING, span);
+    return { id: "reflect.get_field", ret: makeOptionTy(TY_TOP) };
+  }
+  if (method === "field_entries") {
+    return { id: "reflect.field_entries", ret: makeArrayTy({ kind: "tuple", elems: [TY_STRING, TY_TOP] }) };
+  }
+  if (method === "elements") {
+    return { id: "reflect.elements", ret: makeOptionTy(makeArrayTy(TY_TOP)) };
+  }
+  if (method === "map_entries") {
+    return { id: "reflect.map_entries", ret: makeOptionTy(makeArrayTy({ kind: "tuple", elems: [TY_TOP, TY_TOP] })) };
+  }
+  if (method === "enum_info") {
+    return { id: "reflect.enum_info", ret: makeOptionTy(makeEnumInfoTy()) };
+  }
 
   // Blanket To[U] / TryTo[U] (§3.2)
   if (method === "to") {
@@ -2679,6 +2742,18 @@ function makeCtorInfoTy(): Ty {
   };
 }
 
+function makeEnumInfoTy(): Ty {
+  return makeMutRecordTy(
+    {
+      tag: TY_STRING,
+      payload_kind: TY_STRING,
+      values: makeArrayTy(TY_TOP),
+      fields: makeArrayTy({ kind: "tuple", elems: [TY_STRING, TY_TOP] }),
+    },
+    false
+  );
+}
+
 function makeTypeInfoTy(): Ty {
   return {
     kind: "struct",
@@ -2694,4 +2769,163 @@ function makeTypeInfoTy(): Ty {
       ["constructors", makeArrayTy(makeCtorInfoTy())],
     ]),
   };
+}
+
+function typeAstMentionsAny(t: TypeAst, tpSet: Set<string>): boolean {
+  switch (t.kind) {
+    case "t_prim":
+      return false;
+    case "t_named":
+      return tpSet.has(t.name) || t.typeArgs.some((a) => typeAstMentionsAny(a, tpSet));
+    case "t_array":
+      return typeAstMentionsAny(t.elem, tpSet);
+    case "t_tuple":
+      return t.elems.some((e) => typeAstMentionsAny(e, tpSet));
+    case "t_union":
+      return t.members.some((m) => typeAstMentionsAny(m, tpSet));
+    case "t_intersection":
+      return t.members.some((m) => typeAstMentionsAny(m, tpSet));
+    case "t_record":
+      return t.fields.some((f) => typeAstMentionsAny(f.type, tpSet));
+    case "t_fn":
+      return t.params.some((p) => typeAstMentionsAny(p, tpSet)) || typeAstMentionsAny(t.ret, tpSet);
+  }
+}
+
+/**
+ * Computes which generic top-level functions require runtime `TypeDescriptor` / `descId`
+ * arguments (transitively) because their body uses a type parameter in a reified position
+ * (`meta[T]`, `materialize[T]`, `from_js[T]`, `is T`, `x: T`, `to[T]`, `try_to[T]`,
+ * `Map[K, V]`, `Set[T]`, or calling another reified generic function).
+ */
+export function collectReifiedGenericFns(checked: CheckedProgram): Map<string, string[]> {
+  const reified = new Map<string, string[]>();
+
+  const patUsesReified = (pat: Pattern, tpSet: Set<string>): boolean => {
+    switch (pat.kind) {
+      case "pat_ident":
+        return Boolean(pat.type && typeAstMentionsAny(pat.type, tpSet));
+      case "pat_tuple":
+        return pat.elems.some((e) => patUsesReified(e, tpSet));
+      case "pat_record":
+        return pat.fields.some((f) => patUsesReified(f.pattern, tpSet));
+      case "pat_variant":
+        return Boolean(
+          pat.args?.some((a) => patUsesReified(a, tpSet)) ||
+            pat.fields?.some((f) => patUsesReified(f.pattern, tpSet))
+        );
+      case "pat_or":
+        return pat.patterns.some((p) => patUsesReified(p, tpSet));
+      default:
+        return false;
+    }
+  };
+
+  const exprUsesReified = (e: Expr, tpSet: Set<string>): boolean => {
+    switch (e.kind) {
+      case "call": {
+        if (e.callee.kind === "ident") {
+          const n = e.callee.name;
+          if (
+            (n === "meta" || n === "materialize" || n === "from_js" || n === "Map" || n === "Set" || reified.has(n)) &&
+            e.typeArgs?.some((ta) => typeAstMentionsAny(ta, tpSet))
+          ) {
+            return true;
+          }
+        }
+        return exprUsesReified(e.callee, tpSet) || e.args.some((a) => exprUsesReified(a, tpSet));
+      }
+      case "method_call": {
+        if ((e.method === "to" || e.method === "try_to") && e.typeArgs?.some((ta) => typeAstMentionsAny(ta, tpSet))) {
+          return true;
+        }
+        return exprUsesReified(e.object, tpSet) || e.args.some((a) => exprUsesReified(a, tpSet));
+      }
+      case "is_expr":
+        return typeAstMentionsAny(e.type, tpSet) || exprUsesReified(e.expr, tpSet);
+      case "block":
+        return blockUsesReified(e, tpSet);
+      case "if_expr":
+        return (
+          exprUsesReified(e.cond, tpSet) ||
+          blockUsesReified(e.thenBranch, tpSet) ||
+          Boolean(e.elseBranch && (e.elseBranch.kind === "block" ? blockUsesReified(e.elseBranch, tpSet) : exprUsesReified(e.elseBranch, tpSet)))
+        );
+      case "match_expr":
+        return (
+          exprUsesReified(e.scrutinee, tpSet) ||
+          e.arms.some(
+            (a) =>
+              patUsesReified(a.pattern, tpSet) ||
+              Boolean(a.guard && exprUsesReified(a.guard, tpSet)) ||
+              exprUsesReified(a.body, tpSet)
+          )
+        );
+      case "loop_expr":
+        return blockUsesReified(e.body, tpSet);
+      case "while_expr":
+        return exprUsesReified(e.cond, tpSet) || blockUsesReified(e.body, tpSet);
+      case "for_expr":
+        return exprUsesReified(e.iter, tpSet) || blockUsesReified(e.body, tpSet);
+      case "with_effects":
+        return (
+          e.handlers.some((h) => exprUsesReified(h.handlerExpr, tpSet)) ||
+          blockUsesReified(e.body, tpSet)
+        );
+      case "lambda":
+        return exprUsesReified(e.body, tpSet);
+      case "binary":
+        return exprUsesReified(e.left, tpSet) || exprUsesReified(e.right, tpSet);
+      case "pipe":
+        return exprUsesReified(e.left, tpSet) || exprUsesReified(e.right, tpSet);
+      case "unary":
+        return exprUsesReified(e.operand, tpSet);
+      case "field":
+        return exprUsesReified(e.object, tpSet);
+      case "try_prop":
+        return exprUsesReified(e.expr, tpSet);
+      case "index":
+        return exprUsesReified(e.object, tpSet) || exprUsesReified(e.index, tpSet);
+      case "array_lit":
+      case "tuple_lit":
+        return e.elems.some((el) => exprUsesReified(el, tpSet));
+      case "record_lit":
+        return e.fields.some((f) => exprUsesReified(f.value, tpSet));
+      case "struct_lit":
+        return e.fields.some((f) => exprUsesReified(f.value, tpSet));
+      case "template_str":
+        return e.parts.some((p) => p.kind === "expr" && exprUsesReified(p.expr, tpSet));
+      case "return_expr":
+        return Boolean(e.value && exprUsesReified(e.value, tpSet));
+      default:
+        return false;
+    }
+  };
+
+  const blockUsesReified = (b: BlockExpr, tpSet: Set<string>): boolean => {
+    for (const s of b.stmts) {
+      if (s.kind === "let_stmt" && exprUsesReified(s.init, tpSet)) return true;
+      if (s.kind === "assign_stmt") {
+        if (exprUsesReified(s.value, tpSet)) return true;
+        if (s.target.kind === "lv_field" && exprUsesReified(s.target.object, tpSet)) return true;
+        if (s.target.kind === "lv_index" && (exprUsesReified(s.target.object, tpSet) || exprUsesReified(s.target.index, tpSet))) return true;
+      }
+      if (s.kind === "expr_stmt" && exprUsesReified(s.expr, tpSet)) return true;
+    }
+    return Boolean(b.tail && exprUsesReified(b.tail, tpSet));
+  };
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [name, fnInfo] of checked.functions) {
+      if (reified.has(name) || fnInfo.typeParams.length === 0 || !fnInfo.decl) continue;
+      const tpSet = new Set(fnInfo.typeParams);
+      if (blockUsesReified(fnInfo.decl.body, tpSet)) {
+        reified.set(name, [...fnInfo.typeParams]);
+        changed = true;
+      }
+    }
+  }
+  return reified;
 }

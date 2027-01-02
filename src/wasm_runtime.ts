@@ -62,6 +62,8 @@ export interface WasmDescSpec {
     | "record"
     | "struct"
     | "enum"
+    | "option"
+    | "result"
     | "function"
     | "union"
     | "interface"
@@ -74,8 +76,16 @@ export interface WasmDescSpec {
   elemDescId?: number;
   elemDescIds?: number[];
   memberDescIds?: number[];
+  typeArgDescIds?: number[];
   fields?: Array<{ name: string; fieldId: number; descId: number; mutable: boolean }>;
-  variants?: Array<{ name: string; tagId: number; payloadKind: "unit" | "tuple" | "struct"; fieldNames?: string[] }>;
+  variants?: Array<{
+    name: string;
+    tagId: number;
+    payloadKind: "unit" | "tuple" | "struct";
+    fieldNames?: string[];
+    tupleTypeDescIds?: number[];
+    fields?: Array<{ name: string; fieldId: number; descId: number; mutable: boolean }>;
+  }>;
 }
 
 export type WasmScalarKind = "f64" | "i32" | "any";
@@ -89,6 +99,7 @@ export interface WasmExportSpec {
   retDesc: number;
   paramKinds: WasmScalarKind[];
   retKind: WasmScalarKind;
+  reifiedTypeParamCount?: number;
 }
 
 export interface WasmTestSpec {
@@ -189,8 +200,8 @@ function buildDescriptors(
   map.set(DESC_ID_NULL, rt.DESC_NULL);
   map.set(DESC_ID_JSVALUE, rt.DESC_JS_VALUE);
   map.set(DESC_ID_CALLABLE, rt.DESC_FUNCTION);
-  map.set(DESC_ID_MAP, { name: "Map", module: "std::collections", kind: "Struct", typeArgs: [], fields: [], variants: [], constructors: [] });
-  map.set(DESC_ID_SET, { name: "Set", module: "std::collections", kind: "Struct", typeArgs: [], fields: [], variants: [], constructors: [] });
+  map.set(DESC_ID_MAP, rt.makeMapDesc(rt.DESC_OBJECT, rt.DESC_OBJECT));
+  map.set(DESC_ID_SET, rt.makeSetDesc(rt.DESC_OBJECT));
   map.set(DESC_ID_OPTION, rt.DESC_OPTION());
   map.set(DESC_ID_RESULT, rt.DESC_RESULT());
   map.set(DESC_ID_ORDERING, rt.DESC_ORDERING);
@@ -242,13 +253,23 @@ function buildDescriptors(
       map.set(id, d);
       return d;
     }
+    if (spec.kind === "option") {
+      const d = rt.DESC_OPTION(resolveDesc(spec.typeArgDescIds?.[0]));
+      map.set(id, d);
+      return d;
+    }
+    if (spec.kind === "result") {
+      const d = rt.DESC_RESULT(resolveDesc(spec.typeArgDescIds?.[0]), resolveDesc(spec.typeArgDescIds?.[1]));
+      map.set(id, d);
+      return d;
+    }
     if (spec.kind === "map") {
-      const d: rt.TypeDescriptor = { name: "Map", module: "std::collections", kind: "Struct", typeArgs: [], fields: [], variants: [], constructors: [] };
+      const d = rt.makeMapDesc(resolveDesc(spec.typeArgDescIds?.[0]), resolveDesc(spec.typeArgDescIds?.[1]));
       map.set(id, d);
       return d;
     }
     if (spec.kind === "set") {
-      const d: rt.TypeDescriptor = { name: "Set", module: "std::collections", kind: "Struct", typeArgs: [], fields: [], variants: [], constructors: [] };
+      const d = rt.makeSetDesc(resolveDesc(spec.typeArgDescIds?.[0]));
       map.set(id, d);
       return d;
     }
@@ -271,6 +292,14 @@ function buildDescriptors(
       const variants = (spec.variants ?? []).map((v) => ({
         name: v.name,
         payloadKind: v.payloadKind,
+        tupleTypes: v.tupleTypeDescIds ? v.tupleTypeDescIds.map((tid) => resolveDesc(tid)) : undefined,
+        fields: v.fields
+          ? v.fields.map((f) => ({
+              name: f.name,
+              type: resolveDesc(f.descId),
+              mutable: f.mutable,
+            }))
+          : undefined,
       }));
       rt.finalizeEnumDesc(pending, variants);
     } else if (!map.has(spec.id)) {
@@ -363,14 +392,13 @@ export async function instantiateSplWasm(
         const keyObj = val as object;
         if (seen.has(keyObj)) return seen.get(keyObj);
         const obj: Record<string, unknown> = {};
-        const rec = rt.splRecord(obj);
-        seen.set(keyObj, rec);
+        seen.set(keyObj, obj);
         const len = intr.__w_rec_len(val);
         for (let i = 0; i < len; i++) {
           const fname = meta.fieldNames[intr.__w_rec_key(val, i)] ?? `f${i}`;
-          rec[fname] = wasmToJs(intr.__w_rec_val(val, i), seen);
+          obj[fname] = wasmToJs(intr.__w_rec_val(val, i), seen);
         }
-        return rec;
+        return rt.splRecord(obj);
       }
       case TAG_STRUCT: {
         const keyObj = val as object;
@@ -699,6 +727,13 @@ export async function instantiateSplWasm(
             return intr.__w_box_bool(s.startsWith(String(wasmToJs(arg0))) ? 1 : 0);
           case 6:
             return intr.__w_box_bool(s.endsWith(String(wasmToJs(arg0))) ? 1 : 0);
+          case 7: {
+            const idx = wasmToJs(arg0);
+            if (typeof idx !== "number" || !Number.isInteger(idx) || idx < 0 || idx >= s.length) {
+              return makeOption(undefined);
+            }
+            return makeOption(intr.__w_box_host(HOST_KIND_STRING, s[idx]));
+          }
           default:
             throw new rt.SplTrap("InternalInvariant", `Unknown str_method ${opId}`);
         }
@@ -820,6 +855,177 @@ export async function instantiateSplWasm(
       from_js: (descId: number, raw: unknown): unknown => {
         const desc = descriptorsMap.get(descId) ?? rt.DESC_OBJECT;
         return jsToWasm(rt.splFromJs(desc, wasmToJs(raw)), DESC_ID_RESULT);
+      },
+
+      // Sound Read-Only Value Reflection & Type-Directed Materialization (SPEC §7.3)
+      materialize: (descId: number, raw: unknown): unknown => {
+        const desc = descriptorsMap.get(descId) ?? rt.DESC_OBJECT;
+        const res = rt.splMaterialize(desc, wasmToJs(raw));
+        if (rt.isEnumTag(res, "Result", "Ok")) {
+          return makeResultOk(jsToWasm((res as unknown as { _values: unknown[] })._values[0], descId));
+        }
+        return jsToWasm(res, DESC_ID_RESULT);
+      },
+
+      ref_eq: (a: unknown, b: unknown): number => {
+        if (a === b) return 1;
+        if (a !== null && b !== null && typeof a === "object" && typeof b === "object") {
+          const ka = intr.__w_tag_kind(a);
+          const kb = intr.__w_tag_kind(b);
+          if (ka === TAG_HOST && kb === TAG_HOST) {
+            return intr.__w_unbox_host(a) === intr.__w_unbox_host(b) ? 1 : 0;
+          }
+        }
+        return 0;
+      },
+
+      reflect_get_field: (v: unknown, nameExt: unknown): unknown => {
+        if (v === null || v === undefined || typeof v !== "object") return makeOption(undefined);
+        const name = String(nameExt ?? "");
+        const kind = intr.__w_tag_kind(v);
+        if (kind === TAG_STRUCT) {
+          const descId = intr.__w_struct_desc(v);
+          const spec = descSpecById.get(descId);
+          const f = spec?.fields?.find((fld) => fld.name === name);
+          if (!f) return makeOption(undefined);
+          return makeOption(intr.__w_get_field(v, f.fieldId));
+        }
+        if (kind === TAG_RECORD) {
+          const len = intr.__w_rec_len(v);
+          for (let i = 0; i < len; i++) {
+            const fname = meta.fieldNames[intr.__w_rec_key(v, i)];
+            if (fname === name) return makeOption(intr.__w_rec_val(v, i));
+          }
+          return makeOption(undefined);
+        }
+        return makeOption(undefined);
+      },
+
+      reflect_field_entries: (v: unknown): unknown => {
+        const wArr = intr.__w_new_array(DESC_ID_OBJECT, 4);
+        if (v === null || v === undefined || typeof v !== "object") return wArr;
+        const kind = intr.__w_tag_kind(v);
+        if (kind === TAG_STRUCT) {
+          const descId = intr.__w_struct_desc(v);
+          const spec = descSpecById.get(descId);
+          if (spec?.fields) {
+            for (const f of spec.fields) {
+              const tup = intr.__w_new_tuple(DESC_ID_OBJECT, 2);
+              intr.__w_tup_set(tup, 0, intr.__w_box_host(HOST_KIND_STRING, f.name));
+              intr.__w_tup_set(tup, 1, intr.__w_get_field(v, f.fieldId));
+              intr.__w_arr_push(wArr, tup);
+            }
+          }
+          return wArr;
+        }
+        if (kind === TAG_RECORD) {
+          const len = intr.__w_rec_len(v);
+          for (let i = 0; i < len; i++) {
+            const fname = meta.fieldNames[intr.__w_rec_key(v, i)] ?? `f${i}`;
+            const tup = intr.__w_new_tuple(DESC_ID_OBJECT, 2);
+            intr.__w_tup_set(tup, 0, intr.__w_box_host(HOST_KIND_STRING, fname));
+            intr.__w_tup_set(tup, 1, intr.__w_rec_val(v, i));
+            intr.__w_arr_push(wArr, tup);
+          }
+          return wArr;
+        }
+        return wArr;
+      },
+
+      reflect_elements: (v: unknown): unknown => {
+        if (v === null || v === undefined || typeof v !== "object") return makeOption(undefined);
+        const kind = intr.__w_tag_kind(v);
+        if (kind === TAG_ARRAY) {
+          const len = intr.__w_arr_len(v);
+          const wArr = intr.__w_new_array(DESC_ID_OBJECT, Math.max(len, 1));
+          for (let i = 0; i < len; i++) {
+            intr.__w_arr_push(wArr, intr.__w_arr_get(v, i));
+          }
+          return makeOption(wArr);
+        }
+        if (kind === TAG_TUPLE) {
+          const len = intr.__w_tup_len(v);
+          const wArr = intr.__w_new_array(DESC_ID_OBJECT, Math.max(len, 1));
+          for (let i = 0; i < len; i++) {
+            intr.__w_arr_push(wArr, intr.__w_tup_get(v, i));
+          }
+          return makeOption(wArr);
+        }
+        if (kind === TAG_RANGE) {
+          const r = new rt.SplRange(intr.__w_range_start(v), intr.__w_range_end(v), intr.__w_range_step(v));
+          const items = r.to_array();
+          const wArr = intr.__w_new_array(DESC_ID_OBJECT, Math.max(items.length, 1));
+          for (const n of items) intr.__w_arr_push(wArr, intr.__w_box_f64(n));
+          return makeOption(wArr);
+        }
+        if (kind === TAG_HOST && intr.__w_host_kind(v) === HOST_KIND_SET) {
+          const jsSet = intr.__w_unbox_host(v) as rt.SplSet<unknown>;
+          const items = jsSet.to_array();
+          const wArr = intr.__w_new_array(DESC_ID_OBJECT, Math.max(items.length, 1));
+          for (const it of items) intr.__w_arr_push(wArr, jsToWasm(it));
+          return makeOption(wArr);
+        }
+        return makeOption(undefined);
+      },
+
+      reflect_map_entries: (v: unknown): unknown => {
+        if (v === null || v === undefined || typeof v !== "object") return makeOption(undefined);
+        if (intr.__w_tag_kind(v) === TAG_HOST && intr.__w_host_kind(v) === HOST_KIND_MAP) {
+          const jsMap = intr.__w_unbox_host(v) as rt.SplMap<unknown, unknown>;
+          const keys = jsMap.keys();
+          const vals = jsMap.values();
+          const wArr = intr.__w_new_array(DESC_ID_OBJECT, Math.max(keys.length, 1));
+          for (let i = 0; i < keys.length; i++) {
+            const tup = intr.__w_new_tuple(DESC_ID_OBJECT, 2);
+            intr.__w_tup_set(tup, 0, jsToWasm(keys[i]));
+            intr.__w_tup_set(tup, 1, jsToWasm(vals[i]));
+            intr.__w_arr_push(wArr, tup);
+          }
+          return makeOption(wArr);
+        }
+        return makeOption(undefined);
+      },
+
+      reflect_enum_info: (v: unknown): unknown => {
+        if (v === null || v === undefined || typeof v !== "object") return makeOption(undefined);
+        if (intr.__w_tag_kind(v) !== TAG_ENUM) return makeOption(undefined);
+        const tagId = intr.__w_enum_tag(v);
+        const tagName = meta.enumTags[tagId] ?? "Unknown";
+        const vlen = intr.__w_enum_vlen(v);
+        const fklen = intr.__w_enum_fklen(v);
+        let payloadKind = "unit";
+        const valuesArr = intr.__w_new_array(DESC_ID_OBJECT, Math.max(vlen, 1));
+        const fieldsArr = intr.__w_new_array(DESC_ID_OBJECT, Math.max(fklen, 1));
+        if (fklen > 0) {
+          payloadKind = "struct";
+          for (let i = 0; i < fklen; i++) {
+            const fname = meta.fieldNames[intr.__w_enum_fkget(v, i)] ?? `f${i}`;
+            const tup = intr.__w_new_tuple(DESC_ID_OBJECT, 2);
+            intr.__w_tup_set(tup, 0, intr.__w_box_host(HOST_KIND_STRING, fname));
+            intr.__w_tup_set(tup, 1, intr.__w_enum_vget(v, i));
+            intr.__w_arr_push(fieldsArr, tup);
+          }
+        } else if (vlen > 0) {
+          payloadKind = "tuple";
+          for (let i = 0; i < vlen; i++) {
+            intr.__w_arr_push(valuesArr, intr.__w_enum_vget(v, i));
+          }
+        }
+        const rec = intr.__w_new_record(DESC_ID_OBJECT, 4);
+        const ensureFid = (name: string): number => {
+          let fid = fieldIdByName.get(name);
+          if (fid === undefined) {
+            fid = meta.fieldNames.length;
+            meta.fieldNames.push(name);
+            fieldIdByName.set(name, fid);
+          }
+          return fid;
+        };
+        intr.__w_rec_set_entry(rec, 0, ensureFid("tag"), intr.__w_box_host(HOST_KIND_STRING, tagName));
+        intr.__w_rec_set_entry(rec, 1, ensureFid("payload_kind"), intr.__w_box_host(HOST_KIND_STRING, payloadKind));
+        intr.__w_rec_set_entry(rec, 2, ensureFid("values"), valuesArr);
+        intr.__w_rec_set_entry(rec, 3, ensureFid("fields"), fieldsArr);
+        return makeOption(rec);
       },
 
       to_js: (v: unknown): unknown => {
@@ -1008,6 +1214,10 @@ export async function instantiateSplWasm(
       }
       if (!spec.isPure) {
         wasmArgs.push(fx);
+      }
+      const rtp = spec.reifiedTypeParamCount ?? 0;
+      for (let i = 0; i < rtp; i++) {
+        wasmArgs.push(DESC_ID_OBJECT);
       }
       const rawOut = rawFn(...wasmArgs);
       if (spec.isAsync) {

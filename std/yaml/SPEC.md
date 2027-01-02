@@ -1,279 +1,235 @@
-# SPL Standard Library: `std/yaml` Specification
+# `std/yaml` Specification (SPL v6)
 
-> **Package**: `yaml` (`std/yaml/`, `kind = "lib"`)  
-> **Implementation**: Pure SPL v6 (zero `extern fn`, zero `ffi` effects, `effects = []`)  
-> **Targets**: Identical semantics on ESM JS/TS backend and native `--target wasm-gc` backend  
-> **Standard**: YAML 1.2 Core Schema (strict finite-number & soundness adaptation for SPL v6)
-
----
-
-## 1. Goals & Design Invariants
-
-1. **Zero Effects & Dual-Target Portability**: Implemented 100% in pure SPL v6 with no JS FFI. `spl audit std/yaml` reports zero inferred effects, and all public APIs and tests execute identically under both JS and WasmGC.
-2. **SPL v6 Soundness Compliance**:
-   - **No runtime traps on untrusted input**: Malformed syntax, numeric overflow, `.inf`/`.nan`, cyclic aliases, billion-laughs expansion, deep nesting, invalid options, and cyclic `YamlValue` graphs all return `Result::Err(YamlError)` — never `SplTrap`.
-   - **Strictly finite numbers**: `YamlValue::Number(number)` upholds SPL's finite IEEE-754 float64 invariant (`-0` normalized to `0`; `.inf`, `-.inf`, `.nan`, and overflow to `±Infinity` are rejected with `NonFiniteNumber`).
-   - **No shared mutable aliasing from YAML aliases**: Expanding `*anchor` deep-clones the anchored subtree so mutating one branch of a parsed `YamlValue` never silently mutates another branch.
-3. **Strict YAML 1.2 Core Schema**:
-   - Booleans are strictly `true`/`True`/`TRUE` and `false`/`False`/`FALSE` (YAML 1.1 `yes`/`no`/`on`/`off` remain strings — eliminating the "Norway problem").
-   - Duplicate mapping keys are rejected with `DuplicateKey` (YAML 1.2 §3.2.1.1).
-   - `<<` is treated as an ordinary literal string key `"<<"` (no YAML 1.1 merge-key magic).
-4. **Round-Trip Correctness**:
-   - For every finite, acyclic `YamlValue` `v` within `max_depth`: `parse(stringify(v)?)? == v`.
-   - For every finite, acyclic `docs: Array[YamlValue]` within `max_depth`: `parse_all(stringify_all(docs)?)? == docs`.
+> **Package**: `std/yaml` (`kind = "lib"`, pure SPL, **zero effects**)  
+> **Target Backends**: ESM JavaScript & native WasmGC (`--target wasm-gc`)  
+> **Dialect**: YAML 1.2.2 Core Schema (strict, single-document)
 
 ---
 
-## 2. Package Layout & Public Exports
+## 1. Goals & Soundness Guarantees
 
-Because SPL v6 links external `import yaml::{...}` directly against the package root module (`src/lib.spl`), all public nominal types and API entry points are declared in `std/yaml/src/lib.spl`, while pure, zero-cycle helper modules separate low-level responsibilities:
+1. **Zero Effects**: Pure SPL implementation—no `ffi` / `fs` / `io` effects; usable inside pure functions and unmocked tests on both JS and WasmGC backends.
+2. **100% Type Soundness**:
+   - Preserves SPL's finite `number` invariant (`.inf`, `-.inf`, `.nan`, and overflow literals return `Err(YamlError)` instead of trapping).
+   - Preserves `Array[T]`, `Map[K, V]`, `Set[T]` invariance and nominal `struct` / `enum` identity across reflection and materialization.
+   - Never leaks JS `undefined` or JS prototype properties (`__proto__`, `constructor`, `toString`).
+3. **Dual Ergonomic API**:
+   - **Dynamic AST API**: `parse(src) -> Result[YamlValue, YamlError]` and `stringify(val) -> Result[string, YamlError]` (plus `stringify_with`).
+   - **Generic Reflection API**: `stringify_value(val: Object) -> Result[string, YamlError]` (plus `stringify_value_with`) and `parse_as[T](src: string) -> Result[T, YamlError]` (plus `to_yaml_value` / `from_yaml_value[T]`).
+4. **Defense in Depth**: Strict duplicate-key rejection, max nesting depth limit (default `64`), and cycle detection on arbitrary mutable SPL object graphs.
 
-```text
-std/yaml/
-├── spl.toml          # [package] name = "yaml", version = "0.1.0", kind = "lib"
-├── SPEC.md           # This specification
-├── SPRINTS.md        # Concentric sprint checklist
-└── src/
-    ├── lib.spl       # Public types, constructors/accessors, Eq, parser, serializer & tests
-    ├── chars.spl     # Line/char scanning, whitespace/newline normalization, escape encoding/decoding
-    ├── schema.spl    # YAML 1.2 Core Schema scalar classification, numeric parsing & tag resolution
-    └── format.spl    # Safe scalar quoting, multiline literal formatting & indentation helpers
+---
+
+## 2. Language-Level Prerequisite: Sound Read-Only Reflection & Materialization
+
+To support `stringify_value(v: Object)` and `parse_as[T](s: string)` in pure SPL with 100% soundness on both JS and WasmGC, SPL v6 adds the following **zero-effect, non-breaking** built-ins (documented in `SPEC.md` §7 and `BUILTINS.md`):
+
+### 2.1 Read-Only Value Inspection (on `Object`)
+
+| Method | Signature | Semantics & Soundness |
+| --- | --- | --- |
+| `.get_field(name)` | `(string) -> Option[Object]` | Reads a declared field on a `Struct` or `Record` **strictly by `meta().fields` membership**. Never accesses JS prototypes. Returns `None` for non-records or missing fields. |
+| `.field_entries()` | `() -> Array[(string, Object)]` | Returns declared `(name, value)` pairs in declaration order for `Struct` / `Record`; empty `[]` for all other kinds. |
+| `.elements()` | `() -> Option[Array[Object]]` | Returns `Some(fresh_shallow_copy)` for `Array[T]`, `Tuple`, `Set[T]`, `Range`; `None` otherwise. Fresh copy preserves `Array[T]` / `Set[T]` invariance. |
+| `.map_entries()` | `() -> Option[Array[(Object, Object)]]` | Returns `Some(fresh_shallow_copy)` for `Map[K, V]`; `None` otherwise. |
+| `.enum_info()` | `() -> Option[EnumInfo]` | Returns `Some({ tag: string, payload_kind: string, values: Array[Object], fields: Array[(string, Object)] })` for `Enum` instances (`payload_kind` is `"unit"`, `"tuple"`, or `"struct"`); `None` otherwise. |
+
+### 2.2 Sound Type-Directed Materialization
+
+```spl
+materialize[T](val: Object) -> Result[T, Error]
 ```
 
+Recursively validates and constructs a value of static type `T` from a dynamic SPL value (`null`, `boolean`, `number`, `string`, `bigint`, `Array[Object]`, `Map[string, Object]`, or an already-matching SPL value) with **zero effects** and **exact reified descriptors** (preserving `Array[U]` invariance and nominal `struct` / `enum` identity).
+
+Rules for `materialize[T](val)`:
+- **Primitives**:
+  - `Null`: requires `null`.
+  - `boolean`: requires `boolean`.
+  - `number`: requires finite `number` (or `bigint` representable without precision loss); normalizes `-0` to `0`.
+  - `bigint`: requires `bigint` or integer `number` (`NotAnInteger` on fractions).
+  - `string`: requires `string`.
+  - `Object`: accepts any SPL value (deep-cloning mutable containers safely).
+- **`Option[U]`**:
+  - `null` → `Ok(None)`.
+  - Otherwise validates `val` as `U` and wraps `Ok(Some(u))`.
+  - *(Note: `Option::Some(null)` serializes as `null` and materializes back as `None`, matching standard unwrapped-option semantics.)*
+- **`Array[U]`**: requires `Array`, validates every element against `U`, returns fresh `Array[U]` stamped with `DESC_ARRAY(U)`.
+- **`Set[U]`**: requires `Array`, validates every element against `U`, returns fresh `Set[U]` stamped with `U`.
+- **`Tuple` `(A, B, ...)`**: requires `Array` of exact length `N`, validates each position.
+- **`Map[string, V]`**: requires `Map` (or `Record`/`Struct`), requires string keys, validates every value against `V`, returns fresh `Map[string, V]`. Non-string `K` returns `Err(TypeMismatch)`.
+- **Nominal `Struct` & Structural `Record`**:
+  - Accepts `Map[string, Object]` (or matching record/struct).
+  - For each declared field `f: Ft`:
+    - If present: validates value against `Ft` (error path `$.a.b`).
+    - If missing and `Ft` is `Option[U]`: defaults to `None`.
+    - If missing and non-optional: returns `Err({ code: "MissingField", message, path })`.
+  - **Strict unknown-key rejection**: Any key present in input that is NOT declared on the target `Struct` / `Record` returns `Err({ code: "UnknownField", message, path })`.
+- **Nominal `Enum` (externally tagged)** (including `Result[T, E]`, `Ordering`, user enums):
+  - Unit variant `V`: matches string `"V"`.
+  - Single-arg tuple variant `V(A)`: matches single-entry map `{ V: a }` (passing `a` directly as the 1 argument, even when `A` is itself an `Array`).
+  - Multi-arg tuple variant `V(A, B, ...)`: matches single-entry map `{ V: [a, b, ...] }` with exact arity check.
+  - Struct-payload variant `V { f1: T1, ... }`: matches single-entry map `{ V: { f1: ..., ... } }` with the same strict required/optional/unknown-field rules as structs.
+- **Unions `A | B`**: tries members left-to-right, returning the first valid materialization or `Err(UnionMismatch)`.
+
+### 2.3 Reified Generic Type Parameters & Invariant Array Matching Fix
+
+1. **Generic Type-Param Reification**: Any generic function `fn f[T](...)` whose body uses `T` in a runtime-reified position (`meta[T]()`, `materialize[T](...)`, `from_js[T](...)`, `is T`, `try_to[T]()`, or calling another reified generic `g[T](...)`) receives hidden runtime `TypeDescriptor` (JS) / `descId: i32` (WasmGC) parameters at call sites. This fixes the latent `__type_T` gap in `src/codegen.ts` and enables `yaml.parse_as[T](src)` on both backends.
+2. **Array Invariance Fix**: `splRuntimeMatches(val, DESC_ARRAY(E))` verifies exact invariant element descriptor equality (`descEquals(valMeta.elem, E)`), ensuring `Array[number] is Array[Object]` evaluates to `false`.
+
 ---
 
-## 3. Data Model & Public API
+## 3. `std/yaml` Public API & Types
 
-### 3.1 Core Types
+### 3.1 Core Data Types (`src/types.spl`)
 
 ```spl
 pub enum YamlValue {
   Null,
   Bool(boolean),
-  Number(number),
-  String(string),
-  Sequence(Array[YamlValue]),
-  Mapping(Map[string, YamlValue]),
+  Num(number),
+  Str(string),
+  Seq(Array[YamlValue]),
+  Map(Map[string, YamlValue]),
 }
 
 pub struct YamlError {
-  code: string,      // Machine-readable error code (see §7)
-  message: string,   // Human-readable diagnostic
-  line: number,      // 1-indexed line number (0 for non-positional errors)
-  column: number,    // 1-indexed column number (0 for non-positional errors)
+  code: string,
+  message: string,
+  line: number,
+  col: number,
+  path: string,
 }
 
-pub struct YamlParseOptions {
-  max_depth: number,            // Default: 64 (>= 1)
-  max_alias_expansions: number, // Default: 1024 (>= 0)
-  max_nodes: number,            // Default: 100000 (>= 1)
-}
-
-pub struct YamlStringifyOptions {
-  indent: number,      // Default: 2 (1..=8)
-  sort_keys: boolean,  // Default: false (preserves Map insertion order)
-  flow_level: number,  // Default: -1 (block style everywhere except empty []/{}; 0 = all flow; N > 0 = flow at depth >= N)
-  max_depth: number,   // Default: 64 (>= 1)
+pub struct StringifyOptions {
+  indent: number,           // default: 2 (must be 1..8)
+  sort_keys: boolean,       // default: false (preserve insertion order)
+  trailing_newline: boolean,// default: false
+  max_depth: number,        // default: 64
 }
 ```
 
-- `YamlError` satisfies SPL's open `Error` row constraint `{ code: string, message: string, .. }` via nominal-to-row compatibility.
-- Default option constructors:
-  - `pub fn default_parse_options() -> YamlParseOptions`
-  - `pub fn default_stringify_options() -> YamlStringifyOptions`
+- `impl Eq for YamlValue`: deep structural equality (including `Map` key-set + value equality, independent of insertion order or matching exact key-value pairs; `Seq` elementwise; scalars by value).
+- `pub fn default_options() -> StringifyOptions`
 
-### 3.2 Equality (`impl Eq for YamlValue`)
+### 3.2 Public Functions (`src/lib.spl`)
 
-Structural deep equality with depth guard (max depth 256 to prevent stack overflow on pathological user-mutated cyclic graphs):
-- `Null == Null`
-- `Bool(a) == Bool(b)` iff `a == b`
-- `Number(a) == Number(b)` iff `a == b`
-- `String(a) == String(b)` iff `a == b`
-- `Sequence(a) == Sequence(b)` iff `a.len() == b.len()` and element-wise equal
-- `Mapping(a) == Mapping(b)` iff `a.len() == b.len()` and every `(k, v)` in `a` exists in `b` with equal value (key-order independent).
+```spl
+// Dynamic YamlValue API
+pub fn parse(src: string) -> Result[YamlValue, YamlError]
+pub fn stringify(val: YamlValue) -> Result[string, YamlError]
+pub fn stringify_with(val: YamlValue, opts: StringifyOptions) -> Result[string, YamlError]
 
-### 3.3 Ergonomic Constructors & Inherent Methods
-
-Constructors:
-- `pub fn yaml_null() -> YamlValue`
-- `pub fn yaml_bool(v: boolean) -> YamlValue`
-- `pub fn yaml_number(v: number) -> YamlValue`
-- `pub fn yaml_string(v: string) -> YamlValue`
-- `pub fn yaml_seq(items: Array[YamlValue]) -> YamlValue`
-- `pub fn yaml_map(entries: Array[(string, YamlValue)]) -> YamlValue` (inserts pairs in order into a fresh `Map[string, YamlValue]`)
-
-Inherent methods on `YamlValue`:
-- `pub fn is_null(self) -> boolean`
-- `pub fn as_bool(self) -> Option[boolean]`
-- `pub fn as_number(self) -> Option[number]`
-- `pub fn as_string(self) -> Option[string]`
-- `pub fn as_seq(self) -> Option[Array[YamlValue]]`
-- `pub fn as_map(self) -> Option[Map[string, YamlValue]]`
-- `pub fn get(self, key: string) -> Option[YamlValue]` (returns `None` if not a `Mapping` or key absent)
-- `pub fn at(self, index: number) -> Option[YamlValue]` (returns `None` if not a `Sequence` or out of bounds)
-
-### 3.4 Parsing & Serialization Entry Points
-
-- `pub fn parse(input: string) -> Result[YamlValue, YamlError]`
-- `pub fn parse_with(input: string, opts: YamlParseOptions) -> Result[YamlValue, YamlError]`
-- `pub fn parse_all(input: string) -> Result[Array[YamlValue], YamlError]`
-- `pub fn parse_all_with(input: string, opts: YamlParseOptions) -> Result[Array[YamlValue], YamlError]`
-- `pub fn stringify(value: YamlValue) -> Result[string, YamlError]`
-- `pub fn stringify_with(value: YamlValue, opts: YamlStringifyOptions) -> Result[string, YamlError]`
-- `pub fn stringify_all(docs: Array[YamlValue]) -> Result[string, YamlError]`
-- `pub fn stringify_all_with(docs: Array[YamlValue], opts: YamlStringifyOptions) -> Result[string, YamlError]`
+// Generic Reflection API
+pub fn to_yaml_value(val: Object) -> Result[YamlValue, YamlError]
+pub fn stringify_value(val: Object) -> Result[string, YamlError]
+pub fn stringify_value_with(val: Object, opts: StringifyOptions) -> Result[string, YamlError]
+pub fn from_yaml_value[T](val: YamlValue) -> Result[T, YamlError]
+pub fn parse_as[T](src: string) -> Result[T, YamlError]
+```
 
 ---
 
-## 4. Parsing Semantics (YAML 1.2 Core Schema)
+## 4. YAML 1.2.2 Core Schema Specification
 
-### 4.1 Input Normalization & Lexical Rules
-- Strip optional leading UTF-8 BOM (`\uFEFF`).
-- Normalize `\r\n` and standalone `\r` line breaks to `\n`.
-- Comments begin with `#` preceded by start-of-line or whitespace (outside quoted/block scalars) and run to end-of-line.
-- **Tab indentation forbidden**: A tab character (`\t`) used in leading block indentation returns `InvalidIndentation`.
+### 4.1 Lexical & Structural Rules
 
-### 4.2 Document Streams & Empty Input
-- Directives at the start of a document:
-  - `%YAML 1.2` is accepted; any other `%YAML` version returns `UnsupportedDirective`.
-  - `%TAG` directives are rejected with `UnsupportedDirective` (only standard `!!` Core Schema tags and verbatim `!<tag:yaml.org,2002:...>` are supported).
-  - Directives must be followed by `---`.
-- Document markers: `---` (start of document) and `...` (end of document) at column 0 followed by whitespace, comment, or EOF.
-- Empty / whitespace-only / comment-only input:
-  - `parse("")` -> `Ok(YamlValue::Null)`
-  - `parse_all("")` -> `Ok([])`
-- Multiple documents:
-  - `parse` returns `Err(YamlError { code: "MultipleDocuments", ... })` when more than one document is present.
-  - `parse_all` returns `Ok(docs)` with every document in order (e.g. `---\n---` -> `[Null, Null]`).
+- **Line endings**: `\r\n` and standalone `\r` normalize to `\n` (explicit `\r` escape inside double quotes is preserved).
+- **Indentation**: Spaces only; leading `\t` in block indentation returns `Err("InvalidIndentation")`.
+- **Comments**: `#` starts a comment to end-of-line ONLY at column 0 or when preceded by whitespace (`foo#bar` is a plain scalar `"foo#bar"`).
+- **Empty documents**: Empty, whitespace-only, or comment-only input parses to `Ok(YamlValue::Null)`.
+- **Document markers**: Optional `%YAML 1.2` directive and leading `---` (and optional trailing `...`). A second document (`---` after content) returns `Err("MultipleDocuments")`.
+- **Max nesting depth**: Exceeding `max_depth` (default `64`) returns `Err("MaxDepthExceeded")`.
 
-### 4.3 YAML 1.2 Core Schema Scalar Resolution (Plain Scalars)
-Plain (unquoted) scalars are resolved in strict YAML 1.2 Core Schema order:
-1. **Null**: `""` (empty node), `~`, `null`, `Null`, `NULL` -> `YamlValue::Null`
-2. **Bool**: `true`, `True`, `TRUE` -> `YamlValue::Bool(true)`; `false`, `False`, `FALSE` -> `YamlValue::Bool(false)`
-3. **Integer**:
-   - Base-10: `[-+]?[0-9]+` -> `YamlValue::Number(n)` (via `.try_to[number]()`; overflow to non-finite -> `NonFiniteNumber`)
-   - Base-8: `0o[0-7]+` -> parsed as unsigned octal to finite `number` (overflow -> `NonFiniteNumber`)
-   - Base-16: `0x[0-9a-fA-F]+` -> parsed as unsigned hex to finite `number` (overflow -> `NonFiniteNumber`)
-   - Leading-zero decimal like `0755` parses as decimal `755` (YAML 1.2 rule, NOT octal).
-4. **Non-Finite Float Rejection**:
-   - `[-+]?(\.inf|\.Inf|\.INF)` and `\.nan|\.NaN|\.NAN` -> `Err(YamlError { code: "NonFiniteNumber", ... })`
-5. **Float**:
-   - `[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?` (containing `.` or `e`/`E`) -> `YamlValue::Number(n)` (`-0` normalized to `0`; overflow -> `NonFiniteNumber`)
-6. **String**: Anything else -> `YamlValue::String(text)`
+### 4.2 Scalar Resolution (YAML 1.2.2 Core Schema)
 
-### 4.4 Scalar Styles
-- **Double-quoted (`"..."`)**: Always produces `YamlValue::String` (unless overridden by an explicit `!!` tag). Supports full YAML 1.2 escapes: `\\`, `\"`, `\/`, `\0`, `\a`, `\b`, `\t`, `\n`, `\v`, `\f`, `\r`, `\e`, `\ `, `\N` (`\u0085`), `\_` (`\u00A0`), `\L` (`\u2028`), `\P` (`\u2029`), `\xXX`, `\uXXXX`, `\UXXXXXXXX` (validated scalar value), escaped line breaks (`\` + `\n` folds newline and following indentation), and YAML multiline line-folding (single newline -> space, `n >= 2` newlines -> `n - 1` newlines).
-- **Single-quoted (`'...'`)**: Always produces `YamlValue::String` (unless overridden by explicit tag). `''` decodes to `'`. Supports multiline line-folding.
-- **Plain multiline scalars**: Continuation lines indented more than parent block context fold single line breaks to space and blank lines to `\n`.
-- **Block scalars (`|` literal, `>` folded)**:
-  - Header supports optional chomping (`-` strip, `+` keep, default clip) and optional explicit indentation indicator (`1`–`9`) in either order (`|2-` or `|-2`), followed by optional whitespace and `# comment`.
-  - Literal `|` preserves line breaks; folded `>` folds non-indented non-empty lines with spaces while preserving blank lines and more-indented lines verbatim.
+Plain (unquoted) scalars resolve in this exact order:
+1. **Null**: `""` (empty value), `~`, `null`, `Null`, `NULL` → `YamlValue::Null`
+2. **Boolean**: `true`, `True`, `TRUE` → `YamlValue::Bool(true)`; `false`, `False`, `FALSE` → `YamlValue::Bool(false)`. *(YAML 1.1 `yes`/`no`/`on`/`off`/`y`/`n` remain `YamlValue::Str`!)*
+3. **Non-finite floats (rejected)**: `.inf`, `.Inf`, `.INF`, `+.inf`, `+.Inf`, `+.INF`, `-.inf`, `-.Inf`, `-.INF`, `.nan`, `.NaN`, `.NAN` → `Err("NonFiniteNumber")`.
+4. **Integer**:
+   - Decimal: `[-+]?[0-9]+`
+   - Octal: `0o[0-7]+`
+   - Hexadecimal: `0x[0-9a-fA-F]+`
+   - Parsed to finite `number` (overflow to `±Infinity` returns `Err("NonFiniteNumber")`; `-0` normalizes to `0`).
+5. **Float**: `[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?` (must contain `.` or `e`/`E`), parsed to finite `number` (overflow returns `Err("NonFiniteNumber")`; `-0.0` normalizes to `0`).
+6. **String**: Any other plain scalar → `YamlValue::Str`.
 
-### 4.5 Collections & Mapping Keys
-- **Block Sequences**: Lines starting with `-` followed by space, newline, or EOF at the sequence's indentation column. Supports compact nested sequences (`- - 1`) and compact block mappings (`- a: 1\n  b: 2`).
-- **Block Mappings**: `key: value` where `:` is followed by space, tab, newline, or EOF; also supports explicit scalar keys (`? key\n: value`), empty null values (`key:`), and empty null keys (`: value`).
-- **Flow Sequences (`[...]`) & Flow Mappings (`{...}`)**: Full nested support, multiline formatting, optional trailing comma, inline comments, implicit null values (`{a:}` or `{a}` -> `"a": null`).
-- **Key Coercion**:
-  - `String(s)` -> `s`
-  - `Number(n)` -> `n.to[string]()`
-  - `Bool(b)` -> `"true"` / `"false"`
-  - `Null` -> `"null"`
-  - `Sequence(_)` or `Mapping(_)` -> `Err(YamlError { code: "UnsupportedKey", ... })`
-- **Duplicate Keys**: After key coercion, if `map.has(key_str)` is already `true`, return `Err(YamlError { code: "DuplicateKey", ... })`.
+Quoted scalars (`'...'`, `"..."`) and block scalars (`|`, `>`) ALWAYS resolve to `YamlValue::Str` (never coerced to null/bool/number).
 
-### 4.6 Explicit Tags (`!!` and `!<...>`)
-- Supported tags:
-  - `!!null` / `!<tag:yaml.org,2002:null>`
-  - `!!bool` / `!<tag:yaml.org,2002:bool>`
-  - `!!int` / `!<tag:yaml.org,2002:int>`
-  - `!!float` / `!<tag:yaml.org,2002:float>`
-  - `!!str` / `!<tag:yaml.org,2002:str>`
-  - `!!seq` / `!<tag:yaml.org,2002:seq>`
-  - `!!map` / `!<tag:yaml.org,2002:map>`
-  - Non-specific `!` forces scalar to `YamlValue::String` (leaves collections as-is).
-- Tag/node mismatches (e.g. `!!int "abc"`, `!!seq {a: 1}`, `!!str [1]`) return `Err(YamlError { code: "TagMismatch", ... })`.
-- Unknown tags (e.g. `!custom`) return `Err(YamlError { code: "UnsupportedTag", ... })`.
+### 4.3 Quoted Strings
 
-### 4.7 Anchors (`&name`) & Aliases (`*name`)
-- Anchors are scoped per document (cleared at each `---`).
-- Redefining an anchor shadows the previous binding for subsequent aliases.
-- Anchor names allow non-whitespace, non-flow-indicator characters (`[^ \t\r\n,\[\]{}]`).
-- Undefined alias -> `UndefinedAlias`.
-- Self-referential / cyclic alias (`&a [*a]`) -> `CyclicAlias`.
-- Expanding an alias deep-clones the target value while incrementing `alias_expansions` (limit `opts.max_alias_expansions` -> `AliasLimitExceeded`) and `nodes` (limit `opts.max_nodes` -> `NodeLimitExceeded`).
+- **Single-quoted `'...'`**: `''` unescapes to `'`; backslashes are literal; multiline folding folds single line breaks to `' '` and blank lines to `'\n'`.
+- **Double-quoted `"..."`**: Supports YAML 1.2 escapes (`\0`, `\a`, `\b`, `\t`, `\n`, `\v`, `\f`, `\r`, `\e`, `\"`, `\/`, `\\`, `\ `, `\N`, `\_`, `\L`, `\P`, `\xXX`, `\uXXXX`, `\UXXXXXXXX`, and escaped newline `\` + LF). Invalid escape or unterminated string returns `Err("InvalidEscape" | "UnterminatedString")`.
+
+### 4.4 Block Scalars (`|` Literal & `>` Folded)
+
+- Supports chomping indicators (`-` strip, `+` keep, default clip) and explicit indentation indicator (`1`..`9`) in either order (`|-`, `|+`, `|2`, `|-2`, `|2-`, `>-`, `>+`, `>2`, ...), plus optional trailing `# comment`.
+- Auto-detects indentation from the first non-empty content line when no explicit digit is given.
+- Literal (`|`): preserves line breaks verbatim.
+- Folded (`>`): folds single newlines between normal lines into a single space; preserves blank lines and more-indented lines verbatim.
+
+### 4.5 Collections (Block & Flow)
+
+- **Block mappings**: `key: value`, `key:` followed by indented nested block or null value, and compact sequence-under-mapping (`key:\n- item`).
+- **Block sequences**: `- value`, `-` followed by nested block, compact nested sequences (`- - a`), and compact mapping-in-sequence (`- a: 1\n  b: 2`).
+- **Flow sequences & mappings**: `[a, b, c]` and `{a: 1, b: 2}`, multiline-capable, optional trailing comma, JSON-compatible unspaced colon after quoted key (`{"a":1}`), nesting flow inside flow and flow inside block.
+- **Mapping keys**:
+  - Duplicate keys → `Err("DuplicateKey")`.
+  - Scalar non-string keys (`1: a`, `true: b`, `null: c`, `3.5: d`) → coerced to canonical string (`"1"`, `"true"`, `"null"`, `"3.5"`); duplicate check runs on the coerced string key.
+  - Complex collection keys (`[1, 2]: a`, `{a: 1}: b`, `? key`) → `Err("UnsupportedKey")` / `Err("UnsupportedFeature")`.
+
+### 4.6 Explicitly Unsupported YAML Features (Clean Errors)
+
+- Anchors (`&anchor`) and aliases (`*alias`) → `Err("UnsupportedFeature")`
+- Explicit tags (`!!str`, `!custom`) → `Err("UnsupportedFeature")`
+- Complex explicit mapping keys (`? ...`) → `Err("UnsupportedFeature")`
+- Directives other than `%YAML 1.2` → `Err("UnsupportedFeature")`
 
 ---
 
-## 5. Serialization Semantics (`stringify`)
+## 5. Emitter Specification (`stringify` / `stringify_value`)
 
-### 5.1 Formatting Rules
-- **Options validation**: `indent` must be an integer in `1..=8`, `max_depth >= 1`, else `InvalidOption`.
-- **Cycle & depth safety**: Every recursive descent checks `depth > opts.max_depth` and returns `MaxDepthExceeded` (guarantees termination even on user-mutated cyclic `Array`/`Map` graphs).
-- **Scalars**:
-  - `Null` -> `"null"`
-  - `Bool(true/false)` -> `"true"` / `"false"`
-  - `Number(n)` -> `n.to[string]()` (guaranteed finite by SPL)
-  - `String(s)`:
-    - Emit plain (unquoted) when guaranteed safe to round-trip back as `YamlValue::String` in the current context (block value, flow value, or key).
-    - In block value position (not key, not flow), multiline strings containing `\n` without non-printable control characters (`\r`, `\t`, `< 0x20`, `\x7F`) may be emitted as literal block scalars (`|`, `|-`, `|+`, with explicit indent indicator if leading line begins with spaces).
-    - Otherwise emit as a double-quoted string with canonical YAML 1.2 escapes (`\\`, `\"`, `\n`, `\r`, `\t`, `\0`, `\xXX` / `\uXXXX`).
-- **Collections**:
-  - Empty `Sequence([])` -> `"[]"`; empty `Mapping({})` -> `"{}"`.
-  - Block style (default when `flow_level < 0` or `depth < flow_level`):
-    - Sequences use `- ` entries; mappings inside sequence items start compactly on the same line (`- key: val`) when non-empty.
-    - Mappings use `key: value` for inline scalars/empty collections, and `key:\n<indented>` for non-empty nested block collections.
-    - When `sort_keys == true`, mapping keys are sorted lexicographically (UTF-16 code-unit order via SPL `<`); otherwise `Map` insertion order is preserved.
-  - Flow style (when `flow_level >= 0` and `depth >= flow_level`):
-    - Sequences emit `[a, b, c]`; mappings emit `{k1: v1, k2: v2}`.
-- **Multi-document (`stringify_all`)**:
-  - Empty `docs` array -> `""`.
-  - 1 document -> `stringify_with(docs[0], opts)`.
-  - $N \ge 2$ documents -> each document prefixed by `---\n` (or `--- <inline>` if desired; using `---\n<doc>` uniformly ensures unambiguous parsing even for scalar/null documents).
-
----
-
-## 6. Corner Cases & Stress-Test Matrix
-
-| # | Scenario | Expected Behavior |
-|---|----------|-------------------|
-| C1 | Empty / whitespace / comment-only input | `parse` -> `Ok(Null)`, `parse_all` -> `Ok([])` |
-| C2 | Multi-doc input passed to `parse` | `Err(MultipleDocuments)` |
-| C3 | Norway problem (`yes`, `no`, `on`, `off`, `NO`) | Parsed as `YamlValue::String` (NOT `Bool`) |
-| C4 | YAML 1.2 numbers (`0755`, `0o755`, `0x1f`, `-0.0`, `1e5`) | `755`, `493`, `31`, `0`, `100000` |
-| C5 | Non-finite floats (`.inf`, `-.inf`, `+.Inf`, `.nan`, `1e400`) | `Err(NonFiniteNumber)` |
-| C6 | Duplicate keys (`a: 1\na: 2` and `1: a\n"1": b` and `null: a\n~: b`) | `Err(DuplicateKey)` |
-| C7 | Merge key literal (`<<: foo`) | Ordinary key `"<<"` with value `"foo"` |
-| C8 | Complex collection key (`[a, b]: 1`, `? {a: 1}\n: 2`) | `Err(UnsupportedKey)` |
-| C9 | Tab indentation (`\ta: 1`) | `Err(InvalidIndentation)` |
-| C10 | Cyclic alias (`&a [*a]`) | `Err(CyclicAlias)` |
-| C11 | Billion laughs exponential alias bomb | `Err(AliasLimitExceeded)` or `Err(NodeLimitExceeded)` |
-| C12 | Deep nesting (`[[[[...]]]]` > `max_depth`) | `Err(MaxDepthExceeded)` |
-| C13 | Anchor isolation across `---` document boundary | `Err(UndefinedAlias)` in doc 2 |
-| C14 | Mutating an alias-expanded array/map | Does NOT mutate the original anchored branch |
-| C15 | Cyclic user-mutated `YamlValue` passed to `stringify` | `Err(MaxDepthExceeded)` (no stack overflow) |
-| C16 | Quoting hazards (`""`, `"true"`, `"null"`, `"123"`, `"a: b"`, `"#c"`, `"---"`, `" lead"`, `"a\nb\n"`) | Exact round-trip `parse(stringify(v)?)? == v` |
-| C17 | Block scalars (`|`, `|-`, `|+`, `>`, `>-`, `>+`, `|2-`, leading-space lines) | Exact YAML 1.2 chomping & folding |
-| C18 | Explicit tags (`!!str 123`, `!!int "42"`, `!!int "bad"`, `!custom 1`) | `"123"`, `42`, `Err(TagMismatch)`, `Err(UnsupportedTag)` |
-| C19 | Dual backend parity | JS and `--target wasm-gc` produce identical results |
-| C20 | Effect audit | `spl audit std/yaml` reports `effects = []` |
+1. **Block-first formatting**:
+   - Empty sequence emits `[]`; empty mapping emits `{}`.
+   - Non-empty sequences emit `- item` lines; non-empty mappings emit `key: value` lines with `opts.indent` spaces per level.
+   - `opts.sort_keys = true` sorts mapping keys lexicographically; default `false` preserves insertion order.
+   - `opts.trailing_newline = true` appends `\n`.
+2. **Lossless Scalar Quoting**:
+   - `YamlValue::Null` → `"null"`
+   - `YamlValue::Bool(b)` → `"true"` / `"false"`
+   - `YamlValue::Num(n)` → finite canonical decimal string (`-0` normalized to `0`)
+   - `YamlValue::Str(s)` → emitted plain ONLY when guaranteed to round-trip back to the exact identical `YamlValue::Str(s)` under §4.2; otherwise double-quoted with YAML 1.2 escapes. Specifically, quote whenever `s` is empty, has leading/trailing whitespace, contains control chars/newlines/tabs/`: `/` #`, starts with any YAML indicator (`-`, `?`, `:`, `,`, `[`, `]`, `{`, `}`, `#`, `&`, `*`, `!`, `|`, `>`, `'`, `"`, `%`, `@`, `` ` ``), equals `---`/`...`, or would resolve as null/bool/number/non-finite float under YAML 1.2 Core Schema.
+3. **SPL Value Conversion (`to_yaml_value`)**:
+   - `null` → `YamlValue::Null`
+   - `boolean` → `YamlValue::Bool`
+   - `number` → `YamlValue::Num`
+   - `bigint` → `YamlValue::Num` if safely representable as finite integer, otherwise `Err("BigIntPrecisionLoss")`? Wait — for `stringify_value`, wait: `YamlValue::Num` holds `number`! If a `bigint` fits exactly in a finite IEEE-754 safe integer (`|n| <= 9007199254740991`), convert to `YamlValue::Num`; if larger, return `Err("BigIntOutOfRange")` rather than silently losing precision!
+   - `string` → `YamlValue::Str`
+   - `Array[T]`, `Tuple`, `Set[T]`, `Range` → `YamlValue::Seq`
+   - `Struct`, `Record` → `YamlValue::Map` (declared fields in order)
+   - `Map[K, V]` → `YamlValue::Map` (coercing scalar keys `string | number | boolean | bigint` to string; rejecting non-scalar keys with `Err("UnsupportedKey")` and duplicate coerced keys with `Err("DuplicateKey")`)
+   - `Option::None` → `YamlValue::Null`; `Option::Some(v)` → `to_yaml_value(v)`
+   - Other `Enum` → externally tagged (`"Unit"`, `{ Variant: val }`, `{ Variant: [v1, v2] }`, `{ Variant: { f: v } }`)
+   - `Callable` (function/closure), `symbol`, `JsRef`, `JsValue` → `Err("UnsupportedType")`
+   - **Cycles**: tracked via active ancestor stack (`Array[Object]` / `Set[Object]`) → returns `Err("CyclicReference")` (never overflows the stack; DAG shared references are allowed!).
+   - **Depth**: exceeding `opts.max_depth` → `Err("MaxDepthExceeded")`.
 
 ---
 
-## 7. Standard Error Codes (`YamlError.code`)
+## 6. Module Architecture (`std/yaml`)
 
-- `SyntaxError` — unexpected token, unclosed quote/bracket, malformed block/flow structure
-- `InvalidIndentation` — bad indentation or tab character in block indentation
-- `InvalidEscape` — unrecognized or malformed escape sequence in double-quoted string
-- `NonFiniteNumber` — `.inf`, `-.inf`, `.nan`, or numeric overflow to non-finite float64
-- `DuplicateKey` — duplicate mapping key after scalar key coercion
-- `UnsupportedKey` — non-scalar (sequence/mapping) key
-- `MultipleDocuments` — multiple YAML documents passed to single-document `parse`
-- `UnsupportedDirective` — unsupported `%YAML` version or `%TAG` directive
-- `UnsupportedTag` — unknown/custom tag outside YAML 1.2 Core Schema
-- `TagMismatch` — explicit tag incompatible with node kind or scalar format
-- `UndefinedAlias` — `*name` references an anchor not defined in the current document
-- `CyclicAlias` — alias directly or indirectly references an enclosing anchor
-- `AliasLimitExceeded` — alias expansion count exceeds `max_alias_expansions`
-- `NodeLimitExceeded` — total materialized nodes exceed `max_nodes`
-- `MaxDepthExceeded` — nesting depth exceeds `max_depth` (parser or serializer)
-- `InvalidOption` — invalid `YamlParseOptions` or `YamlStringifyOptions` parameter
+```text
+std/yaml/
+├── SPEC.md
+├── SPRINTS.md
+├── spl.toml
+└── src/
+    ├── lib.spl       # Public API facade & package unit tests
+    ├── types.spl     # YamlValue, YamlError, StringifyOptions, Eq impl
+    ├── chars.spl     # Reusable pure-SPL character/substring/number-lex helpers
+    ├── scalar.spl    # YAML 1.2 Core Schema scalar resolver, quote checker, escape/unescape
+    ├── parser.spl    # Block + flow + block-scalar recursive-descent YAML 1.2 parser
+    ├── emitter.spl   # YAML emitter with options, quoting, depth limit
+    └── codec.spl     # Cycle-safe Object -> YamlValue & YamlValue -> materialize[T] bridge
+```

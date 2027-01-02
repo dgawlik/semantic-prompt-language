@@ -213,6 +213,66 @@ export function makeUnionDesc(members: TypeDescriptor[]): TypeDescriptor {
   });
 }
 
+export function makeMapDesc(keyDesc: TypeDescriptor = DESC_OBJECT, valDesc: TypeDescriptor = DESC_OBJECT): TypeDescriptor {
+  return Object.freeze({
+    name: `Map[${keyDesc.name}, ${valDesc.name}]`,
+    module: "std::map",
+    kind: "Struct",
+    typeArgs: Object.freeze([keyDesc, valDesc]),
+    fields: Object.freeze([]),
+    variants: Object.freeze([]),
+    constructors: Object.freeze([]),
+  });
+}
+
+export function makeSetDesc(elemDesc: TypeDescriptor = DESC_OBJECT): TypeDescriptor {
+  return Object.freeze({
+    name: `Set[${elemDesc.name}]`,
+    module: "std::set",
+    kind: "Struct",
+    typeArgs: Object.freeze([elemDesc]),
+    fields: Object.freeze([]),
+    variants: Object.freeze([]),
+    constructors: Object.freeze([]),
+  });
+}
+
+export function descEquals(a: TypeDescriptor, b: TypeDescriptor): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "Primitive" || a.kind === "Interface" || a.kind === "Function" || a.kind === "JsValue" || a.kind === "JsRef") {
+    return a.name === b.name;
+  }
+  if (a.kind === "Array") {
+    return descEquals(a.elem ?? DESC_OBJECT, b.elem ?? DESC_OBJECT);
+  }
+  if (a.kind === "Tuple") {
+    const ae = a.tupleElems ?? [];
+    const be = b.tupleElems ?? [];
+    return ae.length === be.length && ae.every((t, i) => descEquals(t, be[i]));
+  }
+  if (a.kind === "Union") {
+    const am = a.unionMembers ?? [];
+    const bm = b.unionMembers ?? [];
+    return am.length === bm.length && am.every((t, i) => descEquals(t, bm[i]));
+  }
+  if (a.kind === "Record") {
+    if (a.fields.length !== b.fields.length) return false;
+    return a.fields.every((af) => {
+      const bf = b.fields.find((f) => f.name === af.name);
+      return Boolean(bf && descEquals(af.type, bf.type));
+    });
+  }
+  if (a.kind === "Struct" || a.kind === "Enum") {
+    if (a.name.split("[")[0] !== b.name.split("[")[0]) return false;
+    if (a.typeArgs.length > 0 && b.typeArgs.length > 0) {
+      return a.typeArgs.length === b.typeArgs.length && a.typeArgs.every((t, i) => descEquals(t, b.typeArgs[i]));
+    }
+    return true;
+  }
+  return a.name === b.name;
+}
+
 export function createPendingDesc(moduleName: string, name: string, kind: TypeKind): TypeDescriptor {
   return {
     name,
@@ -424,6 +484,10 @@ export function splRuntimeMatches(val: unknown, desc: TypeDescriptor): boolean {
   if (desc.kind === "Array") {
     if (!Array.isArray(val)) return false;
     const elemDesc = desc.elem ?? DESC_OBJECT;
+    // Array[T] is strictly invariant in T: verify reified element descriptor equality when stamped!
+    if (valMeta && valMeta.kind === "Array" && valMeta.elem) {
+      return descEquals(valMeta.elem, elemDesc);
+    }
     return val.every((item) => splRuntimeMatches(item, elemDesc));
   }
   if (desc.kind === "Tuple" && desc.tupleElems) {
@@ -855,15 +919,7 @@ export function splIndexSetTrap(container: unknown, index: unknown, value: unkno
 export class SplMap<K, V> {
   private readonly inner = new Map<K, V>();
   constructor(private readonly keyDesc: TypeDescriptor = DESC_OBJECT, private readonly valDesc: TypeDescriptor = DESC_OBJECT) {
-    attachMeta(this, Object.freeze({
-      name: `Map[${keyDesc.name}, ${valDesc.name}]`,
-      module: "std::map",
-      kind: "Struct",
-      typeArgs: Object.freeze([keyDesc, valDesc]),
-      fields: Object.freeze([]),
-      variants: Object.freeze([]),
-      constructors: Object.freeze([]),
-    }));
+    attachMeta(this, makeMapDesc(keyDesc, valDesc));
   }
   get(key: K): SplOption<V> {
     return this.inner.has(key) ? Some(this.inner.get(key)!, this.valDesc) : None;
@@ -884,6 +940,9 @@ export class SplMap<K, V> {
   keys(): K[] {
     return splArray(this.keyDesc, Array.from(this.inner.keys()));
   }
+  entries(): Array<[K, V]> {
+    return Array.from(this.inner.entries());
+  }
   values(): V[] {
     return splArray(this.valDesc, Array.from(this.inner.values()));
   }
@@ -901,15 +960,7 @@ export class SplMap<K, V> {
 export class SplSet<T> {
   private readonly inner = new Set<T>();
   constructor(private readonly elemDesc: TypeDescriptor = DESC_OBJECT) {
-    attachMeta(this, Object.freeze({
-      name: `Set[${elemDesc.name}]`,
-      module: "std::set",
-      kind: "Struct",
-      typeArgs: Object.freeze([elemDesc]),
-      fields: Object.freeze([]),
-      variants: Object.freeze([]),
-      constructors: Object.freeze([]),
-    }));
+    attachMeta(this, makeSetDesc(elemDesc));
   }
   add(val: T): null {
     this.inner.add(val);
@@ -981,6 +1032,16 @@ export class SplRange {
       }
       return None;
     };
+  }
+  to_array(): number[] {
+    const out: number[] = [];
+    const next = this.iter();
+    while (true) {
+      const s = next();
+      if (!isEnumTag(s, "Option", "Some")) break;
+      out.push(s._values![0] as number);
+    }
+    return splArray(DESC_NUMBER, out);
   }
 }
 
@@ -1455,6 +1516,478 @@ export function splFromJs<T>(desc: TypeDescriptor, raw: unknown): SplResult<T, {
   }
 
   return Ok(root.value as T, desc);
+}
+
+// ============================================================================
+// 7b. Sound Read-Only Value Reflection & Type-Directed Materialization (SPEC §7.3)
+// ============================================================================
+
+const DESC_FIELD_ENTRY = makeTupleDesc([DESC_STRING, DESC_OBJECT]);
+const DESC_MAP_ENTRY = makeTupleDesc([DESC_OBJECT, DESC_OBJECT]);
+const DESC_ARRAY_OBJECT = makeArrayDesc(DESC_OBJECT);
+const DESC_ENUM_INFO = makeRecordDesc([
+  { name: "tag", type: DESC_STRING, mutable: false },
+  { name: "payload_kind", type: DESC_STRING, mutable: false },
+  { name: "values", type: DESC_ARRAY_OBJECT, mutable: false },
+  { name: "fields", type: makeArrayDesc(DESC_FIELD_ENTRY), mutable: false },
+]);
+
+function isReflectableRecordOrStruct(val: unknown): val is Record<string, unknown> {
+  if (typeof val !== "object" || val === null) return false;
+  if (Array.isArray(val)) return false;
+  if (val instanceof SplMap || val instanceof SplSet || val instanceof SplRange || val instanceof JsRef) return false;
+  if (typeof (val as Record<PropertyKey, unknown>)[SPL_ENUM_TAG] === "string") return false;
+  const meta = splMeta(val);
+  return meta.kind === "Struct" || meta.kind === "Record";
+}
+
+/**
+ * Sound read-only dynamic field lookup on a Struct or Record.
+ * Checks ONLY fields declared in `SPL_META.fields` (never leaks JS prototype properties).
+ */
+export function splReflectGetField(val: unknown, name: string): SplOption<unknown> {
+  if (!isReflectableRecordOrStruct(val)) return None;
+  const meta = splMeta(val);
+  const declared = meta.fields.some((f) => f.name === name);
+  if (!declared || !Object.prototype.hasOwnProperty.call(val, name)) return None;
+  return Some(val[name], DESC_OBJECT);
+}
+
+/**
+ * Sound read-only dynamic field enumeration in declaration order for a Struct or Record.
+ */
+export function splReflectFieldEntries(val: unknown): Array<[string, unknown]> {
+  if (!isReflectableRecordOrStruct(val)) {
+    return splArray(DESC_FIELD_ENTRY, []);
+  }
+  const meta = splMeta(val);
+  const out: Array<[string, unknown]> = [];
+  for (const f of meta.fields) {
+    if (Object.prototype.hasOwnProperty.call(val, f.name)) {
+      out.push(splTuple([DESC_STRING, DESC_OBJECT], [f.name, val[f.name]]) as unknown as [string, unknown]);
+    }
+  }
+  return splArray(DESC_FIELD_ENTRY, out);
+}
+
+/**
+ * Sound read-only snapshot of sequence elements for Array, Tuple, Set, or Range.
+ * Always allocates a fresh Array[Object] copy to preserve Array[T] / Set[T] invariance.
+ */
+export function splReflectElements(val: unknown): SplOption<unknown[]> {
+  if (Array.isArray(val)) {
+    return Some(splArray(DESC_OBJECT, [...val]), DESC_ARRAY_OBJECT);
+  }
+  if (val instanceof SplSet) {
+    return Some(splArray(DESC_OBJECT, val.to_array()), DESC_ARRAY_OBJECT);
+  }
+  if (val instanceof SplRange) {
+    return Some(splArray(DESC_OBJECT, val.to_array()), DESC_ARRAY_OBJECT);
+  }
+  return None;
+}
+
+/**
+ * Sound read-only snapshot of Map[K, V] entries as Array[(Object, Object)].
+ */
+export function splReflectMapEntries(val: unknown): SplOption<Array<[unknown, unknown]>> {
+  if (!(val instanceof SplMap)) return None;
+  const entries = val.entries();
+  const out: Array<[unknown, unknown]> = [];
+  for (const pair of entries) {
+    out.push(splTuple([DESC_OBJECT, DESC_OBJECT], [pair[0], pair[1]]) as unknown as [unknown, unknown]);
+  }
+  return Some(splArray(DESC_MAP_ENTRY, out), makeArrayDesc(DESC_MAP_ENTRY));
+}
+
+/**
+ * Sound read-only reflection of an Enum instance's tag and payload.
+ */
+export function splReflectEnumInfo(val: unknown): SplOption<Record<string, unknown>> {
+  if (typeof val !== "object" || val === null) return None;
+  const vr = val as Record<PropertyKey, unknown>;
+  const tag = vr[SPL_ENUM_TAG];
+  if (typeof tag !== "string") return None;
+  if (vr._fields && typeof vr._fields === "object") {
+    const fEntries: Array<[string, unknown]> = [];
+    for (const [k, v] of Object.entries(vr._fields as Record<string, unknown>)) {
+      fEntries.push(splTuple([DESC_STRING, DESC_OBJECT], [k, v]) as unknown as [string, unknown]);
+    }
+    const info = attachMeta(
+      {
+        tag,
+        payload_kind: "struct",
+        values: splArray(DESC_OBJECT, []),
+        fields: splArray(DESC_FIELD_ENTRY, fEntries),
+      },
+      DESC_ENUM_INFO
+    );
+    return Some(info, DESC_ENUM_INFO);
+  }
+  if (Array.isArray(vr._values)) {
+    const info = attachMeta(
+      {
+        tag,
+        payload_kind: "tuple",
+        values: splArray(DESC_OBJECT, [...vr._values]),
+        fields: splArray(DESC_FIELD_ENTRY, []),
+      },
+      DESC_ENUM_INFO
+    );
+    return Some(info, DESC_ENUM_INFO);
+  }
+  const info = attachMeta(
+    {
+      tag,
+      payload_kind: "unit",
+      values: splArray(DESC_OBJECT, []),
+      fields: splArray(DESC_FIELD_ENTRY, []),
+    },
+    DESC_ENUM_INFO
+  );
+  return Some(info, DESC_ENUM_INFO);
+}
+
+interface MaterializeErr {
+  code: string;
+  message: string;
+  path: string;
+}
+
+type MatRes = { ok: true; value: unknown } | { ok: false; err: MaterializeErr };
+
+function isOptionDesc(d: TypeDescriptor): boolean {
+  return d.kind === "Enum" && d.name.split("[")[0] === "Option";
+}
+
+function extractStringKeyMap(val: unknown, p: string, targetName: string): { ok: true; entries: Map<string, unknown> } | { ok: false; err: MaterializeErr } {
+  if (val instanceof SplMap) {
+    const out = new Map<string, unknown>();
+    for (const [k, v] of val.entries()) {
+      if (typeof k !== "string") {
+        return { ok: false, err: { code: "TypeMismatch", message: `Expected string key in map for '${targetName}', got ${splTypeName(k)}`, path: p } };
+      }
+      out.set(k, v);
+    }
+    return { ok: true, entries: out };
+  }
+  if (isReflectableRecordOrStruct(val)) {
+    const out = new Map<string, unknown>();
+    const meta = splMeta(val);
+    for (const f of meta.fields) {
+      if (Object.prototype.hasOwnProperty.call(val, f.name)) {
+        out.set(f.name, val[f.name]);
+      }
+    }
+    return { ok: true, entries: out };
+  }
+  return { ok: false, err: { code: "TypeMismatch", message: `Expected mapping for '${targetName}', got ${splTypeName(val)}`, path: p } };
+}
+
+/**
+ * Pure, zero-effect, sound type-directed materialization from a dynamic SPL value
+ * (`null | boolean | number | string | bigint | Array[Object] | Map[string, Object]`)
+ * into a validated SPL value of static type `T` with exact reified TypeDescriptors.
+ */
+export function splMaterialize<T>(desc: TypeDescriptor, val: unknown): SplResult<T, MaterializeErr> {
+  const active = new Set<object>();
+  const MAX_DEPTH = 128;
+
+  const matFields = (
+    fields: readonly FieldDescriptor[],
+    entries: Map<string, unknown>,
+    targetName: string,
+    p: string,
+    depth: number
+  ): { ok: true; obj: Record<string, unknown> } | { ok: false; err: MaterializeErr } => {
+    const allowed = new Set(fields.map((f) => f.name));
+    for (const k of entries.keys()) {
+      if (!allowed.has(k)) {
+        return {
+          ok: false,
+          err: { code: "UnknownField", message: `Unknown field '${k}' for '${targetName}'`, path: `${p}.${k}` },
+        };
+      }
+    }
+    const obj: Record<string, unknown> = {};
+    for (const f of fields) {
+      const fp = `${p}.${f.name}`;
+      if (!entries.has(f.name)) {
+        if (isOptionDesc(f.type)) {
+          obj[f.name] = None;
+          continue;
+        }
+        return {
+          ok: false,
+          err: { code: "MissingField", message: `Missing required field '${f.name}' for '${targetName}'`, path: fp },
+        };
+      }
+      const sub = convert(f.type, entries.get(f.name), fp, depth + 1);
+      if (!sub.ok) return sub;
+      obj[f.name] = sub.value;
+    }
+    return { ok: true, obj };
+  };
+
+  const convert = (d: TypeDescriptor, v: unknown, p: string, depth: number): MatRes => {
+    if (depth > MAX_DEPTH) {
+      return { ok: false, err: { code: "MaxDepthExceeded", message: `Materialization exceeded maximum nesting depth (${MAX_DEPTH})`, path: p } };
+    }
+    if (v === undefined) {
+      return { ok: false, err: { code: "UndefinedNotAllowed", message: `Unexpected undefined for '${d.name}'`, path: p } };
+    }
+
+    // Top / JsValue
+    if (d === DESC_OBJECT || d.name === "Object" || d.kind === "JsValue") {
+      return { ok: true, value: v };
+    }
+    if (d === DESC_NEVER || d.name === "Never") {
+      return { ok: false, err: { code: "TypeMismatch", message: "Cannot materialize Never", path: p } };
+    }
+
+    // Option[U]
+    if (isOptionDesc(d)) {
+      const innerDesc = d.typeArgs[0] ?? DESC_OBJECT;
+      if (v === null) return { ok: true, value: None };
+      if (typeof v === "object" && v !== null) {
+        const vr = v as Record<PropertyKey, unknown>;
+        if (vr[SPL_ENUM_NAME] === "Option") {
+          if (vr[SPL_ENUM_TAG] === "None") return { ok: true, value: None };
+          if (vr[SPL_ENUM_TAG] === "Some" && Array.isArray(vr._values) && vr._values.length === 1) {
+            const sub = convert(innerDesc, vr._values[0], p, depth + 1);
+            if (!sub.ok) return sub;
+            return { ok: true, value: Some(sub.value, innerDesc) };
+          }
+        }
+      }
+      const sub = convert(innerDesc, v, p, depth + 1);
+      if (!sub.ok) return sub;
+      return { ok: true, value: Some(sub.value, innerDesc) };
+    }
+
+    // Primitives
+    if (d.kind === "Primitive") {
+      switch (d.name) {
+        case "Null":
+          return v === null
+            ? { ok: true, value: null }
+            : { ok: false, err: { code: "TypeMismatch", message: `Expected null, got ${splTypeName(v)}`, path: p } };
+        case "boolean":
+          return typeof v === "boolean"
+            ? { ok: true, value: v }
+            : { ok: false, err: { code: "TypeMismatch", message: `Expected boolean, got ${splTypeName(v)}`, path: p } };
+        case "string":
+          return typeof v === "string"
+            ? { ok: true, value: v }
+            : { ok: false, err: { code: "TypeMismatch", message: `Expected string, got ${splTypeName(v)}`, path: p } };
+        case "number":
+          if (typeof v === "number") {
+            if (!Number.isFinite(v)) {
+              return { ok: false, err: { code: "NonFiniteNumber", message: `Non-finite number '${v}' rejected`, path: p } };
+            }
+            return { ok: true, value: v === 0 ? 0 : v };
+          }
+          if (typeof v === "bigint") {
+            const n = Number(v);
+            if (!Number.isFinite(n) || BigInt(Math.trunc(n)) !== v) {
+              return { ok: false, err: { code: "PrecisionLoss", message: `BigInt ${v}n cannot convert losslessly to finite number`, path: p } };
+            }
+            return { ok: true, value: n === 0 ? 0 : n };
+          }
+          return { ok: false, err: { code: "TypeMismatch", message: `Expected number, got ${splTypeName(v)}`, path: p } };
+        case "bigint":
+          if (typeof v === "bigint") return { ok: true, value: v };
+          if (typeof v === "number") {
+            if (!Number.isFinite(v) || !Number.isInteger(v)) {
+              return { ok: false, err: { code: "NotAnInteger", message: `Number ${v} is not an integer and cannot materialize as bigint`, path: p } };
+            }
+            return { ok: true, value: BigInt(v) };
+          }
+          return { ok: false, err: { code: "TypeMismatch", message: `Expected bigint, got ${splTypeName(v)}`, path: p } };
+        case "symbol":
+          return typeof v === "symbol"
+            ? { ok: true, value: v }
+            : { ok: false, err: { code: "TypeMismatch", message: `Expected symbol, got ${splTypeName(v)}`, path: p } };
+      }
+    }
+
+    // Interfaces
+    if (d.kind === "Interface") {
+      return splRuntimeMatches(v, d)
+        ? { ok: true, value: v }
+        : { ok: false, err: { code: "TypeMismatch", message: `Expected ${d.name}, got ${splTypeName(v)}`, path: p } };
+    }
+
+    // Unions
+    if (d.kind === "Union" && d.unionMembers) {
+      for (const m of d.unionMembers) {
+        const sub = convert(m, v, p, depth + 1);
+        if (sub.ok) return sub;
+      }
+      return { ok: false, err: { code: "UnionMismatch", message: `Value does not match any member of '${d.name}'`, path: p } };
+    }
+
+    // Cycle protection for composite inputs
+    const trackObj = typeof v === "object" && v !== null ? v : null;
+    if (trackObj) {
+      if (active.has(trackObj)) {
+        return { ok: false, err: { code: "CyclicReference", message: "Cyclic object graph cannot be materialized", path: p } };
+      }
+      active.add(trackObj);
+    }
+
+    try {
+      // Array[U]
+      if (d.kind === "Array") {
+        if (!Array.isArray(v)) {
+          return { ok: false, err: { code: "TypeMismatch", message: `Expected Array, got ${splTypeName(v)}`, path: p } };
+        }
+        const elemDesc = d.elem ?? DESC_OBJECT;
+        const out: unknown[] = [];
+        for (let i = 0; i < v.length; i++) {
+          const sub = convert(elemDesc, v[i], `${p}[${i}]`, depth + 1);
+          if (!sub.ok) return sub;
+          out.push(sub.value);
+        }
+        return { ok: true, value: splArray(elemDesc, out) };
+      }
+
+      // Tuple
+      if (d.kind === "Tuple" && d.tupleElems) {
+        if (!Array.isArray(v)) {
+          return { ok: false, err: { code: "TypeMismatch", message: `Expected tuple of length ${d.tupleElems.length}, got ${splTypeName(v)}`, path: p } };
+        }
+        if (v.length !== d.tupleElems.length) {
+          return { ok: false, err: { code: "ArityMismatch", message: `Expected tuple of length ${d.tupleElems.length}, got length ${v.length}`, path: p } };
+        }
+        const out: unknown[] = [];
+        for (let i = 0; i < d.tupleElems.length; i++) {
+          const sub = convert(d.tupleElems[i], v[i], `${p}[${i}]`, depth + 1);
+          if (!sub.ok) return sub;
+          out.push(sub.value);
+        }
+        return { ok: true, value: splTuple([...d.tupleElems], out) };
+      }
+
+      // Map[K, V]
+      if (d.kind === "Struct" && d.name.split("[")[0] === "Map") {
+        const keyDesc = d.typeArgs[0] ?? DESC_OBJECT;
+        const valDesc = d.typeArgs[1] ?? DESC_OBJECT;
+        if (keyDesc !== DESC_OBJECT && !(keyDesc.kind === "Primitive" && keyDesc.name === "string")) {
+          return {
+            ok: false,
+            err: { code: "TypeMismatch", message: `Cannot materialize Map with non-string key type '${keyDesc.name}'`, path: p },
+          };
+        }
+        const extracted = extractStringKeyMap(v, p, d.name);
+        if (!extracted.ok) return extracted;
+        const out = new SplMap<unknown, unknown>(keyDesc, valDesc);
+        for (const [k, rawV] of extracted.entries.entries()) {
+          const sub = convert(valDesc, rawV, `${p}.${k}`, depth + 1);
+          if (!sub.ok) return sub;
+          out.set(k, sub.value);
+        }
+        return { ok: true, value: out };
+      }
+
+      // Set[U]
+      if (d.kind === "Struct" && d.name.split("[")[0] === "Set") {
+        const elemDesc = d.typeArgs[0] ?? DESC_OBJECT;
+        let items: unknown[];
+        if (Array.isArray(v)) items = v;
+        else if (v instanceof SplSet) items = v.to_array();
+        else return { ok: false, err: { code: "TypeMismatch", message: `Expected Array for '${d.name}', got ${splTypeName(v)}`, path: p } };
+        const out = new SplSet<unknown>(elemDesc);
+        for (let i = 0; i < items.length; i++) {
+          const sub = convert(elemDesc, items[i], `${p}[${i}]`, depth + 1);
+          if (!sub.ok) return sub;
+          out.add(sub.value);
+        }
+        return { ok: true, value: out };
+      }
+
+      // Nominal Struct & Structural Record
+      if (d.kind === "Struct" || d.kind === "Record") {
+        const extracted = extractStringKeyMap(v, p, d.name);
+        if (!extracted.ok) return extracted;
+        const built = matFields(d.fields, extracted.entries, d.name, p, depth);
+        if (!built.ok) return built;
+        return { ok: true, value: attachMeta(built.obj, d) };
+      }
+
+      // Nominal Enum (externally tagged)
+      if (d.kind === "Enum") {
+        const enumName = d.name.split("[")[0];
+        if (typeof v === "object" && v !== null) {
+          const vr = v as Record<PropertyKey, unknown>;
+          if (vr[SPL_ENUM_NAME] === enumName) {
+            return { ok: true, value: v };
+          }
+        }
+        if (typeof v === "string") {
+          const variant = d.variants.find((vt) => vt.name === v);
+          if (!variant) {
+            return { ok: false, err: { code: "UnknownVariant", message: `Unknown variant '${v}' for enum '${enumName}'`, path: p } };
+          }
+          if (variant.payloadKind !== "unit") {
+            return { ok: false, err: { code: "TypeMismatch", message: `Variant '${enumName}::${v}' requires a payload`, path: p } };
+          }
+          return { ok: true, value: splEnumUnit(d, enumName, v) };
+        }
+        const extracted = extractStringKeyMap(v, p, enumName);
+        if (!extracted.ok) {
+          return { ok: false, err: { code: "TypeMismatch", message: `Expected unit string or single-key mapping for enum '${enumName}', got ${splTypeName(v)}`, path: p } };
+        }
+        if (extracted.entries.size !== 1) {
+          return { ok: false, err: { code: "TypeMismatch", message: `Expected single-key externally-tagged mapping for enum '${enumName}', got ${extracted.entries.size} keys`, path: p } };
+        }
+        const [[tag, payload]] = Array.from(extracted.entries.entries());
+        const variant = d.variants.find((vt) => vt.name === tag);
+        if (!variant) {
+          return { ok: false, err: { code: "UnknownVariant", message: `Unknown variant '${tag}' for enum '${enumName}'`, path: `${p}.${tag}` } };
+        }
+        if (variant.payloadKind === "unit") {
+          return { ok: false, err: { code: "TypeMismatch", message: `Unit variant '${enumName}::${tag}' does not accept a payload`, path: `${p}.${tag}` } };
+        }
+        if (variant.payloadKind === "tuple") {
+          const tTypes = variant.tupleTypes ?? [];
+          if (tTypes.length === 1) {
+            const sub = convert(tTypes[0], payload, `${p}.${tag}`, depth + 1);
+            if (!sub.ok) return sub;
+            return { ok: true, value: splEnumTuple(d, enumName, tag, [sub.value]) };
+          }
+          if (!Array.isArray(payload) || payload.length !== tTypes.length) {
+            return {
+              ok: false,
+              err: { code: "ArityMismatch", message: `Variant '${enumName}::${tag}' expects ${tTypes.length} tuple elements`, path: `${p}.${tag}` },
+            };
+          }
+          const out: unknown[] = [];
+          for (let i = 0; i < tTypes.length; i++) {
+            const sub = convert(tTypes[i], payload[i], `${p}.${tag}[${i}]`, depth + 1);
+            if (!sub.ok) return sub;
+            out.push(sub.value);
+          }
+          return { ok: true, value: splEnumTuple(d, enumName, tag, out) };
+        }
+        if (variant.payloadKind === "struct") {
+          const subEntries = extractStringKeyMap(payload, `${p}.${tag}`, `${enumName}::${tag}`);
+          if (!subEntries.ok) return subEntries;
+          const built = matFields(variant.fields ?? [], subEntries.entries, `${enumName}::${tag}`, `${p}.${tag}`, depth + 1);
+          if (!built.ok) return built;
+          return { ok: true, value: splEnumStruct(d, enumName, tag, built.obj) };
+        }
+      }
+
+      return { ok: false, err: { code: "UnsupportedDescriptor", message: `Cannot materialize target type '${d.name}'`, path: p } };
+    } finally {
+      if (trackObj) active.delete(trackObj);
+    }
+  };
+
+  const res = convert(desc, val, "$", 0);
+  if (!res.ok) return Err(res.err);
+  return Ok(res.value as T, desc);
 }
 
 /**

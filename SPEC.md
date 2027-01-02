@@ -332,6 +332,15 @@ Querying `meta()` returns an immutable `TypeInfo` descriptor exposing:
   ```
   `construct` validates every argument against the constructor's runtime `TypeDescriptor`s before allocating the value, keeping dynamic reflection 100% sound.
 
+### 7.3 Sound Read-Only Value Inspection & Type-Directed Materialization
+To enable zero-effect generic serializers/deserializers (such as `std/yaml`) across both JS and WasmGC without compromising type soundness:
+- **Read-Only Field & Container Inspection (on `Object`)**:
+  - `x.get_field(name: string) -> Option[Object]` and `x.field_entries() -> Array[(string, Object)]` inspect **only** declared `SPL_META.fields` on `Struct` and `Record` values (never JS prototype properties).
+  - `x.elements() -> Option[Array[Object]]` and `x.map_entries() -> Option[Array[(Object, Object)]]` return **fresh shallow snapshots**, preserving strict `Array[T]` / `Set[T]` / `Map[K, V]` invariance.
+  - `x.enum_info() -> Option[{ tag: string, payload_kind: string, values: Array[Object], fields: Array[(string, Object)] }]` inspects nominal `Enum` instances.
+  - `ref_eq(a: Object, b: Object) -> boolean` tests exact reference identity without recursing (enabling cycle detection).
+- **Type-Directed Materialization (`materialize[T](val: Object) -> Result[T, Error]`)**: Pure, zero-effect recursive validation and instantiation of any static type `T` from dynamic SPL values (`null | boolean | number | string | bigint | Array[Object] | Map[string, Object]`), stamping exact invariant descriptors, defaulting omitted `Option[U]` fields to `None`, rejecting unknown fields, and supporting externally-tagged `Enum`s.
+
 ---
 
 ## 8. TypeScript / JavaScript Interop & Standard Library

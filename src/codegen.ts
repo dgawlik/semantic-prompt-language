@@ -9,7 +9,7 @@ import {
   StructDecl,
   TypeAst,
 } from "./ast.js";
-import { CheckedFnInfo, CheckedProgram } from "./checker.js";
+import { CheckedFnInfo, CheckedProgram, collectReifiedGenericFns } from "./checker.js";
 import { Ty, formatTy } from "./types.js";
 
 export interface CompileOptions {
@@ -238,6 +238,12 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
         }
         if (ast.name === "Ordering") return "__rt.DESC_ORDERING";
         if (ast.name === "Range") return "__rt.DESC_RANGE";
+        if (ast.name === "Map") {
+          return `__rt.makeMapDesc(${ast.typeArgs[0] ? emitTypeAstDesc(ast.typeArgs[0], typeParamNames) : "__rt.DESC_OBJECT"}, ${ast.typeArgs[1] ? emitTypeAstDesc(ast.typeArgs[1], typeParamNames) : "__rt.DESC_OBJECT"})`;
+        }
+        if (ast.name === "Set") {
+          return `__rt.makeSetDesc(${ast.typeArgs[0] ? emitTypeAstDesc(ast.typeArgs[0], typeParamNames) : "__rt.DESC_OBJECT"})`;
+        }
         if (checked.structs.has(ast.name) || checked.enums.has(ast.name)) {
           return `__DESC_${ast.name}`;
         }
@@ -265,6 +271,12 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
         return `__rt.makeUnionDesc([${r.members.map((m) => emitTyDesc(m, typeParamNames)).join(", ")}])`;
       case "struct":
         if (r.name === "Range") return "__rt.DESC_RANGE";
+        if (r.name === "Map") {
+          return `__rt.makeMapDesc(${r.typeArgs[0] ? emitTyDesc(r.typeArgs[0], typeParamNames) : "__rt.DESC_OBJECT"}, ${r.typeArgs[1] ? emitTyDesc(r.typeArgs[1], typeParamNames) : "__rt.DESC_OBJECT"})`;
+        }
+        if (r.name === "Set") {
+          return `__rt.makeSetDesc(${r.typeArgs[0] ? emitTyDesc(r.typeArgs[0], typeParamNames) : "__rt.DESC_OBJECT"})`;
+        }
         if (checked.structs.has(r.name)) return `__DESC_${r.name}`;
         return "__rt.DESC_OBJECT";
       case "enum":
@@ -289,6 +301,8 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
         return "__rt.DESC_OBJECT";
     }
   };
+
+  const reifiedGenericFns = collectReifiedGenericFns(checked);
 
   // --- Emit Struct & Enum Descriptors (Two-phase init for recursive/mutually-recursive types!) ---
   const emittedDescs: string[] = [];
@@ -693,7 +707,13 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
         }
         if (mc?.kind === "ufcs") {
           const fnInfo = checked.functions.get(mc.targetName);
-          const call = `__spl_${mc.targetName}(${[obj, ...args, "__fx"].join(", ")})`;
+          const reifiedParams = reifiedGenericFns.get(mc.targetName);
+          const typeDescArgs = reifiedParams
+            ? reifiedParams.map((_, idx) =>
+                expr.typeArgs?.[idx] ? emitTypeAstDesc(expr.typeArgs[idx], ectx.typeParamNames) : "__rt.DESC_OBJECT"
+              )
+            : [];
+          const call = `__spl_${mc.targetName}(${[obj, ...args, "__fx", ...typeDescArgs].join(", ")})`;
           return fnInfo?.isAsync ? `(await ${call})` : call;
         }
         if (mc?.kind === "builtin_iface") {
@@ -712,6 +732,13 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
           if (name === "from_js") {
             const d = expr.typeArgs?.[0] ? emitTypeAstDesc(expr.typeArgs[0], ectx.typeParamNames) : "__rt.DESC_OBJECT";
             return `__rt.splFromJs(${d}, ${args[0]})`;
+          }
+          if (name === "materialize") {
+            const d = expr.typeArgs?.[0] ? emitTypeAstDesc(expr.typeArgs[0], ectx.typeParamNames) : "__rt.DESC_OBJECT";
+            return `__rt.splMaterialize(${d}, ${args[0]})`;
+          }
+          if (name === "ref_eq") {
+            return `(${args[0]} === ${args[1]})`;
           }
           if (name === "to_js") return `__rt.splToJs(${args[0]})`;
           if (name === "Map") {
@@ -780,7 +807,13 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
               (expr.args.some(callbackIsAsync) ||
                 (ectx.asyncMode && expr.args.some((a) => a.kind === "ident" && ectx.polyParamNames.has(a.name))));
             const target = needsAsyncCompanion ? `__spl_${name}$async` : `__spl_${name}`;
-            const call = `${target}(${[...args, "__fx"].join(", ")})`;
+            const reifiedParams = reifiedGenericFns.get(name);
+            const typeDescArgs = reifiedParams
+              ? reifiedParams.map((_, idx) =>
+                  expr.typeArgs?.[idx] ? emitTypeAstDesc(expr.typeArgs[idx], ectx.typeParamNames) : "__rt.DESC_OBJECT"
+                )
+              : [];
+            const call = `${target}(${[...args, "__fx", ...typeDescArgs].join(", ")})`;
             return fnInfo.isAsync || needsAsyncCompanion ? `(await ${call})` : call;
           }
 
@@ -897,6 +930,16 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
         return `__rt.splToString(${obj})`;
       case "ffi.to_js":
         return `__rt.splToJs(${obj})`;
+      case "reflect.get_field":
+        return `__rt.splReflectGetField(${obj}, ${args[0]})`;
+      case "reflect.field_entries":
+        return `__rt.splReflectFieldEntries(${obj})`;
+      case "reflect.elements":
+        return `__rt.splReflectElements(${obj})`;
+      case "reflect.map_entries":
+        return `__rt.splReflectMapEntries(${obj})`;
+      case "reflect.enum_info":
+        return `__rt.splReflectEnumInfo(${obj})`;
       case "conv.to": {
         const td = typeArgs?.[0] ? emitTypeAstDesc(typeArgs[0], ectx.typeParamNames) : "__rt.DESC_STRING";
         return `__rt.splFrom(${td}, ${obj})`;
@@ -1079,7 +1122,9 @@ export function compileProgram(checked: CheckedProgram, options: CompileOptions 
       effects: effsSorted,
     };
 
-    const sigParams = [...paramNames, "__fx = __rt.createDefaultFx()"].join(", ");
+    const reifiedParams = reifiedGenericFns.get(info.name) ?? [];
+    const typeSigParams = reifiedParams.map((tp) => `__type_${tp} = __rt.DESC_OBJECT`);
+    const sigParams = [...paramNames, "__fx = __rt.createDefaultFx()", ...typeSigParams].join(", ");
     const syncBody = emitFnWrapperBody(fn.body, {
       asyncMode: info.isAsync,
       polyParamNames,
