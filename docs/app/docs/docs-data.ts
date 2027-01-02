@@ -14,7 +14,8 @@ export const DOCS_TOC: TocItem[] = [
   { id: "js-ffi", num: "06", label: "JS/TS Interop & Auto-FFI" },
   { id: "packages-security", num: "07", label: "Packages, Lock & Zips" },
   { id: "cli-skill", num: "08", label: "CLI & LLM Agent Skill" },
-  { id: "examples-wasm", num: "09", label: "Examples & WASM Game" },
+  { id: "formal-verification", num: "09", label: "Formal Verification" },
+  { id: "examples-wasm", num: "10", label: "Examples & WASM" },
 ];
 
 export const SRC_MODULE_MAP = [
@@ -48,7 +49,11 @@ export const SRC_MODULE_MAP = [
   },
   {
     mod: "src/audit.ts, context.ts, cli.ts",
-    role: "Informational effect auditor (tree, --diff vs spl.lock, --deny), live LLM context generator (`spl context`), and the 10-command `spl` CLI.",
+    role: "Informational effect & assumption auditor (tree, --diff vs spl.lock, --deny), live LLM context generator (`spl context`), and the 11-command `spl` CLI.",
+  },
+  {
+    mod: "src/smt_solver.ts, smt_emit.ts, verify_ir.ts, verifier.ts",
+    role: "Formal Verification engine (VERIFICATION_SPEC.md): external SMT-LIB2 driver (`z3`/`cvc5`) + sound zero-dep `builtin` fallback, deductive WP & bounded symbolic VCs, Burstall-Bornat explicit heap framing, Safe-Int + IEEE-754 QF_FP numerics, loops, quantifiers, and trait LSP checks.",
   },
 ];
 
@@ -60,8 +65,9 @@ export const TYPE_SYSTEM_ROWS = [
   { spl: "symbol", js: "symbol", notes: "Unique opaque identity token; immutable." },
   { spl: "Null", js: "null", notes: "Unit type with sole value null (block statements evaluate to null). No `undefined`." },
   { spl: "Object / Never", js: "top ⊤ / bottom ⊥", notes: "Every type T <: Object (meta, type_name, to_string); Never <: T (diverging)." },
-  { spl: "Array[T]", js: "Array + [SPL_META]", notes: "Mutable & strictly INVARIANT in T; arr[i] returns Option[T]." },
-  { spl: "struct Name", js: "Object + [SPL_META]", notes: "Nominal product with mutable fields; structurally satisfies row constraints." },
+  { spl: "Array[T]", js: "Array + [SPL_META]", notes: "Mutable & strictly INVARIANT in T; arr[i] returns Option[T]; .freeze() snapshots to ReadonlyArray[T]." },
+  { spl: "ReadonlyArray[T]", js: "Frozen Array + [SPL_META]", notes: "Immutable & strictly COVARIANT in T; usable inside deeply immutable readonly structs." },
+  { spl: "struct / readonly struct", js: "Object / Frozen Object", notes: "Nominal product; readonly structs enforce deep immutability & zero-aliasing verification; copy-update via `S { ..base, f: v }`." },
   { spl: "{ readonly a: T, mut b: U, .. }", js: "Row-polymorphic record", notes: "Covariant reads (readonly), invariant writes (mut); closed object shapes." },
   { spl: "enum Name", js: "Frozen tagged object", notes: "Nominally tagged ADT (unit/tuple/struct variants); immutable covariant payloads." },
   { spl: "(A, B) / (A) -[E]-> R", js: "Frozen Array / Function", notes: "Covariant immutable tuples; contravariant params, covariant return & effects." },
@@ -78,6 +84,9 @@ export const SOUNDNESS_INVARIANTS = [
   { case: "JS mutating FFI arrays", rule: "Iterative memoized deep-cloning on FromJs/ToJs isolates mutable containers & preserves cycles." },
   { case: "Untrusted JS calling pub fn", rule: "Compiler-generated `splExportWrap` validates every incoming JS argument via FromJs." },
   { case: "Effect-polymorphic async HOFs", rule: "HOFs emit both synchronous `fn` and async companion `fn$async`, selected statically at call sites." },
+  { case: "Invariant-protected struct fields", rule: "Fields referenced in a mutable struct's `invariant` are read-only outside `impl Self` and rejected from `{ mut f: T, .. }` rows." },
+  { case: "Mutable heap aliasing", rule: "Burstall-Bornat per-field heap maps model aliasing natively; self-transfer bugs fail `spl verify` unless guarded by `!ref_eq(a, b)`." },
+  { case: "Floating-point vs integer math", rule: "`bigint` maps to exact SMT `Int`; `number` uses a sound Safe-Int fast path (`[-2^53+1, 2^53-1]`) with automatic bit-precise IEEE-754 `QF_FP` fallback." },
 ];
 
 export const SYNTAX_SAMPLE_SPL = `module shapes;
@@ -218,7 +227,8 @@ export const CLI_COMMANDS = [
   { cmd: "spl init [dir] [--app | --lib] [--name <pkg>]", desc: "Scaffold spl.toml, src/main.spl (app) or src/lib.spl (lib), starter test, and .gitignore." },
   { cmd: "spl install [dir] [--frozen]", desc: "Resolve folder/GitHub/zip deps with security guards, infer effects, and write/verify spl.lock." },
   { cmd: "spl update [dir]", desc: "Re-resolve dependencies, refresh spl.lock, and print any effect diff." },
-  { cmd: "spl check [path] [--all-tests] [--no-tests] [--timeout <ms>]", desc: "Primary gate: links package + JS/TS bindings, typechecks all modules, and runs all root tests offline with timeouts." },
+  { cmd: "spl check [path] [--all-tests] [--no-tests] [--timeout <ms>]", desc: "Primary gate: links package + JS/TS bindings, typechecks all modules (including contract purity), and runs all root tests offline with timeouts." },
+  { cmd: "spl verify [path] [--mode <deductive|bounded>] [--bound <k>] [--solver <z3|cvc5|builtin>] [--strict] [--emit-smt <dir>] [--emit-test]", desc: "Formally verify contracts, explicit heap framing, loops, quantifiers, trait LSP, and trap-freedom via SMT-LIB2 with concrete counterexample reporting." },
   { cmd: "spl test [path] [--filter <pat>] [--all] [--timeout <ms>]", desc: "Run SPL test blocks under createDeniedTestFx() requiring explicit with_effects mocks." },
   { cmd: "spl build [path] [--out <dir>]", desc: "Compile SPL file or linked package to standalone ESM .js, TypeScript .d.ts, and .effects.json." },
   { cmd: "spl run [path] [--fn <name>] [--args <json>]", desc: "Execute a runnable app's main() (rejects bare lib packages). Exits non-zero on Result::Err or SplTrap." },
@@ -239,7 +249,75 @@ export const EXAMPLES_LIST = [
   { file: "09_runtime_reflection.spl", desc: "Zero-wrapper meta(), meta[T](), empty Array[Profile] metadata, checked construct()" },
   { file: "10_js_ts_ffi_interop.spl", desc: "FromJs/ToJs, extern fn / async extern fn, JsRef[T], exported pub fn wrappers" },
   { file: "11_mini_app_order_pipeline.spl", desc: "End-to-end mini-app combining ADTs, traits, rows, UFCS, pipes, ?, async effects & JSON" },
+  { file: "12_verified_ledger_app.spl", desc: "Formally verified ledger app (40/40 VCs PROVED): readonly struct, ReadonlyArray, invariants, modifies, !ref_eq, loops & quantifiers" },
+  { file: "13_unverified_buggy_ledger.spl", desc: "Buggy ledger app (caught by `spl verify`): self-transfer aliasing, div-by-zero, modifies frame violation & IEEE-754 0.1 + 0.2 != 0.3" },
   { file: "wasm-game/", desc: "Multi-module SPL Paddle Bounce arcade compiled via JS -> dist/game.wasm (667 bytes) + playable HTML5 Canvas" },
+];
+
+export const VERIFICATION_SAMPLE_SPL = `module verified_ledger;
+
+pub readonly struct Receipt {
+  amount: bigint,
+  fee: bigint,
+  invariant (self.amount > 0n) and (self.fee >= 0n),
+}
+
+pub struct Account {
+  balance: bigint,
+  invariant self.balance >= 0n,   // encapsulated: read-only outside \`impl Account\`
+}
+
+impl Account {
+  pub fn debit(self, amt: bigint) -> Null
+    requires (amt > 0n) and (self.balance >= amt)
+    modifies self
+    ensures self.balance == (old(self.balance) - amt)
+  {
+    self.balance = self.balance - amt;
+    null
+  }
+
+  pub fn credit(self, amt: bigint) -> Null
+    requires amt > 0n
+    modifies self
+    ensures self.balance == (old(self.balance) + amt)
+  {
+    self.balance = self.balance + amt;
+    null
+  }
+}
+
+// Explicit heap framing catches self-transfer aliasing unless \`!ref_eq(from, to)\` is required
+pub fn transfer(from: Account, to: Account, amt: bigint) -> Receipt
+  requires (amt > 0n) and (from.balance >= amt) and (!ref_eq(from, to))
+  modifies from, to
+  ensures (from.balance + to.balance) == (old(from.balance) + old(to.balance))
+{
+  from.debit(amt);
+  to.credit(amt);
+  let r = Receipt { amount: amt, fee: 0n };
+  Receipt { ..r, fee: 2n }        // copy-update syntax reusing \`..\`
+}`;
+
+export const VERIFICATION_CLI_SAMPLE = `# Deductive verification (40/40 VCs proved, exit 0)
+node dist/src/cli.js verify examples/12_verified_ledger_app.spl
+
+# Catch aliasing, div-by-zero, frame & IEEE-754 QF_FP bugs with concrete counterexamples (exit 1)
+node dist/src/cli.js verify examples/13_unverified_buggy_ledger.spl --emit-test
+
+# Bounded symbolic mode (zero loop invariants needed; explicit UNWIND_EXCEEDED warning)
+node dist/src/cli.js verify examples/12_verified_ledger_app.spl --mode bounded --bound 8
+
+# Emit standalone SMT-LIB2 scripts for z3 / cvc5 offline inspection
+node dist/src/cli.js verify examples/12_verified_ledger_app.spl --emit-smt ./smt-out`;
+
+export const VERIFICATION_ROWS = [
+  { feature: "Contextual Contracts", detail: "`requires`, `ensures` (`result` or `(r) => ...`), `modifies`, `invariant` (struct & loop), `decreases`, `old(expr)`, `assert`, `assume`, bounded `forall`/`exists` — zero breaking changes." },
+  { feature: "Deep Value Immutability", detail: "`readonly struct` enforces deep immutability across all fields & generic args; covariant `ReadonlyArray[T]` provides `.freeze()` / `.to_array()` with zero aliasing or `modifies` overhead." },
+  { feature: "Explicit Heap & Framing", detail: "Burstall-Bornat per-field heap maps (`H_f`, `H_arr_len`, `H_arr_data`, `alloc`) verify `modifies` frames, prove untouched callers via frame axioms, catch `ref_eq` aliasing, and enforce visible-state re-entrancy." },
+  { feature: "Two-Tier Sound Numerics", detail: "`bigint` maps to exact SMT `Int`; `number` uses a Safe-Int fast path (`[-2^53+1, 2^53-1]` with overflow VCs) and automatically falls back to bit-precise IEEE-754 `QF_FP` (`0.1 + 0.2 != 0.3`, `NonFiniteNumber`)." },
+  { feature: "Dual Modes & Solver Driver", detail: "Deductive WP proofs (default) + bounded symbolic execution (`--mode bounded --bound k` with `UNWIND_EXCEEDED`). Uses external `z3`/`cvc5` over SMT-LIB2 or zero-dep `--solver builtin`." },
+  { feature: "Boundaries & Trait LSP", detail: "Trait `impl`s prove Liskov precondition weakening & postcondition strengthening. Runtime checks enforce `pub fn` `requires`, struct `invariant`s (`FromJs`/`construct`), and `extern fn`/`effect` `ensures` on JS & WasmGC." },
 ];
 
 export const WASM_BUILD_CLI = `# Inspect live JS/TS dependency bindings via the LLM skill workflow

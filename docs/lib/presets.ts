@@ -141,6 +141,73 @@ test "runtime metadata and checked arithmetic stay 100% sound" {
 }`,
   },
   {
+    id: "verified-ledger",
+    title: "Formally Verified Ledger (Contracts + readonly struct)",
+    badge: "Verified",
+    source: `module verified_ledger;
+
+pub readonly struct Receipt {
+  amount: bigint,
+  fee: bigint,
+  invariant (self.amount > 0n) and (self.fee >= 0n),
+}
+
+pub struct Account {
+  id: string,
+  balance: bigint,
+  invariant self.balance >= 0n,
+}
+
+impl Account {
+  pub fn debit(self, amt: bigint) -> Null
+    requires (amt > 0n) and (self.balance >= amt)
+    modifies self
+    ensures self.balance == (old(self.balance) - amt)
+  {
+    self.balance = self.balance - amt;
+    null
+  }
+
+  pub fn credit(self, amt: bigint) -> Null
+    requires amt > 0n
+    modifies self
+    ensures self.balance == (old(self.balance) + amt)
+  {
+    self.balance = self.balance + amt;
+    null
+  }
+}
+
+pub fn transfer(from: Account, to: Account, amt: bigint) -> Receipt
+  requires (amt > 0n) and (from.balance >= amt) and (!ref_eq(from, to))
+  modifies from, to
+  ensures (from.balance + to.balance) == (old(from.balance) + old(to.balance))
+{
+  from.debit(amt);
+  to.credit(amt);
+  let r = Receipt { amount: amt, fee: 0n };
+  Receipt { ..r, fee: 2n }
+}
+
+pub fn main() -> string {
+  let alice = Account { id: "alice", balance: 100n };
+  let bob = Account { id: "bob", balance: 40n };
+  let r = transfer(alice, bob, 30n);
+  let batch = [10n, 20n, 30n].freeze();
+  let ok = forall x in batch => x > 0n;
+  \`alice=\${alice.balance}, bob=\${bob.balance}, fee=\${r.fee}, all_pos=\${ok}\`
+}
+
+test "verified transfer preserves balances and enforces invariants" {
+  let a = Account { id: "a", balance: 50n };
+  let b = Account { id: "b", balance: 10n };
+  let r = transfer(a, b, 20n);
+  assert_eq(a.balance, 30n);
+  assert_eq(b.balance, 30n);
+  assert_eq(r.fee, 2n);
+}`,
+  },
+  {
     id: "wasm-kernel",
     title: "WASM Arcade Physics Kernel",
     badge: "WASM",

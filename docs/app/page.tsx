@@ -61,26 +61,30 @@ spl context my_app --deps-only
 # 3. Link, typecheck, and run all mocked unit tests offline
 spl check my_app
 
-# 4. Inspect full transitive effect tree & lockfile effect diffs
+# 4. Formally verify contracts, explicit heap framing, loops & trap-freedom
+spl verify examples/12_verified_ledger_app.spl
+spl verify examples/13_unverified_buggy_ledger.spl --emit-test
+
+# 5. Inspect full transitive effect tree & lockfile effect diffs
 spl install my_app
 spl audit my_app --diff --deny proc
 
-# 5. Run app, or build standalone ESM JS + .d.ts + .effects.json
+# 6. Run app, or build standalone ESM JS + .d.ts + .effects.json (or native WasmGC)
 spl run my_app
-spl build my_app --out dist
-
-# 6. Compile the SPL Arcade Game via JS -> WebAssembly (dist/game.wasm)
-node examples/wasm-game/scripts/build_wasm.mjs`;
+spl build my_app --out dist --target wasm-gc`;
 
 const QUICKSTART_CLI = `git clone https://github.com/dgawlik/semantic-prompt-language.git
 cd semantic-prompt-language
 npm install && npm run build
-npm test                        # 66/66 compiler, soundness, runtime & WASM tests
+npm test                        # 124/124 compiler, soundness, verification, runtime & WasmGC tests
+
+# Formally verify a ledger app (pass) and inspect counterexamples on a buggy one (fail)
+node dist/src/cli.js verify examples/12_verified_ledger_app.spl
+node dist/src/cli.js verify examples/13_unverified_buggy_ledger.spl --emit-test
 
 # Try an example or the SPL -> JS -> WASM Paddle Bounce game
 node dist/src/cli.js check examples/wasm-game --all-tests
-node dist/src/cli.js run   examples/wasm-game
-node examples/wasm-game/scripts/build_wasm.mjs`;
+node dist/src/cli.js run   examples/wasm-game`;
 
 const COMPARISON_ROWS = [
   {
@@ -107,6 +111,11 @@ const COMPARISON_ROWS = [
     dim: "JS/TS Interop",
     raw: "Unchecked external payloads & shared-mutation aliasing",
     spl: "Auto-bound `.d.ts`/`.ts`/`.js`, cycle-safe `FromJs`/`ToJs` clones, `JsRef[T]`",
+  },
+  {
+    dim: "Formal Verification",
+    raw: "External bolting or runtime-only assertions; silent aliasing & float rounding bugs",
+    spl: "Built-in `spl verify` (deductive + bounded SMT), `readonly struct`, `modifies`, `!ref_eq`, Safe-Int + `QF_FP`",
   },
 ];
 
@@ -138,15 +147,15 @@ const FEATURES = [
   },
   {
     num: "06",
-    title: "Repository LLM Skill & WASM Target",
-    body: "Ships skills/spl-lang/SKILL.md + live `spl context` so LLMs read exact EBNF grammar, typing invariants, stdlib, and live dependencies. Compiles to ESM JS, .d.ts, and WebAssembly.",
+    title: "Formal Verification & SMT Proving",
+    body: "Zero-breaking contracts (`requires`, `ensures`, `modifies`, `invariant`, `decreases`, `forall`/`exists`), deeply immutable `readonly struct` & `ReadonlyArray[T]`, explicit heap aliasing detection, Safe-Int + `QF_FP`, and `spl verify` (`z3`/`cvc5` or built-in solver).",
   },
 ];
 
 const SHOWCASE_CARDS = [
   {
-    title: "11 Self-Tested Core Examples (examples/01..11)",
-    body: "Progressive executable modules covering primitives, flat operators, Algebraic Subtyping, recursive ADTs, operator traits, ? propagation, UFCS/pipes, effect mocking, reflection, FFI, and a full order pipeline.",
+    title: "13 Self-Tested Core Examples (examples/01..13)",
+    body: "Progressive executable modules covering primitives, flat operators, Algebraic Subtyping, recursive ADTs, traits, effects, reflection, FFI, and passing/failing formally verified ledger apps (`12_verified_ledger_app.spl` & `13_unverified_buggy_ledger.spl`).",
   },
   {
     title: "SPL → JS → WebAssembly Arcade (examples/wasm-game)",

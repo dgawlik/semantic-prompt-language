@@ -16,13 +16,16 @@ import {
   SYNTAX_SAMPLE_SPL,
   TRAITS_SAMPLE_SPL,
   TYPE_SYSTEM_ROWS,
+  VERIFICATION_CLI_SAMPLE,
+  VERIFICATION_ROWS,
+  VERIFICATION_SAMPLE_SPL,
   WASM_BUILD_CLI,
 } from "./docs-data";
 
 export const metadata = {
-  title: "SPL v6 Technical Documentation — Type System, Effects, Packages & WASM",
+  title: "SPL v6 Technical Documentation — Type System, Formal Verification, Effects & WASM",
   description:
-    "Complete technical reference for SPL v6: Algebraic Subtyping, Pony/Pyret flat operators, traits, inferred effects, zero-wrapper reflection, JS/TS auto-FFI, packages, CLI, LLM Agent Skill, and WebAssembly.",
+    "Complete technical reference for SPL v6: Algebraic Subtyping, Formal Verification (SMT-LIB2, readonly struct, explicit heap), Pony/Pyret flat operators, traits, inferred effects, zero-wrapper reflection, JS/TS auto-FFI, packages, CLI, LLM Agent Skill, and WebAssembly.",
 };
 
 function SectionHeader({
@@ -69,10 +72,13 @@ export default function DocsPage() {
           </h1>
           <p className="mt-4 max-w-3xl text-sm leading-relaxed text-neutral-700 sm:text-base">
             Authoritative reference matching <code className="font-semibold text-neutral-950">SPEC.md</code>,{" "}
+            <code className="font-semibold text-neutral-950">VERIFICATION_SPEC.md</code>,{" "}
+            <code className="font-semibold text-neutral-950">WASM_SPEC.md</code>,{" "}
             <code className="font-semibold text-neutral-950">RUNTIME.md</code>, and{" "}
             <code className="font-semibold text-neutral-950">grammar/spl_v6.ebnf</code>—covering the Algebraic Subtyping
-            checker, Pony/Pyret flat operators, traits, inferred mockable effects, runtime reflection, auto-generated
-            JS/TS FFI bindings, hardened packages, CLI commands, and the SPL → JS → WebAssembly game pipeline.
+            checker, formal verification (<code className="font-semibold text-neutral-950">spl verify</code>), Pony/Pyret
+            flat operators, traits, inferred mockable effects, runtime reflection, auto-generated JS/TS FFI bindings,
+            hardened packages, CLI commands, and WebAssembly compilation.
           </p>
 
           {/* Mobile Quick-Jump Pills */}
@@ -412,12 +418,61 @@ export default function DocsPage() {
             </div>
           </section>
 
-          {/* 09 / EXAMPLES & WASM GAME */}
-          <section id="examples-wasm" className="scroll-mt-24">
+          {/* 09 / FORMAL VERIFICATION */}
+          <section id="formal-verification" className="scroll-mt-24">
             <SectionHeader
               num="09"
+              eyebrow="Formal Verification"
+              title="Contracts, Deep Value Immutability & Hybrid SMT Verification"
+              summary={
+                <>
+                  Specified in <code className="font-semibold text-neutral-950">VERIFICATION_SPEC.md</code>, SPL v6 adds
+                  zero-breaking contextual contracts (<code className="font-semibold text-neutral-950">requires</code>,{" "}
+                  <code className="font-semibold text-neutral-950">ensures</code>,{" "}
+                  <code className="font-semibold text-neutral-950">modifies</code>,{" "}
+                  <code className="font-semibold text-neutral-950">invariant</code>,{" "}
+                  <code className="font-semibold text-neutral-950">decreases</code>,{" "}
+                  <code className="font-semibold text-neutral-950">forall</code>/
+                  <code className="font-semibold text-neutral-950">exists</code>), deeply immutable{" "}
+                  <code className="font-semibold text-neutral-950">readonly struct</code> + covariant{" "}
+                  <code className="font-semibold text-neutral-950">ReadonlyArray[T]</code>, and{" "}
+                  <code className="font-semibold text-neutral-950">spl verify</code> supporting both deductive proofs and
+                  bounded symbolic counterexample search over SMT-LIB2 (
+                  <code className="font-semibold text-neutral-950">z3</code> /{" "}
+                  <code className="font-semibold text-neutral-950">cvc5</code> or built-in solver).
+                </>
+              }
+            />
+            <div className="mb-5 overflow-x-auto border border-neutral-950 bg-white">
+              <table className="w-full text-left text-xs sm:text-sm">
+                <thead className="border-b border-neutral-950 bg-neutral-950 font-mono text-[11px] uppercase tracking-wider text-white">
+                  <tr>
+                    <th className="px-4 py-3">Capability</th>
+                    <th className="px-4 py-3">Guarantees &amp; Semantics</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-neutral-200">
+                  {VERIFICATION_ROWS.map((row) => (
+                    <tr key={row.feature} className="hover:bg-neutral-50">
+                      <td className="whitespace-nowrap px-4 py-3 font-mono text-xs font-bold text-red-600">{row.feature}</td>
+                      <td className="px-4 py-3 text-neutral-700">{row.detail}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+              <CodeBlock code={VERIFICATION_SAMPLE_SPL} language="spl" title="verified_ledger.spl — Contracts, readonly struct & Explicit Heap" showLineNumbers />
+              <CodeBlock code={VERIFICATION_CLI_SAMPLE} language="bash" title="CLI: Deductive, Bounded & SMT-LIB2 Inspection" />
+            </div>
+          </section>
+
+          {/* 10 / EXAMPLES & WASM GAME */}
+          <section id="examples-wasm" className="scroll-mt-24">
+            <SectionHeader
+              num="10"
               eyebrow="Examples & WebAssembly"
-              title="11 Core Examples + SPL → JS → WASM Paddle Bounce Game"
+              title="13 Core Examples (Including Verified & Buggy Ledgers) + WebAssembly"
               summary={
                 <>
                   Every file in <code className="font-semibold text-neutral-950">examples/</code> is automatically

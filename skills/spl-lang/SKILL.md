@@ -1,6 +1,6 @@
 ---
 name: spl-lang
-description: Author, verify, and audit sound SPL v6 programs and packages. Covers the SPL v6 EBNF grammar, Algebraic Subtyping invariants, standard library, and live SPL & JS/TS dependency discovery via `spl context`, `spl check`, and `spl audit`.
+description: Author, verify, and audit sound SPL v6 programs and packages. Covers the SPL v6 EBNF grammar, Algebraic Subtyping invariants, Formal Verification contracts (`readonly struct`, `ReadonlyArray`, `spl verify`), standard library, and live SPL & JS/TS dependency discovery via `spl context`, `spl check`, `spl verify`, and `spl audit`.
 ---
 
 # Writing SPL v6 Code
@@ -230,13 +230,58 @@ let s = range(1, 6)
 - **Ambiguity**: If two traits in scope define `foo` on the same type, or two imports define free `foo`, the compiler emits an ambiguity error; disambiguate explicitly via `Trait::foo(x, a)` or `mod::foo(x, a)`.
 - **Field Closures**: Fields never shadow methods or UFCS functions. Invoke a closure stored in a field with parentheses: `(obj.callback)(arg)`.
 
+### 4.6 Formal Verification, `readonly struct` & `ReadonlyArray[T]` (`VERIFICATION_SPEC.md`)
+
+SPL v6 supports zero-breaking contextual verification contracts, deeply immutable value types, and hybrid deductive/bounded SMT verification (`spl verify`):
+
+```spl
+pub readonly struct Receipt {
+  amount: bigint,
+  fee: bigint,
+  invariant (self.amount > 0n) and (self.fee >= 0n),
+}
+
+pub struct Account {
+  balance: bigint,
+  invariant self.balance >= 0n, // `balance` becomes encapsulated (read-only outside `impl Account`)
+}
+
+impl Account {
+  pub fn debit(self, amt: bigint) -> Null
+    requires (amt > 0n) and (self.balance >= amt)
+    modifies self
+    ensures self.balance == (old(self.balance) - amt)
+  {
+    self.balance = self.balance - amt;
+    null
+  }
+}
+
+pub fn transfer(from: Account, to: Account, amt: bigint) -> Receipt
+  requires (amt > 0n) and (from.balance >= amt) and (!ref_eq(from, to))
+  modifies from, to
+  ensures from.balance == (old(from.balance) - amt)
+{
+  from.debit(amt);
+  let r = Receipt { amount: amt, fee: 0n };
+  Receipt { ..r, fee: 2n } // copy-update syntax reusing `..`
+}
+```
+
+- **Deep Immutability**: `readonly struct` forbids mutable fields (`Array[T]`, mutable `struct`); use covariant `ReadonlyArray[T]` (`.freeze()` creates an isolated frozen copy; `.to_array()` returns a mutable copy).
+- **Encapsulated Invariants**: Fields referenced by a mutable `struct`'s `invariant` cannot be mutated outside `impl Self` or widened to `{ mut f: T, .. }`.
+- **Contracts**: `requires`, `ensures` (uses `result` or explicit `ensures (r) => ...`), `modifies`, `decreases`, `invariant` (struct & loop), `old(expr)`, `assert(cond)`, `assume(cond)` (flagged by `spl audit` and `--strict`), and bounded `forall x in dom => pred` / `exists x in dom => pred`.
+- **Purity & Termination**: Spec expressions must be pure and trap-free; recursive functions invoked inside contracts must declare a well-founded `decreases` measure.
+- **Verification & Boundaries**: `spl verify` proves contracts deductively (default) or finds counterexamples in bounded mode (`--mode bounded --bound 8 --emit-test`). Runtime boundary checks automatically enforce `pub fn` `requires`, struct `invariant`s (`FromJs`, `construct()`), and `extern fn` / `effect` `ensures` on both JS and WasmGC.
+
 ## 5. Standard Library Quick Reference
 
 - **ADTs**: `Option[T]` (`Some(v)`, `None`), `Result[T, E]` (`Ok(v)`, `Err(e)`), `Ordering` (`Less`, `Equal`, `Greater`)
 - **Object (all values)**: `.meta() -> TypeInfo`, `.type_name() -> string`, `.to_string() -> string`, `.to[U]()`, `.try_to[U]()`, `.to_js() -> JsValue`
 - **Numeric / Math**: `.is_zero()`, `.sign()`, `.abs()`, `.floor()`, `.ceil()`, `.round()`, `.sqrt()`, `.checked_add/sub/mul/div/rem/pow(b)`, `.checked_sqrt()`
 - **String**: `.len()`, `.trim()`, `.to_upper()`, `.to_lower()`, `.split(sep)`, `.contains(s)`, `.starts_with(s)`, `.ends_with(s)`
-- **Array / Range / Iterable / HOFs**: `Iterable[T]` (`fn iter(self) -> () -> Option[T]`), `range(end)` / `range(start, end)` / `range(start, end, step)` (`.start`, `.end`, `.step`, `.len()`), `for x in iter`, `arr[i]`, `.get(i)`, `.set(i, v)`, `.len()`, `.push(v)`, `.pop()`, `.iter()`, `.to_array()`, `.map(f)`, `.filter(f)`, `.reduce(init, f)`, `map(iter, f)`, `filter(iter, f)`, `reduce(iter, init, f)`
+- **Array / ReadonlyArray / Range / Iterable / HOFs**: `Iterable[T]` (`fn iter(self) -> () -> Option[T]`), `ReadonlyArray[T]` (covariant immutable, `arr.freeze()`, `.to_array()`), `range(end)` / `range(start, end)` / `range(start, end, step)` (`.start`, `.end`, `.step`, `.len()`), `for x in iter`, `arr[i]`, `.get(i)`, `.set(i, v)`, `.len()`, `.push(v)`, `.pop()`, `.iter()`, `.to_array()`, `.map(f)`, `.filter(f)`, `.reduce(init, f)`, `map(iter, f)`, `filter(iter, f)`, `reduce(iter, init, f)`
+- **Verification Intrinsics**: `assert(cond)`, `assume(cond)`, `old(expr)` (inside `ensures`/loop `invariant`), `ref_eq(a, b)`, `forall x in dom => pred`, `exists x in dom => pred`
 - **Collections & JSON**: `Map[K, V]()` (`.get`/`.set`/`.has`/`.len`/iterable `(K, V)`), `Set[T]()` (`.add`/`.has`/`.len`/iterable `T`), `json_parse(s)`, `json_stringify(v)`
 - **Reflection & FFI**: `meta[T]()` (`.name`, `.module`, `.kind`, `.fields`, `.construct(args)`), `from_js[T](raw)`, `to_js(v)`, `JsRef(raw)`
 - **Core Effects**: `fs.{read_file, write_file, exists}`, `net.{fetch, request, get, post, put, patch, delete, head, options, trace}`, `proc.{run}`, `env.{get}`, `clock.{now_ms}`, `rand.{next}`, `io.{println}`
@@ -295,7 +340,10 @@ type_param      = IDENT , [ ":" , type_ref , { "+" , type_ref } ] ;
 type_ref        = IDENT , [ type_arg_list ] ;
 type_arg_list   = "[" , [ type_expr , { "," , type_expr } , [ "," ] ] , "]" ;
 
-struct_decl     = "struct" , IDENT , [ type_param_list ] , struct_fields ;
+struct_decl     = [ "readonly" ] , "struct" , IDENT , [ type_param_list ] ,
+                  "{" , [ struct_member , { "," , struct_member } , [ "," ] ] , "}" ;
+struct_member   = IDENT , ":" , type_expr
+                | "invariant" , expr ; (* contextual: lookahead != ':' *)
 struct_fields   = "{" , [ struct_field , { "," , struct_field } , [ "," ] ] , "}" ;
 struct_field    = IDENT , ":" , type_expr ;
 
@@ -330,10 +378,18 @@ extern_fn_decl  = [ "async" ] , "extern" , [ "async" ] , "fn" , IDENT ,
                   typed_param_list , "->" , type_expr , [ "=" , STRING ] , ";" ;
 
 fn_decl         = "fn" , IDENT , [ type_param_list ] ,
-                  param_list , [ return_sig ] , block_expr ;
+                  param_list , [ return_sig ] , { fn_contract } , block_expr ;
 
 method_fn_decl  = "fn" , IDENT , [ type_param_list ] ,
-                  param_list_with_self , [ return_sig ] , block_expr ;
+                  param_list_with_self , [ return_sig ] , { fn_contract } , block_expr ;
+
+fn_contract     = "requires" , expr
+                | "ensures" , [ "(" , IDENT , ")" , "=>" ] , expr
+                | "modifies" , expr , { "," , expr }
+                | "decreases" , expr , { "," , expr } ;
+
+loop_contract   = "invariant" , expr
+                | "decreases" , expr , { "," , expr } ;
 
 test_decl       = "test" , STRING , block_expr ;
 
@@ -363,6 +419,7 @@ inter_type      = primary_type , { "&" , primary_type } ;
 
 primary_type    = prim_type
                 | "Array" , "[" , type_expr , "]"
+                | "ReadonlyArray" , "[" , type_expr , "]"
                 | named_type
                 | record_type
                 | fn_or_tuple_or_paren_type ;
@@ -423,15 +480,17 @@ expr            = return_expr
                 | while_expr
                 | for_expr
                 | with_effects_expr
+                | quantifier_expr
                 | lambda_expr
                 | flat_binary_or_pipe_expr ;
 
 return_expr     = "return" , [ expr ] ;
 break_expr      = "break" ;
 continue_expr   = "continue" ;
-loop_expr       = "loop" , block_expr ;
-while_expr      = "while" , expr , block_expr ;
-for_expr        = "for" , IDENT , "in" , expr , block_expr ;
+loop_expr       = "loop" , { loop_contract } , block_expr ;
+while_expr      = "while" , expr , { loop_contract } , block_expr ;
+for_expr        = "for" , IDENT , "in" , expr , { loop_contract } , block_expr ;
+quantifier_expr = ( "forall" | "exists" ) , IDENT , "in" , expr , "=>" , expr ;
 
 with_effects_expr = "with_effects" , "{" ,
                     [ effect_handler_entry , { "," , effect_handler_entry } , [ "," ] ] ,
@@ -600,7 +659,8 @@ WHITESPACE      = " " | "\t" | "\r" | "\n" ;
 
 ```bash
 spl check .        # Links deps, typechecks all modules, and runs all root unit tests
-spl audit . --diff # Reviews inferred effects & compares against spl.lock
+spl verify .       # Formally verifies contracts, heap framing, loops & trap-freedom (SMT)
+spl audit . --diff # Reviews inferred effects & assumptions, comparing against spl.lock
 ```
 
 ## 8. Examples
