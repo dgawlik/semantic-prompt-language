@@ -1,0 +1,241 @@
+module format;
+
+// Safe YAML 1.2 scalar quoting, block literal formatting & deterministic key sorting.
+// Pure SPL (zero FFI).
+
+import self::chars::{
+  char_at,
+  is_ws,
+  is_flow_indicator,
+  is_control_or_special_line_char,
+  escape_double_quoted,
+  repeat_str,
+  slice_chars,
+};
+import self::schema::{
+  is_null_literal,
+  parse_bool_literal,
+  parse_int_literal,
+  parse_float_literal,
+  is_non_finite_float_literal,
+};
+
+fn is_leading_indicator(ch: string) -> boolean {
+  (ch == "-") or (ch == "?") or (ch == ":") or (ch == ",") or
+  (ch == "[") or (ch == "]") or (ch == "{") or (ch == "}") or
+  (ch == "#") or (ch == "&") or (ch == "*") or (ch == "!") or
+  (ch == "|") or (ch == ">") or (ch == "'") or (ch == "\"") or
+  (ch == "%") or (ch == "@") or (ch == "`")
+}
+
+fn would_resolve_non_string(s: string) -> boolean {
+  if is_null_literal(s) {
+    return true;
+  }
+  match parse_bool_literal(s) {
+    Some(_) => { return true; },
+    None => {},
+  }
+  if is_non_finite_float_literal(s) {
+    return true;
+  }
+  match parse_int_literal(s) {
+    Ok(opt) => match opt {
+      Some(_) => { return true; },
+      None => {},
+    },
+    Err(_) => { return true; },
+  }
+  match parse_float_literal(s) {
+    Ok(opt) => match opt {
+      Some(_) => { return true; },
+      None => {},
+    },
+    Err(_) => { return true; },
+  }
+  false
+}
+
+pub fn needs_quoting(s: string, is_flow: boolean, is_key: boolean) -> boolean {
+  let chars = s.to_array();
+  let n = chars.len();
+  if n == 0 {
+    return true;
+  }
+
+  let first = char_at(chars, 0);
+  let last = char_at(chars, n - 1);
+
+  if is_ws(first) or is_ws(last) {
+    return true;
+  }
+  if is_leading_indicator(first) {
+    return true;
+  }
+  if last == ":" {
+    return true;
+  }
+  if (s == "---") or (s == "...") or s.starts_with("--- ") or s.starts_with("... ") {
+    return true;
+  }
+  if would_resolve_non_string(s) {
+    return true;
+  }
+
+  let i = 0;
+  while i < n {
+    let ch = char_at(chars, i);
+    if is_control_or_special_line_char(ch) {
+      return true;
+    }
+    if (is_flow or is_key) and is_flow_indicator(ch) {
+      return true;
+    }
+    // ': ' or ':\t' starts a mapping pair; ' #' or '\t#' starts a comment
+    if (ch == ":") and ((i + 1) < n) and is_ws(char_at(chars, i + 1)) {
+      return true;
+    }
+    if (ch == "#") and (i > 0) and is_ws(char_at(chars, i - 1)) {
+      return true;
+    }
+    if (ch == "\t") {
+      return true;
+    }
+    i = i + 1;
+  }
+  false
+}
+
+pub fn format_scalar_string(s: string, is_flow: boolean, is_key: boolean) -> string {
+  if needs_quoting(s, is_flow, is_key) {
+    escape_double_quoted(s)
+  } else {
+    s
+  }
+}
+
+pub fn can_use_block_literal(s: string) -> boolean {
+  if !s.contains("\n") {
+    return false;
+  }
+  // Multiple trailing newlines in |+ behave differently at EOF vs mid-mapping;
+  // double-quoting them guarantees exact context-independent round-trips.
+  if s.ends_with("\n\n") {
+    return false;
+  }
+  let chars = s.to_array();
+  let n = chars.len();
+  if n == 0 {
+    return false;
+  }
+  let i = 0;
+  while i < n {
+    let ch = char_at(chars, i);
+    if (ch != "\n") and is_control_or_special_line_char(ch) {
+      return false;
+    }
+    i = i + 1;
+  }
+  // Avoid block literal if string is only newlines (ambiguous/cleaner as quoted)
+  let only_nl = true;
+  let j = 0;
+  while j < n {
+    if char_at(chars, j) != "\n" {
+      only_nl = false;
+    }
+    j = j + 1;
+  }
+  !only_nl
+}
+
+pub fn format_block_literal(s: string, content_indent: number, indent_step: number) -> string {
+  // Determine trailing newline count for YAML chomping indicator:
+  // 0 trailing '\n' -> "|-" (strip)
+  // 1 trailing '\n' -> "|"  (clip)
+  // >=2 trailing '\n' -> "|+" (keep)
+  let chars = s.to_array();
+  let n = chars.len();
+  let trailing_nl = 0;
+  let k = n - 1;
+  while (k >= 0) and (char_at(chars, k) == "\n") {
+    trailing_nl = trailing_nl + 1;
+    k = k - 1;
+  }
+
+  let chomp = if trailing_nl == 0 {
+    "-"
+  } else if trailing_nl == 1 {
+    ""
+  } else {
+    "+"
+  };
+
+  let body_str = if trailing_nl == 0 {
+    s
+  } else {
+    slice_chars(chars, 0, n - 1)
+  };
+  let lines = body_str.split("\n");
+
+  // If the first non-empty line starts with a space, emit explicit indentation indicator
+  let needs_explicit_indent = false;
+  let found_non_empty = false;
+  let li = 0;
+  while (li < lines.len()) and (!found_non_empty) {
+    let line = char_at(lines, li);
+    if line.len() > 0 {
+      found_non_empty = true;
+      if line.starts_with(" ") {
+        needs_explicit_indent = true;
+      }
+    }
+    li = li + 1;
+  }
+
+  let indent_ind = if needs_explicit_indent {
+    indent_step.to[string]()
+  } else {
+    ""
+  };
+
+  let prefix = repeat_str(" ", content_indent);
+  let out = "|" + indent_ind + chomp;
+  let i = 0;
+  while i < lines.len() {
+    let line = char_at(lines, i);
+    if line == "" {
+      out = out + "\n";
+    } else {
+      out = out + "\n" + prefix + line;
+    }
+    i = i + 1;
+  }
+  out
+}
+
+pub fn sort_strings(xs: Array[string]) -> Array[string] {
+  // Copy into a new array and insertion-sort (deterministic, pure SPL)
+  let res: Array[string] = [];
+  for item in xs {
+    res.push(item);
+  }
+  let n = res.len();
+  let i = 1;
+  while i < n {
+    let key = char_at(res, i);
+    let j = i - 1;
+    let done = false;
+    while (j >= 0) and (!done) {
+      let cur = char_at(res, j);
+      if cur > key {
+        res[j + 1] = cur;
+        j = j - 1;
+      } else {
+        done = true;
+      }
+    }
+    res[j + 1] = key;
+    i = i + 1;
+  }
+  res
+}

@@ -21,3 +21,10 @@ Stress test the specification for corner cases, malfunctioning, paradoxes and so
 # Implement according to SPEC in interations
 
 Implement changes in concentric evolutionary iterations. Start from the core working MVP and then add more functionality. Before work create task list `SPRINTS.md` on each completion check the checkboxes. After finishing implementation stress test the solution and inform user.
+
+
+# Implementing packages
+
+For code generation guidelines read
+
+[SKILL](skills/spl-lang/SKILL.md)

@@ -1,0 +1,256 @@
+module schema;
+
+// YAML 1.2 Core Schema scalar resolution & tag canonicalization (SPEC §4.3, §4.6).
+// Pure SPL (zero FFI, strictly finite numbers).
+
+import self::chars::{char_at, is_dec_digit, oct_digit_val, hex_digit_val};
+
+pub enum ScalarKind {
+  KindNull,
+  KindBool(boolean),
+  KindNumber(number),
+  KindString(string),
+  KindNonFinite(string),
+}
+
+pub fn is_null_literal(s: string) -> boolean {
+  (s == "") or (s == "~") or (s == "null") or (s == "Null") or (s == "NULL")
+}
+
+pub fn parse_bool_literal(s: string) -> Option[boolean] {
+  if (s == "true") or (s == "True") or (s == "TRUE") {
+    Some(true)
+  } else if (s == "false") or (s == "False") or (s == "FALSE") {
+    Some(false)
+  } else {
+    None
+  }
+}
+
+pub fn is_non_finite_float_literal(s: string) -> boolean {
+  (s == ".inf") or (s == ".Inf") or (s == ".INF") or
+  (s == "+.inf") or (s == "+.Inf") or (s == "+.INF") or
+  (s == "-.inf") or (s == "-.Inf") or (s == "-.INF") or
+  (s == ".nan") or (s == ".NaN") or (s == ".NAN")
+}
+
+fn parse_octal_digits(chars: Array[string], start: number) -> Result[Option[number], string] {
+  let n = chars.len();
+  if start >= n {
+    return Ok(None);
+  }
+  let acc = 0;
+  let i = start;
+  while i < n {
+    let ch = char_at(chars, i);
+    match oct_digit_val(ch) {
+      None => { return Ok(None); },
+      Some(d) => {
+        match acc.checked_mul(8) {
+          None => { return Err("Octal integer overflows finite number"); },
+          Some(m) => {
+            match m.checked_add(d) {
+              None => { return Err("Octal integer overflows finite number"); },
+              Some(v) => { acc = v; },
+            }
+          },
+        }
+      },
+    }
+    i = i + 1;
+  }
+  Ok(Some(acc))
+}
+
+fn parse_hex_digits(chars: Array[string], start: number) -> Result[Option[number], string] {
+  let n = chars.len();
+  if start >= n {
+    return Ok(None);
+  }
+  let acc = 0;
+  let i = start;
+  while i < n {
+    let ch = char_at(chars, i);
+    match hex_digit_val(ch) {
+      None => { return Ok(None); },
+      Some(d) => {
+        match acc.checked_mul(16) {
+          None => { return Err("Hex integer overflows finite number"); },
+          Some(m) => {
+            match m.checked_add(d) {
+              None => { return Err("Hex integer overflows finite number"); },
+              Some(v) => { acc = v; },
+            }
+          },
+        }
+      },
+    }
+    i = i + 1;
+  }
+  Ok(Some(acc))
+}
+
+pub fn parse_int_literal(s: string) -> Result[Option[number], string] {
+  let chars = s.to_array();
+  let n = chars.len();
+  if n == 0 {
+    return Ok(None);
+  }
+
+  // YAML 1.2 Core Schema: 0o[0-7]+
+  if (n >= 3) and (char_at(chars, 0) == "0") and (char_at(chars, 1) == "o") {
+    return parse_octal_digits(chars, 2);
+  }
+
+  // YAML 1.2 Core Schema: 0x[0-9a-fA-F]+
+  if (n >= 3) and (char_at(chars, 0) == "0") and (char_at(chars, 1) == "x") {
+    return parse_hex_digits(chars, 2);
+  }
+
+  // Decimal: [-+]?[0-9]+
+  let i = 0;
+  let first = char_at(chars, 0);
+  if (first == "+") or (first == "-") {
+    i = 1;
+  }
+  if i >= n {
+    return Ok(None);
+  }
+  while i < n {
+    if !is_dec_digit(char_at(chars, i)) {
+      return Ok(None);
+    }
+    i = i + 1;
+  }
+
+  match s.try_to[number]() {
+    Ok(num) => Ok(Some(num)),
+    Err(_) => Err(`Integer '${s}' overflows finite number`),
+  }
+}
+
+pub fn parse_float_literal(s: string) -> Result[Option[number], string] {
+  if is_non_finite_float_literal(s) {
+    return Err(`Non-finite YAML float literal '${s}' is forbidden in SPL`);
+  }
+
+  let chars = s.to_array();
+  let n = chars.len();
+  if n == 0 {
+    return Ok(None);
+  }
+
+  // Pattern: [-+]? ( \. [0-9]+ | [0-9]+ ( \. [0-9]* )? ) ( [eE] [-+]? [0-9]+ )?
+  // Must contain either '.' or 'e'/'E' to be a float (pure ints handled by parse_int_literal).
+  let i = 0;
+  let first = char_at(chars, 0);
+  if (first == "+") or (first == "-") {
+    i = 1;
+  }
+  if i >= n {
+    return Ok(None);
+  }
+
+  let int_digits = 0;
+  while (i < n) and is_dec_digit(char_at(chars, i)) {
+    int_digits = int_digits + 1;
+    i = i + 1;
+  }
+
+  let has_dot = false;
+  let frac_digits = 0;
+  if (i < n) and (char_at(chars, i) == ".") {
+    has_dot = true;
+    i = i + 1;
+    while (i < n) and is_dec_digit(char_at(chars, i)) {
+      frac_digits = frac_digits + 1;
+      i = i + 1;
+    }
+  }
+
+  if (int_digits == 0) and (frac_digits == 0) {
+    return Ok(None);
+  }
+
+  let has_exp = false;
+  if (i < n) and ((char_at(chars, i) == "e") or (char_at(chars, i) == "E")) {
+    has_exp = true;
+    i = i + 1;
+    if (i < n) and ((char_at(chars, i) == "+") or (char_at(chars, i) == "-")) {
+      i = i + 1;
+    }
+    let exp_digits = 0;
+    while (i < n) and is_dec_digit(char_at(chars, i)) {
+      exp_digits = exp_digits + 1;
+      i = i + 1;
+    }
+    if exp_digits == 0 {
+      return Ok(None);
+    }
+  }
+
+  if i != n {
+    return Ok(None);
+  }
+  if (!has_dot) and (!has_exp) {
+    return Ok(None);
+  }
+
+  match s.try_to[number]() {
+    Ok(num) => Ok(Some(num)),
+    Err(_) => Err(`Float '${s}' overflows finite number`),
+  }
+}
+
+pub fn resolve_plain_scalar(s: string) -> ScalarKind {
+  if is_null_literal(s) {
+    return ScalarKind::KindNull;
+  }
+  match parse_bool_literal(s) {
+    Some(b) => { return ScalarKind::KindBool(b); },
+    None => {},
+  }
+  match parse_int_literal(s) {
+    Ok(opt) => match opt {
+      Some(num) => { return ScalarKind::KindNumber(num); },
+      None => {},
+    },
+    Err(msg) => { return ScalarKind::KindNonFinite(msg); },
+  }
+  match parse_float_literal(s) {
+    Ok(opt) => match opt {
+      Some(num) => { return ScalarKind::KindNumber(num); },
+      None => {},
+    },
+    Err(msg) => { return ScalarKind::KindNonFinite(msg); },
+  }
+  ScalarKind::KindString(s)
+}
+
+pub fn canonical_tag(raw: string) -> Result[string, string] {
+  if raw == "!" {
+    return Ok("!");
+  }
+  if (raw == "!!null") or (raw == "!<tag:yaml.org,2002:null>") {
+    return Ok("null");
+  }
+  if (raw == "!!bool") or (raw == "!<tag:yaml.org,2002:bool>") {
+    return Ok("bool");
+  }
+  if (raw == "!!int") or (raw == "!<tag:yaml.org,2002:int>") {
+    return Ok("int");
+  }
+  if (raw == "!!float") or (raw == "!<tag:yaml.org,2002:float>") {
+    return Ok("float");
+  }
+  if (raw == "!!str") or (raw == "!<tag:yaml.org,2002:str>") {
+    return Ok("str");
+  }
+  if (raw == "!!seq") or (raw == "!<tag:yaml.org,2002:seq>") {
+    return Ok("seq");
+  }
+  if (raw == "!!map") or (raw == "!<tag:yaml.org,2002:map>") {
+    return Ok("map");
+  }
+  Err(`Unsupported YAML tag '${raw}'`)
+}
